@@ -8,6 +8,7 @@ import { locate } from './cliProviders';
 import { configFile, loadUserConfig } from './config';
 import { Paint, SYMBOLS } from './tui/ansi';
 import { ollamaModels } from './models';
+import { findRipgrep } from './nodeWorkspace';
 export { ollamaModels };
 
 export interface DoctorCheck { name: string; status: 'ok' | 'warn' | 'fail'; detail: string }
@@ -33,6 +34,9 @@ export async function runDoctor(model: string, ollamaUrl: string, cwd: string): 
     checks.push({ name: 'Config', status: warning ? 'warn' : 'ok', detail: warning ?? configFile() + (fs.existsSync(configFile()) ? '' : ' (not created; defaults in use)') });
     const git = spawnSync('git', ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true });
     checks.push({ name: 'git', status: git.status === 0 ? 'ok' : 'warn', detail: git.status === 0 ? git.stdout.trim() : 'not found (/diff and checkpoints need git)' });
+    const rg = findRipgrep(cwd);
+    const rgVersion = rg ? spawnSync(rg, ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true }).stdout?.split('\n')[0]?.trim() : '';
+    checks.push({ name: 'ripgrep', status: rg ? 'ok' : 'warn', detail: rg ? `${rgVersion || 'rg'} (${rg})` : 'not found: searches use the slower built-in search. Install ripgrep (rg) for fast searches in large projects' });
 
     // The selected model's provider.
     if (model.startsWith('ollama/')) {

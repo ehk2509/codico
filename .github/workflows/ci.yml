@@ -24,6 +24,10 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      # Linux searches through ripgrep, macOS and Windows through the portable search, unless the runner has rg
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: command -v rg || (sudo apt-get update -q && sudo apt-get install -y -q ripgrep)
       - run: npm test
       - name: Validate standalone npm CLI packaging
         run: npm run package:cli:check

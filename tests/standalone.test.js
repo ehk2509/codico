@@ -169,7 +169,8 @@ test('truncated model streams cannot claim an agent task completed', async t => 
       yield { type: 'finish', reason: 'length' };
     },
   });
-  await assert.rejects(agent.run('fix the bug'), /ended prematurely/);
+  // A cut-off reply is continued, never taken as the answer; one that is always cut off ends the turn
+  await assert.rejects(agent.run('fix the bug'), /output limit three times in a row/);
 });
 
 test('failed shell commands are reported as unsuccessful tool events', async t => {
