@@ -1,6 +1,7 @@
 /** Portable Node.js workspace tools used by Codico outside the VS Code extension host. */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { buildTerminalEnvironment, clipTerminalOutput, runTerminalProcess } from '../terminalProcess';
 import type { ToolCall } from '../toolParser';
@@ -15,6 +16,14 @@ const PROTECTED = new Set(['.git', '.env', '.npmrc', '.ssh', '.aws', '.gnupg', '
 const READ_LIMIT = 16_000;
 const TOOL_LIMIT = 12_000;
 const FILE_LIMIT = 2 * 1024 * 1024;
+
+async function readEditable(target: string): Promise<string> {
+    const bytes = await fs.promises.readFile(target);
+    if (!isUtf8(bytes) || bytes.includes(0)) {
+        throw new Error('Edit rejected: expected a UTF-8 text file');
+    }
+    return bytes.toString('utf8');
+}
 
 function fileGlob(pattern: string): RegExp {
     // Cross-platform: glob syntax always uses '/', even on Windows.
@@ -216,13 +225,13 @@ export class NodeWorkspace {
                 if (this.permissions === 'read') { return 'Denied: file changes are disabled. Use --allow-edits.'; }
                 const target = this.resolve(tool.filepath);
                 let original: string | undefined;
-                try { original = await fs.promises.readFile(target, 'utf8'); }
+                try { original = await readEditable(target); }
                 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
                 if (Buffer.byteLength(tool.content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 if (original === tool.content) { return `Unchanged ${tool.filepath}`; }
                 const diff = computeLineDiff(original ?? '', tool.content, 80);
                 if (!await this.approve('write', `Write ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve file write'; }
-                const current = await fs.promises.readFile(target, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                const current = await readEditable(target).catch((error: NodeJS.ErrnoException) => {
                     if (error.code === 'ENOENT') { return undefined; }
                     throw error;
                 });
@@ -233,14 +242,14 @@ export class NodeWorkspace {
             case 'edit_file': {
                 if (this.permissions === 'read') { return 'Denied: edits are disabled. Use --allow-edits.'; }
                 const target = this.resolve(tool.filepath);
-                const original = await fs.promises.readFile(target, 'utf8');
+                const original = await readEditable(target);
                 if (!tool.oldStr || original.split(tool.oldStr).length !== 2) { return 'Edit rejected: old_str must match exactly once'; }
-                const proposed = original.replace(tool.oldStr, tool.newStr);
+                const proposed = original.replace(tool.oldStr, () => tool.newStr);
                 if (Buffer.byteLength(proposed, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 const diff = computeLineDiff(original, proposed, 80);
                 if (!await this.approve('write', `Edit ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve edit'; }
                 this.resolve(tool.filepath);
-                const latest = await fs.promises.readFile(target, 'utf8');
+                const latest = await readEditable(target);
                 if (latest !== original) { return 'Edit rejected: file changed while awaiting approval'; }
                 await this.replaceAtomic(target, proposed);
                 return `Edited ${tool.filepath}`;

@@ -486,3 +486,23 @@ test('a failed diagnostics command has unsuccessful SDK toolResult status', asyn
   await agent.run('Run diagnostics');
   assert.ok(events.some(e=>e.type==='toolResult'&&e.tool==='get_diagnostics'&&e.ok===false));
 });
+
+test('edit_file treats dollar replacement patterns as literal source code', async t => {
+  const cwd = fixture(t);
+  const ws = new NodeWorkspace(cwd, 'edits', async () => true);
+  const newStr = "$$price $& $' $`";
+  await ws.execute({ type: 'edit_file', filepath: 'hello.txt', oldStr: 'world', newStr }, new AbortController().signal);
+  assert.equal(fs.readFileSync(path.join(cwd, 'hello.txt'), 'utf8'), 'hello ' + newStr + '\n');
+});
+
+test('edit and overwrite reject invalid UTF-8 and binary data before approval', async t => {
+  const cwd = fixture(t);
+  const ws = new NodeWorkspace(cwd, 'edits', async () => assert.fail('unexpected approval'));
+  for (const bytes of [Buffer.from([255, 65]), Buffer.from([0, 65])]) {
+    fs.writeFileSync(path.join(cwd, 'hello.txt'), bytes);
+    for (const type of ['edit_file', 'write_file']) {
+      await assert.rejects(ws.execute({ type, filepath: 'hello.txt', oldStr: 'A', newStr: 'B', content: 'B' }, new AbortController().signal), /UTF-8/);
+      assert.deepEqual(fs.readFileSync(path.join(cwd, 'hello.txt')), bytes);
+    }
+  }
+});

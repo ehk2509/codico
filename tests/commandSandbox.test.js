@@ -134,8 +134,23 @@ sandboxed('Stop reaches everything the command started', async () => {
   assert.equal(fs.readFileSync(marker, 'utf8'), first, 'the background loop is no longer writing');
 });
 
-test('without network the command has no interface to the outside (Linux)', async (t) => {
+test('network isolation allows only loopback or refuses to start (Linux)', async (t) => {
   if (!works || tool !== 'bubblewrap') { t.skip('needs bubblewrap'); return; }
+  if (!await sandboxWorks(tool, false)) {
+    const probe = await run('echo NETWORK_TEST_STARTED', policyFor({ network: false }));
+    assert.notEqual(probe.exitCode, 0);
+    assert.match(probe.output, /Operation not permitted|Permission denied|not allowed/i);
+    assert.doesNotMatch(probe.output, /NETWORK_TEST_STARTED/);
+    settings.commandSandboxNetwork = false;
+    try {
+      for (const mode of ['auto', 'required']) {
+        settings.commandSandbox = mode;
+        assert.match((await commandSandbox()).refusal, /network isolation is unavailable/);
+      }
+    } finally { settings.commandSandboxNetwork = true; settings.commandSandbox = 'off'; }
+    t.diagnostic('Host blocks network namespaces. Verified refusal before command execution.');
+    return;
+  }
   // The interfaces the command's own network has (its /proc is its own): only the loopback
   const interfaces = async (policy) => (await run("tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' ' | sort | tr '\\n' ' '", policy)).output.trim();
   assert.equal(await interfaces(policyFor({ network: false })), 'lo');

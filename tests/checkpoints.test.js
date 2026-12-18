@@ -224,7 +224,7 @@ test('the store is private to the user, and one made under older rules is thrown
   const second = await new CheckpointService(storage, () => [dir]).begin('y');
   assert.equal(await snapshotExists(storage, dir, first[dir]), false, 'the old store is gone, with whatever it held');
   assert.equal(await snapshotExists(storage, dir, second[dir]), true);
-  assert.match(fs.readFileSync(path.join(store, 'CODICO-CHECKPOINTS.txt'), 'utf8'), /Rules: 2\n/);
+  assert.match(fs.readFileSync(path.join(store, 'CODICO-CHECKPOINTS.txt'), 'utf8'), /Rules: 3\n/);
 });
 
 test('checkpoints older than the keep-until period are deleted, with what only they held', async () => {
@@ -244,4 +244,94 @@ test('checkpoints older than the keep-until period are deleted, with what only t
   const again = await service.begin('z');
   assert.ok(again && await snapshotExists(storage, dir, again[dir]));
   assert.equal(await service.plan({ [dir]: old }), undefined);
+});
+
+test('rewind refuses to replace a directory containing excluded data', async () => {
+  const { dir, service } = project({ x: 'old', y: 'old' });
+  const start = await service.begin('start');
+  fs.unlinkSync(path.join(dir, 'x'));
+  write(dir, 'x/.env', 'keep'); write(dir, 'y', 'new');
+  const result = await service.restore(await service.plan(start));
+  assert.ok(result.errors.length);
+  assert.equal(read(dir, 'x/.env'), 'keep');
+  assert.equal(read(dir, 'y'), 'new');
+});
+
+test('a stale preview cancels all roots and preserves the latest changes', async () => {
+  const { dir, storage } = project({ x: 'old' });
+  const other = project({ y: 'old' }).dir;
+  const service = new CheckpointService(storage, () => [dir, other]);
+  const start = await service.begin('start');
+  write(dir, 'x', 'one'); write(other, 'y', 'one');
+  const plan = await service.plan(start);
+  write(other, 'y', 'two');
+  assert.match((await service.restore(plan)).errors[0], /changed after preview/);
+  assert.equal(read(dir, 'x'), 'one');
+  assert.equal(read(other, 'y'), 'two');
+  assert.equal(await service.undoLast(), undefined);
+});
+
+test('undo after restart only touches folders changed together', async () => {
+  const { dir, storage } = project({ x: 'old' });
+  const other = project({ y: 'old' }).dir;
+  const service = new CheckpointService(storage, () => [dir, other]);
+  const start = await service.begin('start');
+  write(dir, 'x', 'first');
+  assert.equal((await service.restore(await service.plan(start))).restored, 1);
+  write(other, 'y', 'second');
+  assert.equal((await service.restore(await service.plan(start))).restored, 1);
+  const later = new CheckpointService(storage, () => [other, dir]);
+  assert.deepEqual(await later.undoLast(), { restored: 1, errors: [] });
+  assert.equal(read(dir, 'x'), 'old');
+  assert.equal(read(other, 'y'), 'second');
+});
+
+test('project negations cannot override credential exclusions, even in nested folders', async () => {
+  const { dir, storage, service } = project({ '.gitignore': '!.env\n!*.key\n!.ssh/\n', '.env': 'dummy',
+    '.ssh/config': 'dummy', 'src/private.key': 'dummy', 'src/.docker/config.json': 'dummy', '.env.sample': 'ok' });
+  const start = await service.begin('start');
+  assert.deepEqual(storedFiles(storage, dir, start[dir]), ['.env.sample', '.gitignore']);
+  const hash = cp.execFileSync('git', ['hash-object', '--stdin'], { input: 'dummy', encoding: 'utf8' }).trim();
+  assert.notEqual(cp.spawnSync('git', ['--git-dir=' + shadowDir(storage, dir), 'cat-file', '-e', hash]).status, 0);
+});
+
+test('undo refuses to overwrite an excluded directory and keeps its undo record', async () => {
+  const { dir, service } = project({ a: 'base' });
+  const start = await service.begin('start');
+  write(dir, 'x', 'restore');
+  assert.equal((await service.restore(await service.plan(start))).restored, 1);
+  write(dir, 'x/.env', 'keep');
+  assert.ok((await service.undoLast()).errors.length);
+  assert.equal(read(dir, 'x/.env'), 'keep');
+  fs.rmSync(path.join(dir, 'x'), { recursive: true });
+  assert.equal((await service.undoLast()).restored, 1);
+  assert.equal(read(dir, 'x'), 'restore');
+});
+
+test('newly ignored paths are protected, including nested files', async () => {
+  const { dir, service } = project({ 'build/data': 'old' });
+  const start = await service.begin('start');
+  write(dir, '.gitignore', 'build/\n');
+  write(dir, 'build/data', 'keep');
+  const plan = await service.plan(start);
+  assert.ok((await service.restore(plan)).errors.length);
+  assert.equal(read(dir, 'build/data'), 'keep');
+  assert.equal(read(dir, '.gitignore'), 'build/\n');
+});
+
+test('upgrade keeps clean v2 snapshots and invalidates a store containing a protected path', async () => {
+  const { dir, storage, service } = project({ x: 'old' });
+  const start = await service.begin('start');
+  write(dir, 'x', 'new');
+  await service.begin('second');
+  const shadow = shadowDir(storage, dir);
+  const marker = path.join(shadow, 'CODICO-CHECKPOINTS.txt');
+  fs.writeFileSync(marker, 'Rules: 2\n');
+  assert.equal((await service.plan(start)).files, 1);
+  assert.match(fs.readFileSync(marker, 'utf8'), /Rules: 3/);
+  write(dir, '.env', 'dummy');
+  cp.execFileSync('git', ['--git-dir=' + shadow, '--work-tree=' + dir, 'add', '-f', '.env'], { cwd: dir });
+  fs.writeFileSync(marker, 'Rules: 2\n');
+  assert.equal(await service.plan(start), undefined);
+  assert.equal(read(dir, '.env'), 'dummy');
 });

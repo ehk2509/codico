@@ -47,7 +47,10 @@ export async function rewindFiles(stack: UndoRedoStack, turnIds: readonly string
     // record of Codico's edits is used, as before.
     if (checkpoints && checkpoint) {
         // What is only in an editor is not on disk yet: save it, so the rewind can be undone to exactly this
-        if (!automated) { await vscode.workspace.saveAll(false); }
+        if (!automated && !await vscode.workspace.saveAll(false)) {
+            void vscode.window.showWarningMessage('Codico: rewind cancelled because some files could not be saved.');
+            return false;
+        }
         const durable = await checkpoints.plan(checkpoint);
         if (durable) {
             let answer: string | undefined = REWIND_ALL;
@@ -57,7 +60,17 @@ export async function rewindFiles(stack: UndoRedoStack, turnIds: readonly string
                 if (!answer) { return false; }
             }
             if (answer === REWIND_ALL) {
+                if (!automated && !await vscode.workspace.saveAll(false)) {
+                    void vscode.window.showWarningMessage('Codico: rewind cancelled because some files could not be saved.');
+                    return false;
+                }
                 const outcome = await checkpoints.restore(durable);
+                if (outcome.errors.length) {
+                    if (!automated) {
+                        void vscode.window.showWarningMessage('Codico: rewind incomplete. Conversation kept. ' + outcome.errors.join('; '));
+                    }
+                    return false;
+                }
                 // The session's own record describes files that have just been replaced
                 stack.forget(turnIds);
                 if (!automated) {
@@ -92,7 +105,10 @@ export function workspaceCheckpoints(globalStorage: string): CheckpointService {
 
 /** "Codico: Undo Last Rewind": the files as they were just before the last rewind. */
 export async function undoLastRewind(checkpoints: CheckpointService): Promise<void> {
-    await vscode.workspace.saveAll(false);
+    if (!await vscode.workspace.saveAll(false)) {
+        void vscode.window.showWarningMessage('Codico: undo cancelled because some files could not be saved.');
+        return;
+    }
     const result = await checkpoints.undoLast();
     if (!result) { void vscode.window.showInformationMessage('Codico: there is no rewind to undo in this workspace.'); return; }
     void vscode.window.showInformationMessage(result.errors.length

@@ -1,6 +1,7 @@
 import * as nodeCrypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { compileIgnoreRules, ignoredByRules } from './ignorePattern';
 import { git, GitResult } from './backgroundGit';
 
 /**
@@ -24,8 +25,8 @@ export const SENSITIVE = [
     '.aws/', '.ssh/', '.gnupg/', '.kube/', '.azure/', '.docker/config.json',
 ];
 const ALWAYS_EXCLUDED = [...REBUILT, ...SENSITIVE];
-/** Changed whenever the exclusions change: a store made under older rules is deleted, since it may hold what the new rules keep out. */
-const RULES_VERSION = 2;
+/** Only reuse older stores after checking their contents against current exclusions. */
+const RULES_VERSION = 3;
 const MARKER = 'CODICO-CHECKPOINTS.txt';
 const SNAPSHOT_REFS = 'refs/codico/cp/';
 
@@ -42,21 +43,42 @@ export function shadowDir(storageRoot: string, workTree: string): string {
  * whatever the user's own git configuration would add: hooks, signing, line-ending
  * conversion. A snapshot must be the bytes on disk and must run nothing.
  */
-function run(shadow: string, workTree: string, args: string[], timeoutMs = 120_000): Promise<GitResult> {
+function run(shadow: string, workTree: string, args: string[], timeoutMs = 120_000, input?: string): Promise<GitResult> {
     return git(workTree, [
         `--git-dir=${shadow}`, `--work-tree=${workTree}`,
         '-c', `core.hooksPath=${path.join(shadow, 'no-hooks')}`, '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false',
         '-c', 'core.fsmonitor=false', '-c', 'core.quotepath=false', '-c', 'core.logAllRefUpdates=false', '-c', 'user.name=Codico', '-c', 'user.email=codico@localhost', '-c', 'gc.auto=200', '-c', 'advice.addEmbeddedRepo=false',
-        ...args], timeoutMs);
+        ...args], timeoutMs, input);
 }
 
 const sha = (text: string) => /^[0-9a-f]{40,64}$/.exec(text.trim())?.[0];
 
+// Version 2 allowed project negations. Preserve clean history on upgrade. A failed
+// scan must stop the upgrade, never trigger deletion of an unverified store.
+async function cleanLegacyStore(shadow: string, workTree: string): Promise<boolean> {
+    async function list(args: string[]): Promise<string[]> {
+        const result = await run(shadow, workTree, args);
+        if (!result.ok || result.stdout.includes('\uFFFD')) { throw new Error('Cannot verify legacy checkpoint store'); }
+        return result.stdout.split('\0').filter(Boolean);
+    }
+    if ((await list(['ls-files', '-z'])).some(excluded)) { return false; }
+    const trees = await list(['log', '--all', '--format=%T', '-z']);
+    for (const tree of new Set(trees)) {
+        if ((await list(['ls-tree', '-r', '-z', '--name-only', tree])).some(excluded)) { return false; }
+    }
+    return true;
+}
+
 async function ensureRepository(shadow: string, workTree: string): Promise<boolean> {
     if (fs.existsSync(path.join(shadow, 'HEAD'))) {
         let rules = '';
-        try { rules = await fs.promises.readFile(path.join(shadow, MARKER), 'utf8'); } catch { /* an older store has no rules line */ }
-        if (rules.includes(`Rules: ${RULES_VERSION}\n`)) { return true; }
+        try { rules = await fs.promises.readFile(path.join(shadow, MARKER), 'utf8'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
+        if (rules.endsWith(`Rules: ${RULES_VERSION}\n`)) { return true; }
+        if (rules.endsWith('Rules: 2\n') && await cleanLegacyStore(shadow, workTree)) {
+            await fs.promises.writeFile(path.join(shadow, MARKER), rules.replace(/Rules: 2\n$/, 'Rules: ' + RULES_VERSION + '\n'));
+            return true;
+        }
         await fs.promises.rm(shadow, { recursive: true, force: true });
     }
     // Readable by this user only: it holds a copy of the project's files
@@ -71,15 +93,27 @@ async function ensureRepository(shadow: string, workTree: string): Promise<boole
     return true;
 }
 
+// Project negations can override info/exclude. Filter names before Git hashes any new
+// content, including descendants of protected directories and nested Docker configs.
+const exclusions = compileIgnoreRules(ALWAYS_EXCLUDED.join('\n'));
+function excluded(name: string): boolean {
+    const parts = name.split('/');
+    return parts.some((_, i) => ignoredByRules(exclusions, parts.slice(0, i + 1).join('/')));
+}
+
 /** Records the folder as it is now. Returns the snapshot's id, or undefined when git is missing or failed. */
 export async function takeSnapshot(storageRoot: string, workTree: string, label: string): Promise<string | undefined> {
     const shadow = shadowDir(storageRoot, workTree);
     if (!await ensureRepository(shadow, workTree)) { return undefined; }
-    const added = await run(shadow, workTree, ['add', '--all', '--ignore-errors', '.']);
-    if (!added.ok && !/ignored|embedded/i.test(added.stderr)) {
-        // Some files could not be read (locked, vanished meanwhile): the snapshot holds the rest
-        if (!fs.existsSync(path.join(shadow, 'index'))) { return undefined; }
-    }
+    // Drop newly ignored files even if they were tracked by an earlier checkpoint.
+    const ignored = await run(shadow, workTree, ['ls-files', '-ci', '--exclude-standard', '-z']);
+    if (!ignored.ok || ignored.stdout.includes('\uFFFD')) { return undefined; }
+    if (ignored.stdout && !(await run(shadow, workTree, ['update-index', '--force-remove', '-z', '--stdin'], 120_000, ignored.stdout)).ok) { return undefined; }
+    if (!(await run(shadow, workTree, ['add', '-u'])).ok) { return undefined; }
+    const files = await run(shadow, workTree, ['ls-files', '-o', '--exclude-standard', '-z']);
+    if (!files.ok || files.stdout.includes('\uFFFD')) { return undefined; }
+    const names = files.stdout.split('\0').filter(name => name && !name.endsWith('/') && !excluded(name));
+    if (names.length && !(await run(shadow, workTree, ['update-index', '--add', '-z', '--stdin'], 120_000, names.join('\0') + '\0')).ok) { return undefined; }
     // Each snapshot stands alone, under a name that carries its time: old ones can then be dropped without rewriting anything
     const tree = sha((await run(shadow, workTree, ['write-tree'])).stdout);
     if (!tree) { return undefined; }
@@ -105,14 +139,14 @@ export async function pruneSnapshots(storageRoot: string, workTree: string, days
 
 export async function snapshotExists(storageRoot: string, workTree: string, snapshot: string): Promise<boolean> {
     const shadow = shadowDir(storageRoot, workTree);
-    if (!sha(snapshot) || !fs.existsSync(path.join(shadow, 'HEAD'))) { return false; }
+    if (!sha(snapshot) || !fs.existsSync(path.join(shadow, 'HEAD')) || !await ensureRepository(shadow, workTree)) { return false; }
     return (await run(shadow, workTree, ['cat-file', '-e', `${snapshot}^{commit}`])).ok;
 }
 
 /** What differs between two snapshots, as seen from the newer one: what going back would undo. */
 export async function changesBetween(storageRoot: string, workTree: string, older: string, newer: string): Promise<ChangedFile[]> {
     const diff = await run(shadowDir(storageRoot, workTree), workTree, ['diff', '--name-status', '--no-renames', '-z', older, newer]);
-    if (!diff.ok) { return []; }
+    if (!diff.ok) { throw new Error('Cannot compare checkpoint trees'); }
     const parts = diff.stdout.split('\0').filter(Boolean);
     const files: ChangedFile[] = [];
     for (let i = 0; i + 1 < parts.length; i += 2) {
@@ -121,26 +155,44 @@ export async function changesBetween(storageRoot: string, workTree: string, olde
     return files;
 }
 
-/**
- * Makes the folder what it was at the snapshot: changed files are put back, files created
- * since are deleted, deleted files return. Files excluded from snapshots are not touched.
- * The folder must have been snapshotted just before, so that nothing in it is unrecorded.
- */
-export async function restoreSnapshot(storageRoot: string, workTree: string, snapshot: string): Promise<{ error?: string }> {
-    const shadow = shadowDir(storageRoot, workTree);
-    const reset = await run(shadow, workTree, ['reset', '--hard', '--quiet', snapshot]);
-    return reset.ok ? {} : { error: reset.stderr.trim().split('\n')[0] || 'git could not restore the snapshot' };
+// Git can replace an ignored directory during a file/directory transition. List
+// untracked paths WITHOUT ignore rules, collapsing whole untracked directories.
+// A target file must not replace an unrecorded path or any of its descendants.
+async function checkUntracked(shadow: string, workTree: string, changes: ChangedFile[], collapse = true): Promise<string | undefined> {
+    const other = await run(shadow, workTree, ['ls-files', '--others', ...(collapse ? ['--directory'] : []), '-z']);
+    if (!other.ok || other.stdout.includes('\uFFFD')) { return 'Cannot verify excluded files'; }
+    const normalize = (name: string) => process.platform === 'linux' ? name : name.normalize('NFC').toLowerCase();
+    const writes = new Set(changes.filter(c => c.status !== 'added').map(c => normalize(c.path)));
+    const parents = new Set<string>();
+    for (const name of writes) {
+        for (let i = name.indexOf('/'); i >= 0; i = name.indexOf('/', i + 1)) { parents.add(name.slice(0, i)); }
+    }
+    for (const entry of other.stdout.split('\0')) {
+        if (!entry) { continue; }
+        const name = normalize(entry.replace(/\/$/, ''));
+        if (collapse && entry.endsWith('/') && parents.has(name)) {
+            return checkUntracked(shadow, workTree, changes, false);
+        }
+        if (!entry.endsWith('/') && parents.has(name)) { return 'An excluded file blocks restoration: ' + entry; }
+        for (let part = name; part; part = part.substring(0, part.lastIndexOf('/'))) {
+            if (writes.has(part)) { return 'Rewind would overwrite excluded data: ' + entry; }
+        }
+    }
+    return undefined;
+}
+
+export async function restoreSnapshot(storageRoot: string, workTree: string, current: string, target: string, changes: ChangedFile[], dryRun = false): Promise<{ error?: string }> {
+    const error = await checkUntracked(shadowDir(storageRoot, workTree), workTree, changes);
+    if (error) { return { error }; }
+    const result = await run(shadowDir(storageRoot, workTree), workTree,
+        ['read-tree', '-m', '-u', ...(dryRun ? ['--dry-run'] : []), current, target]);
+    return result.ok ? {} : { error: result.stderr.trim().split('\n')[0] || 'git could not restore the snapshot' };
 }
 
 /** Keeps a snapshot from being cleaned up although nothing follows it any more (the state before a rewind). */
 export async function keepSnapshot(storageRoot: string, workTree: string, name: string, snapshot: string): Promise<void> {
-    await run(shadowDir(storageRoot, workTree), workTree, ['update-ref', `refs/codico/${name}`, snapshot]);
-}
-
-export async function keptSnapshot(storageRoot: string, workTree: string, name: string): Promise<string | undefined> {
-    const shadow = shadowDir(storageRoot, workTree);
-    if (!fs.existsSync(path.join(shadow, 'HEAD'))) { return undefined; }
-    return sha((await run(shadow, workTree, ['rev-parse', '--verify', '--quiet', `refs/codico/${name}`])).stdout);
+    const saved = await run(shadowDir(storageRoot, workTree), workTree, ['update-ref', `refs/codico/${name}`, snapshot]);
+    if (!saved.ok) { throw new Error('Cannot save undo checkpoint'); }
 }
 
 export async function deleteSnapshots(storageRoot: string, workTree: string): Promise<void> {
