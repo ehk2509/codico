@@ -2,6 +2,17 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Changed
+
+- Each request to the model now begins with the exact text of the request before it, so hosted APIs serve most of it from their prompt cache, and local servers (Ollama, llama.cpp) reuse the work already done on it instead of processing the whole conversation again at every step. Before, older tool results were rewritten as they aged (or once a file read earlier was edited), which changed the start of the request at nearly every step. They are now trimmed together, only when trimming saves enough to be worth one cache miss. In a simulated 40-step session, the share of each request that repeats the previous one rose from 75% to 92% with a hosted model, and from 8% to 80% with a 32k-token local window. A file read again unchanged is sent as a short pointer to the earlier copy. Applies to the editor agent and the standalone CLI.
+- Claude (direct API): Claude 4 and later get 32,000 output tokens instead of 8,192 (`CODICO_MAX_OUTPUT_TOKENS` overrides it). Claude 5 models always think, and their thinking counts against this allowance, so a large file could be cut off mid-reply. The effort setting is now sent to the models that take it (Opus 4.5 and later, Sonnet 4.6 and later, Claude 5), and Claude 5 models return a summary of their thinking, shown while they work instead of a silent wait; how much they think, and its cost, are unchanged. A model that refuses these options, or a rate limit that refuses the larger allowance, gets the request again without them.
+
+### Added
+
+- Standalone CLI: `--effort low|medium|high` and `codico config set effort` choose how hard reasoning models think (it was always medium).
+
 ## 0.10.0 - 2026-12-18
 
 ### Added

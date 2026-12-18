@@ -16,7 +16,7 @@ import { streamAuthenticatedCli } from './cliProviders';
 import { CliWeb } from './web';
 import { compactThreshold, compactionBudgets, isContextOverflow, probeLocalServer } from '../localServer';
 import { buildCompactedHistory, messageText, planCompaction, summarizerPrompt, summaryProblem } from '../historyCompaction';
-import { projectHistoryForModel, toolResultBudget } from '../contextProjection';
+import { StableHistoryProjector, stableSlackBudget, toolResultBudget } from '../contextProjection';
 import { ToolBatch } from './toolBatch';
 import type { CheckReport } from './turnChecks';
 
@@ -109,6 +109,8 @@ export interface StandaloneConfig {
     permissions?: CliPermission;
     approve?: CliApproval;
     maxSteps?: number;
+    /** Reasoning effort for models that take one (default medium). */
+    effort?: 'low' | 'medium' | 'high';
     ollamaUrl?: string;
     onEvent?: (event: StandaloneEvent) => void;
     project?: ProjectContext;
@@ -130,6 +132,7 @@ export class StandaloneAgent {
     private activePlan = '';
     /** Prompt size the provider reported for the last request (0 when unknown or after compaction). */
     private lastPromptTokens = 0;
+    private readonly projector = new StableHistoryProjector();
     private readonly config: StandaloneConfig;
     private readonly listeners = new Set<(event: StandaloneEvent) => void>();
 
@@ -221,12 +224,13 @@ export class StandaloneAgent {
 
     private provider(history: ChatMessage[], signal: AbortSignal, tools: NativeToolDefinition[], systemOverride?: string): AsyncIterable<StreamChunk> {
         const model = this.config.model;
+        const effort = this.config.effort ?? 'medium';
         const system = systemOverride ?? this.systemPrompt();
         if (model.startsWith('claude-code/') || model.startsWith('chatgpt/')) {
             return streamAuthenticatedCli(model, history, system, signal);
         }
         if (model.startsWith('ollama/')) {
-            return streamLocalOpenAICompat(this.config.ollamaUrl ?? 'http://localhost:11434', history, model.slice(7), undefined, signal, 'medium', system, tools);
+            return streamLocalOpenAICompat(this.config.ollamaUrl ?? 'http://localhost:11434', history, model.slice(7), undefined, signal, effort, system, tools);
         }
         const direct = parseDirectModelId(model);
         if (direct) {
@@ -234,12 +238,12 @@ export class StandaloneAgent {
             if (!keyName) { throw new Error(`Unsupported provider: ${direct.providerId}`); }
             const key = process.env[keyName];
             if (!key) { throw new Error(`${keyName} is required for model ${model}`); }
-            return streamDirect(key, history, direct.providerId, direct.modelId, undefined, signal, 'medium', system, tools);
+            return streamDirect(key, history, direct.providerId, direct.modelId, undefined, signal, effort, system, tools);
         }
         if (model.startsWith('direct:')) { throw new Error(`Invalid direct model: ${model}`); }
         const apiKey = process.env.OPENROUTER_API_KEY;
         if (!apiKey) { throw new Error('OPENROUTER_API_KEY is required. Alternatively select --model direct:provider/model or ollama/model.'); }
-        return streamOpenRouter(apiKey, history, model, undefined, signal, 'medium', system, tools);
+        return streamOpenRouter(apiKey, history, model, undefined, signal, effort, system, tools);
     }
 
     /** The context window (tokens) of the model, when known: from config, or asked from a local server. */
@@ -253,15 +257,20 @@ export class StandaloneAgent {
         } catch { return undefined; }
     }
 
-    /** The history as sent: old, large tool results trimmed to a size that suits the window. */
+    /**
+     * The history as sent: old, large tool results trimmed to a size that suits the window. Messages
+     * keep the form they were first sent in until a trim is worth it, so the provider can reuse its
+     * cache of the conversation so far (see StableHistoryProjector).
+     */
     private outgoingHistory(window?: number): ChatMessage[] {
-        if (!window) { return projectHistoryForModel(this.history).history; }
+        if (!window) { return this.projector.project(this.history).history; }
         const chars = window * CHARS_PER_TOKEN;
-        return projectHistoryForModel(this.history, {
+        return this.projector.project(this.history, {
             maxLargeResultChars: Math.max(6000, Math.floor(chars * 0.15)),
             maxWorkingSetChars: Math.max(6000, Math.floor(chars * 0.3)),
             maxCurrentReadChars: Math.floor(chars * 0.3),
             maxToolChars: toolResultBudget(window),
+            maxSlackChars: stableSlackBudget(window),
         }).history;
     }
 

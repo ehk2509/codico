@@ -370,3 +370,22 @@ test('packaged CLI across a local streaming provider reports failed checks to au
   assert.deepEqual(requests[1].messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), ['tool0', 'tool1']);
   assert.match(requests[2].messages.at(-1).content, /Verification/);
 });
+
+test('each model request starts with the previous one, so the provider can serve it from its cache', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'big.js', Array.from({ length: 400 }, (_, i) => `const value${i} = ${i};`).join('\n'));
+  const { agent, seen } = scripted(cwd, [
+    [read('big.js', 'r1')],
+    [say('Checking the folder.'), call('list_directory', { dirpath: '.' }, 'l1')],
+    [read('big.js', 'r2')],
+    [say('Done.')],
+  ]);
+  await agent.run('inspect big.js', signal);
+  assert.equal(seen.length, 4);
+  for (let i = 1; i < seen.length; i++) {
+    assert.deepEqual(seen[i].slice(0, seen[i - 1].length), seen[i - 1], `request ${i + 1} extends request ${i}`);
+  }
+  const reads = seen[3].filter(m => m.role === 'tool' && m.toolName === 'read_file');
+  assert.ok(reads[0].content.includes('value0 = 0'), 'the first read is sent as it was read');
+  assert.match(reads[1].content, /^\[Same result as an earlier read_file call/, 'the unchanged re-read points to it');
+});

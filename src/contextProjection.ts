@@ -5,9 +5,25 @@ export function toolResultBudget(contextTokens?: number): number | undefined {
     return contextTokens ? Math.floor(contextTokens * 3 * 0.35) : undefined;
 }
 
-/** Editor reads must see exactly the lines the next model request will retain. */
+/** Extra characters a request may keep, beyond the plain projection, before older results are trimmed: 10% of the window. */
+export function stableSlackBudget(contextTokens?: number): number | undefined {
+    return contextTokens ? Math.floor(contextTokens * 3 * 0.1) : undefined;
+}
+
+/** One projector per conversation: a compacted or another thread's history is a new array and starts afresh. */
+const editorProjectors = new WeakMap<ChatMessage[], StableHistoryProjector>();
+
+/**
+ * The history as the editor agent sends it. Editor reads must see exactly the lines the next model
+ * request will retain, so the request and the read_file tool both take it from here.
+ */
 export function projectEditorHistory(history: ChatMessage[], contextTokens?: number): HistoryProjection {
-    return projectHistoryForModel(history, { maxToolChars: toolResultBudget(contextTokens) });
+    let projector = editorProjectors.get(history);
+    if (!projector) {
+        projector = new StableHistoryProjector();
+        editorProjectors.set(history, projector);
+    }
+    return projector.project(history, { maxToolChars: toolResultBudget(contextTokens), maxSlackChars: stableSlackBudget(contextTokens) });
 }
 
 export interface HistoryProjection {
@@ -297,4 +313,106 @@ export function projectHistoryForModel(
         }
     }
     return { history: projected, omittedMessages, omittedChars };
+}
+
+export interface StableProjectionOptions extends HistoryProjectionOptions {
+    /** At most this many extra characters are kept before older results are trimmed (a cap for small windows). */
+    maxSlackChars?: number;
+}
+
+/** Below this many characters, trimming is not worth making the provider process the conversation again. */
+const MIN_TRIM_CHARS = 24_000;
+
+function contentChars(message: ChatMessage): number {
+    return typeof message.content === 'string' ? message.content.length : JSON.stringify(message.content ?? '').length;
+}
+
+function isToolResult(message: ChatMessage): boolean {
+    return message.role === 'tool' ||
+        (message.role === 'user' && typeof message.content === 'string' && message.content.startsWith('[Tool Results]'));
+}
+
+function repeatMarker(message: ChatMessage): string {
+    if (message.role === 'tool') {
+        return `[Same result as an earlier ${message.toolName} call in this conversation: it has not changed since. Use that result.]`;
+    }
+    // Still a tool-results message for everything that recognises one by its start
+    return '[Tool Results] [Same results as earlier in this conversation: they have not changed since. Use those.]';
+}
+
+/**
+ * Keeps the history sent to the model append-only between trims, so that each request begins with
+ * the exact text of the one before. Providers serve that prefix from their prompt cache (hosted
+ * APIs) or reuse its computed state (Ollama, llama.cpp) instead of processing it again.
+ *
+ * `projectHistoryForModel` alone is recomputed from the whole conversation each time: as results
+ * age or a file read earlier is edited, older messages turn into short markers, which changes the
+ * text near the start of the request and makes the provider process everything after it again, on
+ * every step. Here a message keeps the form in which it was first sent. Older results are trimmed
+ * all at once, only when what the plain projection would leave out has grown past a threshold:
+ * one cache miss for many steps instead of one per step. A result identical to one already sent
+ * in full is sent as a short pointer to it, so the earlier copy stays where it is.
+ */
+export class StableHistoryProjector {
+    private sources: ChatMessage[] = [];
+    private contents: unknown[] = [];
+    private sent: ChatMessage[] = [];
+    /** Times messages already sent were trimmed (each one costs the provider's cache for the rest of the request). */
+    trims = 0;
+
+    project(history: ChatMessage[], options: StableProjectionOptions = {}): HistoryProjection {
+        const fresh = projectHistoryForModel(history, options).history;
+        // The messages unchanged since the last request: a message edited in place (a steering note
+        // appended to the last one), a rollback or a compaction ends the shared prefix there.
+        let same = 0;
+        const limit = Math.min(history.length, this.sources.length);
+        while (same < limit && history[same] === this.sources[same] && history[same].content === this.contents[same]) { same++; }
+
+        const stable = this.sent.slice(0, same);
+        const sentWhole = new Set<string>();
+        for (let index = 0; index < same; index++) {
+            const message = stable[index];
+            if (message === history[index] && isToolResult(message) && typeof message.content === 'string' &&
+                message.content.length >= MIN_DEDUPLICATED_CHARS) { sentWhole.add(message.content); }
+        }
+        for (let index = same; index < history.length; index++) {
+            const original = history[index];
+            const content = original.content;
+            if (isToolResult(original) && typeof content === 'string' && content.length >= MIN_DEDUPLICATED_CHARS) {
+                if (sentWhole.has(content)) {
+                    stable.push({ ...original, content: repeatMarker(original) });
+                    continue;
+                }
+                if (fresh[index] === original) { sentWhole.add(content); }
+            }
+            stable.push(fresh[index]);
+        }
+
+        let excess = 0;
+        let freshChars = 0;
+        let rewritesSent = false;
+        for (let index = 0; index < history.length; index++) {
+            freshChars += contentChars(fresh[index]);
+            if (stable[index] === fresh[index]) { continue; }
+            excess += contentChars(stable[index]) - contentChars(fresh[index]);
+            if (index < same) { rewritesSent = true; }
+        }
+        const slack = Math.min(options.maxSlackChars ?? Infinity, Math.max(MIN_TRIM_CHARS, Math.floor(freshChars * 0.25)));
+        const trim = excess > slack;
+        if (trim && rewritesSent) { this.trims++; }
+        const projected = trim ? fresh : stable;
+
+        this.sources = [...history];
+        this.contents = history.map(message => message.content);
+        this.sent = projected;
+
+        let omittedMessages = 0;
+        let omittedChars = 0;
+        projected.forEach((message, index) => {
+            if (message === history[index]) { return; }
+            omittedMessages++;
+            omittedChars += Math.max(0, contentChars(history[index]) - contentChars(message));
+        });
+        return { history: projected, omittedMessages, omittedChars };
+    }
 }

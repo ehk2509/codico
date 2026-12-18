@@ -11,6 +11,7 @@ export interface UserConfig {
     model?: string;
     ollamaUrl?: string;
     maxSteps?: number;
+    effort?: 'low' | 'medium' | 'high';
     verbose?: boolean;
 }
 
@@ -18,6 +19,7 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     model: 'Default model ID (e.g. ollama/qwen2.5-coder:7b, direct:anthropic/claude-sonnet-5-5)',
     ollamaUrl: 'Base URL of a local Ollama / OpenAI-compatible server',
     maxSteps: 'Default max model requests per turn (1-100, default 50)',
+    effort: 'How hard the model thinks: low, medium or high (default medium)',
     verbose: 'Show full tool output in the transcript (true/false)',
 };
 
@@ -36,6 +38,9 @@ function validate(key: string, value: unknown): unknown {
             if (!Number.isInteger(n) || n < 1 || n > 100) { throw new Error('maxSteps must be an integer from 1 to 100'); }
             return n;
         }
+        case 'effort':
+            if (value === 'low' || value === 'medium' || value === 'high') { return value; }
+            throw new Error('effort must be low, medium or high');
         case 'verbose':
             if (typeof value === 'boolean') { return value; }
             if (value === 'true' || value === 'false') { return value === 'true'; }
