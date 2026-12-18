@@ -94,3 +94,55 @@ test('an output-token rate limit gets the old allowance instead of failing every
   assert.deepEqual(bodies.map(b => b.max_tokens), [32000, 8192]);
   assert.deepEqual(bodies[1].output_config, { effort: 'medium' }, 'the other options stay');
 });
+
+test('a tool call the output limit cut off ends as a max_tokens finish, not as an error', async t => {
+  const { endpoint } = await withClaude(t, (body, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sse('message_start', { message: { usage: { input_tokens: 10 } } }));
+    res.write(sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'write_file', input: {} } }));
+    res.write(sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"filepath":"a.js","content":"module.exp' } }));
+    res.write(sse('content_block_stop', { index: 0 }));
+    res.write(sse('message_delta', { delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 32000 } }));
+    res.end(sse('message_stop', {}));
+  });
+  const chunks = await ask('claude-opus-4-8', endpoint);
+  assert.equal(chunks.some(c => c.type === 'stream_error'), false);
+  assert.equal(chunks.some(c => c.type === 'native_tool'), false);
+  assert.ok(chunks.some(c => c.type === 'finish' && c.reason === 'max_tokens'));
+});
+
+test('a refusal that stops a tool call midway is reported as the refusal, not as malformed arguments', async t => {
+  const { endpoint } = await withClaude(t, (body, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sse('message_start', { message: { usage: { input_tokens: 10 } } }));
+    res.write(sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'run_command', input: {} } }));
+    res.write(sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"nm' } }));
+    res.write(sse('content_block_stop', { index: 0 }));
+    res.write(sse('message_delta', { delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber' } }, usage: { output_tokens: 9 } }));
+    res.end(sse('message_stop', {}));
+  });
+  const chunks = await ask('claude-opus-5-5', endpoint);
+  assert.equal(chunks.some(c => c.type === 'stream_error'), false);
+  assert.equal(chunks.some(c => c.type === 'native_tool'), false);
+  assert.ok(chunks.some(c => c.type === 'finish' && c.reason === 'refusal' && c.detail === 'cyber'));
+});
+
+test('malformed tool arguments in a finished reply are still an error; a refusal carries its category', async t => {
+  const { endpoint } = await withClaude(t, (body, res, n) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(sse('message_start', { message: { usage: { input_tokens: 10 } } }));
+    if (n === 1) {
+      res.write(sse('content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'read_file', input: {} } }));
+      res.write(sse('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: '{"filepath":' } }));
+      res.write(sse('content_block_stop', { index: 0 }));
+      res.write(sse('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } }));
+    } else {
+      res.write(sse('message_delta', { delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'cyber' } }, usage: { output_tokens: 0 } }));
+    }
+    res.end(sse('message_stop', {}));
+  });
+  const first = await ask('claude-opus-4-8', endpoint);
+  assert.ok(first.some(c => c.type === 'stream_error' && /malformed native tool arguments for read_file/.test(c.message)));
+  const second = await ask('claude-opus-4-8', endpoint);
+  assert.ok(second.some(c => c.type === 'finish' && c.reason === 'refusal' && c.detail === 'cyber'));
+});

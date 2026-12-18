@@ -8,10 +8,22 @@ All notable changes to Codico will be documented in this file.
 
 - Each request to the model now begins with the exact text of the request before it, so hosted APIs serve most of it from their prompt cache, and local servers (Ollama, llama.cpp) reuse the work already done on it instead of processing the whole conversation again at every step. Before, older tool results were rewritten as they aged (or once a file read earlier was edited), which changed the start of the request at nearly every step. They are now trimmed together, only when trimming saves enough to be worth one cache miss. In a simulated 40-step session, the share of each request that repeats the previous one rose from 75% to 92% with a hosted model, and from 8% to 80% with a 32k-token local window. A file read again unchanged is sent as a short pointer to the earlier copy. Applies to the editor agent and the standalone CLI.
 - Claude (direct API): Claude 4 and later get 32,000 output tokens instead of 8,192 (`CODICO_MAX_OUTPUT_TOKENS` overrides it). Claude 5 models always think, and their thinking counts against this allowance, so a large file could be cut off mid-reply. The effort setting is now sent to the models that take it (Opus 4.5 and later, Sonnet 4.6 and later, Claude 5), and Claude 5 models return a summary of their thinking, shown while they work instead of a silent wait; how much they think, and its cost, are unchanged. A model that refuses these options, or a rate limit that refuses the larger allowance, gets the request again without them.
+- Standalone CLI: `search_files` and `find_files` use ripgrep when it is installed. In a 50,000-file project a search took 157 ms instead of 1.6 s with the built-in search, and files listed in `.gitignore` are left out, as in the editor. Without ripgrep, the built-in search looks at up to 100,000 files and folders (it stopped at 10,000 without saying so, and could answer "No matches" for code that exists) and says when it stopped early. Secrets, `.codicoignore` and `.copilotignore` stay excluded; an `rg` inside the project (such as `node_modules/.bin`) is never run.
+- Standalone CLI: a `search_files` glob without a folder (`*.ts`) now matches in every folder, not only at the top of the project, and `*.{ts,tsx}` picks either extension.
 
 ### Added
 
 - Standalone CLI: `--effort low|medium|high` and `codico config set effort` choose how hard reasoning models think (it was always medium).
+- Standalone CLI: the spinner shows the last words of the model's thinking while it works (Claude 5, DeepSeek, local thinking models).
+- `codico doctor` reports whether ripgrep was found. `npm run eval:runtime` reports `cachePrefixPct`, the share of each request that repeats the one before (v0.10.0: 66.8%, now 95.8%).
+
+### Fixed
+
+- Standalone CLI: a reply cut off at the model's output limit ended the turn with "Model response ended prematurely". The CLI now asks the model to continue in smaller steps; the cut reply's tool calls are not run, since one may be unfinished. A tool call cut off this way, or by a refusal or a provider error, is no longer reported as "malformed native tool arguments", which hid the real reason (Claude, OpenRouter and OpenAI-compatible providers, in the editor too).
+- When Claude declines a request, the CLI and the chat panel say so in plain words instead of an empty answer or "Stream ended: refusal"; the CLI also gives the category Claude names ("The model declined this request (cyber)").
+- Standalone CLI: a reply the provider ended with an error (OpenRouter's `error` finish) was taken as the final answer. The turn now stops and says so.
+- When a reply fills the model's context window (Claude's `model_context_window_exceeded`), the CLI compacts the conversation and asks again once, as it does for a request refused for its size. The chat panel says why the reply stopped.
+- Standalone CLI: the spinner line could wrap in a narrow terminal and leave a broken line behind on each frame.
 
 ## 0.10.0 - 2026-12-18
 

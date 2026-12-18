@@ -1,6 +1,7 @@
 /** Portable Node.js workspace tools used by Codico outside the VS Code extension host. */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { spawn } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { buildTerminalEnvironment, clipTerminalOutput, runTerminalProcess } from '../terminalProcess';
@@ -34,6 +35,7 @@ function fileGlob(pattern: string): RegExp {
     // Cross-platform: glob syntax always uses '/', even on Windows.
     const normalized = pattern.replace(/\\/g, '/');
     let regex = '^';
+    let braces = 0;
     for (let i = 0; i < normalized.length; i++) {
         const char = normalized[i];
         if (char === '*' && normalized[i + 1] === '*') {
@@ -42,9 +44,89 @@ function fileGlob(pattern: string): RegExp {
             else { regex += '.*'; }
         } else if (char === '*') { regex += '[^/]*'; }
         else if (char === '?') { regex += '[^/]'; }
+        // *.{ts,tsx}: one of the alternatives
+        else if (char === '{' && normalized.indexOf('}', i) > i) { braces++; regex += '(?:'; }
+        else if (char === '}' && braces > 0) { braces--; regex += ')'; }
+        else if (char === ',' && braces > 0) { regex += '|'; }
         else { regex += char.replace(/[\\^$+?.()|{}\[\]]/g, '\\$&'); }
     }
     return new RegExp(regex + '$', 'i');
+}
+
+/** A glob without a folder (`*.ts`) matches at any depth, as in .gitignore and ripgrep. */
+function anyDepth(pattern: string): string {
+    return pattern.replace(/\\/g, '/').includes('/') ? pattern : '**/' + pattern;
+}
+
+/** Entries the portable search visits before it stops and says so (ripgrep has no such limit). */
+const WALK_LIMIT = 100_000;
+
+/** ripgrep options shared by every search: no user config, stable order, '/' paths, the same exclusions as the walk. */
+const RG_BASE = ['--no-config', '--color', 'never', '--no-messages', '--hidden', '--sort', 'path', '--path-separator', '/', '--glob-case-insensitive'];
+const RG_EXCLUDES = [
+    ...[...SKIP_DIRS].flatMap(name => ['--glob', `!${name}/`]),
+    ...[...PROTECTED, '.env*'].flatMap(name => ['--glob', `!${name}`]),
+];
+
+/**
+ * The ripgrep executable on PATH, as an absolute path. Folders inside the workspace (node_modules/.bin
+ * when run through npm) and relative PATH entries are skipped: a cloned project must not be able to
+ * put its own `rg` in front of the user's.
+ */
+export function findRipgrep(workspace: string): string | null {
+    const names = process.platform === 'win32' ? ['rg.exe'] : ['rg'];
+    const real = (folder: string): string | undefined => { try { return fs.realpathSync.native(folder); } catch { return undefined; } };
+    const root = real(workspace) ?? path.resolve(workspace);
+    for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+        if (!entry || !path.isAbsolute(entry)) { continue; }
+        // Compared with links resolved, so a link to a project folder is still inside it
+        const folder = real(entry);
+        if (!folder) { continue; }
+        const inside = path.relative(root, folder);
+        if (!inside || (inside !== '..' && !inside.startsWith('..' + path.sep) && !path.isAbsolute(inside))) { continue; }
+        for (const name of names) {
+            const candidate = path.join(folder, name);
+            try {
+                if (fs.statSync(candidate).isFile()) {
+                    if (process.platform !== 'win32') { fs.accessSync(candidate, fs.constants.X_OK); }
+                    return candidate;
+                }
+            } catch { /* not here */ }
+        }
+    }
+    return null;
+}
+
+/**
+ * Runs ripgrep and hands each output line to `onLine` until it returns true, which stops it.
+ * Resolves with ripgrep's exit code (0 found, 1 nothing found, 2 an error such as a pattern it cannot take).
+ */
+function runRipgrep(rg: string, args: string[], cwd: string, signal: AbortSignal, onLine: (line: string) => boolean): Promise<number | null> {
+    return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const child = spawn(rg, args, { cwd, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+        let rest = '';
+        let stopped = false;
+        const stop = (): void => { if (!stopped) { stopped = true; child.kill(); } };
+        const onAbort = (): void => { stop(); reject(signal.reason ?? new Error('Stopped')); };
+        signal.addEventListener('abort', onAbort, { once: true });
+        child.stdout.setEncoding('utf8');
+        child.stdout.on('data', (chunk: string) => {
+            if (stopped) { return; }
+            const lines = (rest + chunk).split('\n');
+            rest = lines.pop() ?? '';
+            for (const line of lines) {
+                if (onLine(line.replace(/\r$/, ''))) { stop(); resolve(0); return; }
+            }
+        });
+        child.on('error', error => { signal.removeEventListener('abort', onAbort); if (!stopped) { reject(error); } });
+        child.on('close', code => {
+            signal.removeEventListener('abort', onAbort);
+            if (stopped) { return; }
+            if (rest && onLine(rest.replace(/\r$/, ''))) { resolve(0); return; }
+            resolve(code);
+        });
+    });
 }
 
 export class NodeWorkspace {
@@ -52,6 +134,8 @@ export class NodeWorkspace {
     readonly permissions: CliPermission;
     private readonly approve: CliApproval;
     private ignoreRules: CompiledRule[];
+    /** The ripgrep executable, once looked up (null: not installed). */
+    private rg?: string | null;
     private readonly search = new WorkspaceCodeSearch(async signal => {
         const files: Array<{ file: string; absolute: string }> = [];
         await this.walk(this.cwd, (file, absolute) => {
@@ -146,17 +230,19 @@ export class NodeWorkspace {
         return resolved;
     }
 
-    private async walk(folder: string, collect: (relative: string, absolute: string) => Promise<boolean> | boolean, signal: AbortSignal, indexing = false): Promise<void> {
+    /** Walks the workspace; returns true when it stopped at `limit` entries before seeing them all. */
+    private async walk(folder: string, collect: (relative: string, absolute: string) => Promise<boolean> | boolean, signal: AbortSignal, indexing = false, limit = 10_000): Promise<boolean> {
         const pending = [folder];
         let visited = 0;
-        while (pending.length && visited < 10_000) {
+        let truncated = false;
+        while (pending.length && visited < limit) {
             signal.throwIfAborted();
             const current = pending.pop()!;
             let entries: fs.Dirent[];
             try { entries = await fs.promises.readdir(current, { withFileTypes: true }); } catch { continue; }
             for (const item of entries) {
                 signal.throwIfAborted();
-                if (visited++ >= 10_000) { break; }
+                if (visited++ >= limit) { truncated = true; break; }
                 if (item.isSymbolicLink()) { continue; }
                 const absolute = path.join(current, item.name);
                 const relative = path.relative(this.cwd, absolute);
@@ -165,10 +251,79 @@ export class NodeWorkspace {
                     if ((!indexing || !INDEX_SKIP.has(item.name)) && !SKIP_DIRS.has(item.name) && !PROTECTED.has(item.name.toLowerCase()) && !item.name.startsWith('.env')) { pending.push(absolute); }
                 } else if (item.isFile() && !PROTECTED.has(item.name.toLowerCase()) && !item.name.startsWith('.env')) {
                     const done = collect(relative.split(path.sep).join('/'), absolute);
-                    if (typeof done === 'boolean' ? done : await done) { return; }
+                    if (typeof done === 'boolean' ? done : await done) { return false; }
                 }
             }
         }
+        // Folders still queued, or entries left in the last one: the walk stopped at the limit
+        return truncated || pending.length > 0;
+    }
+
+    /** ripgrep, when it is installed and not turned off (CODICO_NO_RIPGREP=1). */
+    private ripgrep(): string | null {
+        if (process.env.CODICO_NO_RIPGREP) { return null; }
+        if (this.rg === undefined) { this.rg = findRipgrep(this.cwd); }
+        return this.rg;
+    }
+
+    /** A path ripgrep found that the walk would also have visited: the same exclusions, the ignore files included. */
+    private searchable(relative: string): boolean {
+        const parts = relative.split('/');
+        for (const [index, name] of parts.entries()) {
+            const lower = name.toLowerCase();
+            if (PROTECTED.has(lower) || lower.startsWith('.env')) { return false; }
+            if (index < parts.length - 1 && SKIP_DIRS.has(name)) { return false; }
+        }
+        return !this.ignored(relative.split('/').join(path.sep));
+    }
+
+    /** search_files through ripgrep; undefined when it is missing or cannot take the pattern (lookarounds). */
+    private async ripgrepSearch(pattern: string, isRegex: boolean, glob: string | undefined, signal: AbortSignal): Promise<string | undefined> {
+        const rg = this.ripgrep();
+        if (!rg) { return undefined; }
+        const matcher = glob ? fileGlob(anyDepth(glob)) : null;
+        const args = [...RG_BASE, '--line-number', '--with-filename', '--no-heading', '--null', '--ignore-case',
+            '--max-filesize', '2M', '--max-columns', '1000', ...(isRegex ? [] : ['--fixed-strings']),
+            ...(glob ? ['--glob', anyDepth(glob)] : []), ...RG_EXCLUDES, '--regexp', pattern];
+        const matches: string[] = [];
+        let code: number | null;
+        try {
+            code = await runRipgrep(rg, args, this.cwd, signal, line => {
+                const nul = line.indexOf('\0');
+                if (nul < 0) { return false; }
+                const file = line.slice(0, nul).replace(/^\.\//, '');
+                const rest = line.slice(nul + 1);
+                const colon = rest.indexOf(':');
+                if (colon < 0 || !this.searchable(file) || (matcher && !matcher.test(file))) { return false; }
+                matches.push(`${file}:${rest.slice(0, colon)}: ${rest.slice(colon + 1).trim().slice(0, 200)}`);
+                return matches.length >= 60;
+            });
+        } catch (error) {
+            if (signal.aborted) { throw error; }
+            return undefined; // could not start it: the portable search
+        }
+        if (code === 2 && !matches.length) { return undefined; }
+        return matches.join('\n').slice(0, TOOL_LIMIT) || 'No matches';
+    }
+
+    /** find_files through ripgrep's file list; undefined when it is missing. */
+    private async ripgrepFiles(base: string, glob: RegExp, signal: AbortSignal): Promise<string | undefined> {
+        const rg = this.ripgrep();
+        if (!rg) { return undefined; }
+        const folder = path.relative(this.cwd, base).split(path.sep).join('/');
+        const found: string[] = [];
+        try {
+            await runRipgrep(rg, [...RG_BASE, '--files', ...RG_EXCLUDES, ...(folder ? ['--', folder] : [])], this.cwd, signal, line => {
+                const file = line.replace(/^\.\//, '');
+                if (!file || !this.searchable(file) || !glob.test(file)) { return false; }
+                found.push(file);
+                return found.length >= 100;
+            });
+        } catch (error) {
+            if (signal.aborted) { throw error; }
+            return undefined;
+        }
+        return found.join('\n') || 'No files found';
     }
 
     async execute(tool: ToolCall, signal: AbortSignal): Promise<string> {
@@ -203,7 +358,9 @@ export class NodeWorkspace {
             case 'search_files': {
                 const literal = tool.pattern.toLowerCase();
                 const regex = tool.isRegex ? new RegExp(tool.pattern, 'i') : null;
-                const glob = tool.glob ? fileGlob(tool.glob) : null;
+                const viaRipgrep = await this.ripgrepSearch(tool.pattern, !!tool.isRegex, tool.glob, signal);
+                if (viaRipgrep !== undefined) { return viaRipgrep; }
+                const glob = tool.glob ? fileGlob(anyDepth(tool.glob)) : null;
                 const matches: string[] = [];
                 // Process small batches in parallel. Merge in directory order
                 // and stop at the result cap, without reading the whole repo.
@@ -229,13 +386,14 @@ export class NodeWorkspace {
                     }
                     return false;
                 };
-                await this.walk(this.cwd, relative => {
+                const partial = await this.walk(this.cwd, relative => {
                     if (glob && !glob.test(relative)) { return false; }
                     batch.push(relative);
                     return batch.length >= 6 ? flush() : false;
-                }, signal);
+                }, signal, false, WALK_LIMIT);
                 if (batch.length) { await flush(); }
-                return matches.join('\n').slice(0, TOOL_LIMIT) || 'No matches';
+                const note = partial ? `\n[Searched the first ${WALK_LIMIT.toLocaleString('en-US')} files and folders only: narrow the search with glob]` : '';
+                return (matches.join('\n').slice(0, TOOL_LIMIT) || 'No matches') + note;
             }
             case 'search_code': {
                 return (await this.search.search(tool, signal)).slice(0, TOOL_LIMIT);
@@ -244,7 +402,8 @@ export class NodeWorkspace {
                 const query = tool.query.trim().replace(/[^a-zA-Z0-9_$]/g, '');
                 if (query.length < 2) { return 'Symbol name must contain at least two characters'; }
                 // Portable lexical fallback for projects without an LSP server.
-                const pattern = '(?:function|class|interface|type|const|let|def|fn|func|struct|enum)\\s+' + query.replace(/\$/g, '\\$$') + '(?![\\w$])';
+                // No lookahead, so ripgrep can take it too: the name ends at a character that cannot continue it
+                const pattern = '(?:function|class|interface|type|const|let|def|fn|func|struct|enum)\\s+' + query.replace(/\$/g, '\\$$') + '(?:[^\\w$]|$)';
                 return this.execute({ type: 'search_files', pattern, isRegex: true }, signal);
             }
             case 'get_diagnostics': {
@@ -259,12 +418,15 @@ export class NodeWorkspace {
             case 'find_files': {
                 const base = this.resolve(tool.dirpath ?? '.');
                 const found: string[] = [];
-                const glob = fileGlob(tool.pattern.includes('/') ? tool.pattern : '**/' + tool.pattern);
-                await this.walk(base, relative => {
+                const glob = fileGlob(anyDepth(tool.pattern));
+                const viaRipgrep = await this.ripgrepFiles(base, glob, signal);
+                if (viaRipgrep !== undefined) { return viaRipgrep; }
+                const partial = await this.walk(base, relative => {
                     if (glob.test(relative)) { found.push(relative); }
                     return found.length >= 100;
-                }, signal);
-                return found.join('\n') || 'No files found';
+                }, signal, false, WALK_LIMIT);
+                const note = partial ? `\n[Looked at the first ${WALK_LIMIT.toLocaleString('en-US')} files and folders only: give a folder to narrow it]` : '';
+                return (found.join('\n') || 'No files found') + note;
             }
             case 'write_file': {
                 if (this.permissions === 'read') { return 'Denied: file changes are disabled. Use --allow-edits.'; }

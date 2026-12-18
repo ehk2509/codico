@@ -15,6 +15,7 @@ import { rememberInWorkspace } from './memory';
 import { streamAuthenticatedCli } from './cliProviders';
 import { CliWeb } from './web';
 import { compactThreshold, compactionBudgets, isContextOverflow, probeLocalServer } from '../localServer';
+import { normalizeFinishReason } from '../streamCompletion';
 import { buildCompactedHistory, messageText, planCompaction, summarizerPrompt, summaryProblem } from '../historyCompaction';
 import { StableHistoryProjector, stableSlackBudget, toolResultBudget } from '../contextProjection';
 import { ToolBatch } from './toolBatch';
@@ -27,6 +28,11 @@ const DEFAULT_COMPACT_TOKENS = 100_000;
 /** Ollama's usual window for a model it has not loaded yet (it reports the real one once loaded). */
 const OLLAMA_DEFAULT_CONTEXT = 8192;
 const SUMMARIZER_SYSTEM = 'You summarise coding-assistant conversations accurately and concisely. You never call tools.';
+/** Replies cut off at the output limit, in a row, after which the turn stops instead of continuing. */
+const MAX_CUT_OFFS = 2;
+/** Sent after a reply the output limit cut off. Its tool calls did not run: one of them may be unfinished. */
+const CUT_OFF_NOTE = '[Your last reply was cut off at the output limit, so none of its tool calls ran.] Continue from where it stopped. ' +
+    'Keep each reply smaller: write a large file in parts (create it with the first part, then add the rest with edit_file).';
 const formatK = (n: number): string => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
 
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
@@ -348,12 +354,14 @@ export class StandaloneAgent {
         // instructions after operations that could have changed them.
         let system = this.systemPrompt();
         let overflowRetried = false;
+        let cutOffs = 0;
         for (let step = 0; step < maxSteps; step++) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
             let response = '';
             let reasoning = '';
             const nativeCalls: NativeToolCall[] = [];
-            let prematureFinish: string | undefined;
+            let finish: string | undefined;
+            let finishDetail: string | undefined;
             const outgoing = await this.fitContext(system.length + definitionChars, signal);
             if (signal.aborted) { throw new Error('Agent stopped'); }
             // Avoid streaming a premature success before we know whether the
@@ -372,7 +380,7 @@ export class StandaloneAgent {
                         this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens });
                     }
                     else if (chunk.type === 'stream_error') { throw new Error(chunk.message); }
-                    else if (chunk.type === 'finish' && ['length', 'max_tokens', 'content_filter'].includes(chunk.reason)) { prematureFinish = chunk.reason; }
+                    else if (chunk.type === 'finish') { finish = normalizeFinishReason(chunk.reason); finishDetail = chunk.detail; }
                     else if (chunk.type === 'thinking') { this.emit({ type: 'thinking', text: chunk.text }); }
                 }
             } catch (error) {
@@ -386,7 +394,29 @@ export class StandaloneAgent {
             }
             // Providers may end an aborted stream quietly; an interrupted reply is never a finished answer.
             if (signal.aborted) { throw new Error('Agent stopped'); }
-            if (prematureFinish) { throw new Error(`Model response ended prematurely (${prematureFinish}); task may be incomplete`); }
+            if (finish === 'refusal') {
+                throw new Error(`The model declined this request${finishDetail ? ` (${finishDetail})` : ''}. Rephrase it, or choose another model with /model.`);
+            }
+            if (finish === 'content_filter') { throw new Error("The provider's content filter stopped the reply. The task may be incomplete."); }
+            if (finish === 'error') { throw new Error('The provider stopped the reply with an error. The task may be incomplete: try again.'); }
+            if (finish === 'model_context_window_exceeded') {
+                // The reply filled the context window: compact once and ask again, as for a request refused for its size
+                if (!overflowRetried) {
+                    overflowRetried = true;
+                    if (await this.compact(signal)) { step--; continue; }
+                }
+                throw new Error("The conversation filled the model's context window. Use /compact to summarise it, or /new to start over.");
+            }
+            if (finish === 'length') {
+                // Keep what was said and continue; never run the reply's tool calls, an unfinished write would truncate a file
+                if (++cutOffs > MAX_CUT_OFFS) {
+                    throw new Error('The model reached its output limit three times in a row. The task may be incomplete: ask for smaller steps, or raise CODICO_MAX_OUTPUT_TOKENS.');
+                }
+                this.history.push({ role: 'assistant', content: response.trim() || '[Reply cut off before any text]' }, { role: 'user', content: CUT_OFF_NOTE });
+                this.emit({ type: 'thinking', text: 'Continuing' });
+                continue;
+            }
+            cutOffs = 0;
             const written = writtenToolCalls(response, 0, true);
             const visible = written.reduceRight((value, item) => value.slice(0, item.start) + value.slice(item.end), response).trim();
             const calls = nativeCalls.map(call => ({ ...call, id: call.id || randomUUID() }));

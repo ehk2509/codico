@@ -1,7 +1,7 @@
 import { MEMORY_RULE } from './projectMemory';
 import * as http from 'http';
 import * as https from 'https';
-import { StreamCompletionGuard, ThinkTagSplitter, watchStreamStall } from './streamCompletion';
+import { stoppedEarly, StreamCompletionGuard, ThinkTagSplitter, watchStreamStall } from './streamCompletion';
 import { NativeToolCall, NativeToolDefinition, NATIVE_TOOL_PROMPT, OpenAIToolCallAccumulator } from './nativeTools';
 import { ReasoningDetailsAccumulator, toOpenAIMessages } from './providerConversation';
 
@@ -16,7 +16,7 @@ export type StreamChunk =
     | { type: 'usage'; promptTokens: number; completionTokens: number; totalTokens: number; /** Provider-reported cost in USD, when available (OpenRouter). */ costUsd?: number; /** Prompt tokens served from the provider's prompt cache. */ cachedTokens?: number }
     /** The complete reasoning of the response, for providers that require it back with later requests. */
     | { type: 'reasoning'; text: string }
-    | { type: 'finish'; reason: string }       // non-'stop' finish_reason from the model
+    | { type: 'finish'; reason: string; detail?: string } // non-'stop' finish_reason from the model; detail: a refusal's category
     | { type: 'native_tool'; call: NativeToolCall }
     | { type: 'stream_error'; message: string }; // error object inside an SSE event
 
@@ -458,11 +458,13 @@ export function streamOpenRouter(
                     const nativeCalls = new OpenAIToolCallAccumulator();
                     const reasoningBlocks = new ReasoningDetailsAccumulator();
 
+                    // A reply stopped early (output limit, filter...): a call it cut off is not malformed, the finish reason says why
+                    let cutOff = false;
                     function emitReadyNativeTools(final = false): void {
                         for (const call of nativeCalls.flushReady(final)) {
                             push({ type: 'native_tool', call });
                         }
-                        if (final && nativeCalls.hasPending) {
+                        if (final && nativeCalls.hasPending && !cutOff) {
                             push({
                                 type: 'stream_error',
                                 message: `OpenRouter returned malformed native tool arguments for: ${nativeCalls.pendingNames().join(', ')} (received: ${nativeCalls.pendingSample()})`,
@@ -518,6 +520,7 @@ export function streamOpenRouter(
                             const finishReason: string | undefined = json.choices?.[0]?.finish_reason;
                             if (finishReason) {
                                 completion.markTerminal();
+                                cutOff = stoppedEarly(finishReason);
                                 emitReadyNativeTools(true);
                                 if (finishReason !== 'stop' && finishReason !== 'tool_calls') {
                                     push({ type: 'finish', reason: finishReason });

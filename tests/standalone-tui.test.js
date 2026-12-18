@@ -323,6 +323,39 @@ test('a request the server refuses for its size is compacted and sent again', as
   assert.ok(events.some(e => e.type === 'compacted' && e.ok));
 });
 
+test('a reply that fills the context window is compacted and asked again', async t => {
+  const cwd = fixture(t);
+  let filled = 0;
+  async function* stream(history) {
+    const text = String(history[history.length - 1].content);
+    if (text.startsWith('You are summarising')) { yield { type: 'content', text: SUMMARY }; return; }
+    if (!String(history[0].content).startsWith('[Conversation Summary]')) {
+      filled++;
+      yield { type: 'content', text: 'Half an ans' };
+      yield { type: 'finish', reason: 'model_context_window_exceeded' };
+      return;
+    }
+    yield { type: 'content', text: 'Fitted and answered.' };
+  }
+  const events = [];
+  const agent = new m.StandaloneAgent({ cwd, model: 'ollama/x', stream, contextWindow: 1_000_000, onEvent: e => events.push(e) });
+  agent.history.push(...longConversation());
+  assert.equal(await agent.run('continue'), 'Fitted and answered.');
+  assert.equal(filled, 1);
+  assert.ok(events.some(e => e.type === 'compacted' && e.ok));
+  assert.ok(!agent.history.some(msg => String(msg.content).includes('Half an ans')), 'the cut reply is not kept');
+});
+
+test('a reply that fills the context window with nothing to compact says what to do', async t => {
+  const cwd = fixture(t);
+  async function* stream() {
+    yield { type: 'content', text: 'Half' };
+    yield { type: 'finish', reason: 'model_context_window_exceeded' };
+  }
+  const agent = new m.StandaloneAgent({ cwd, model: 'ollama/x', stream });
+  await assert.rejects(agent.run('continue'), /filled the model's context window\. Use \/compact to summarise it, or \/new to start over\./);
+});
+
 test('/compact works on a conversation that no longer fits, and says when there is nothing to do', async t => {
   const cwd = fixture(t);
   async function* stream(history) {
@@ -352,4 +385,21 @@ test('a missing or protected file is reported calmly, not as a red error', () =>
   r.endTurn('done');
   assert.match(out, /Not found: \.codico\/memory\.md/);
   assert.doesNotMatch(out, /ENOENT|failed/);
+});
+
+test('the spinner shows the end of the model\'s thinking on one line that fits the terminal', async () => {
+  let out = '';
+  const sink = { write: t => { out += t; }, isTTY: true, columns: 80 };
+  const r = new m.TranscriptRenderer(sink, sink, m.painter(false), new Set());
+  r.beginTurn();
+  r.handle({ type: 'thinking', text: 'The user wants the retry delay fixed.\nI should check how ' });
+  r.handle({ type: 'thinking', text: 'the backoff is computed in client.ts first.' });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  r.handle({ type: 'thinking', text: 'Continuing' });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  r.endTurn('done');
+  const frames = out.split('\r\x1b[2K').map(frame => frame.replace(/\x1b\[\?25[hl]/g, '')).filter(Boolean);
+  assert.ok(frames.some(frame => /Thinking: ….*backoff is computed in client\.ts first\./.test(frame)), 'the last words of the thinking');
+  assert.ok(frames.some(frame => /Continuing the cut-off reply/.test(frame)));
+  assert.ok(frames.every(frame => [...frame.split('\n')[0]].length < 80), 'every frame fits an 80-column line (no colours here)');
 });

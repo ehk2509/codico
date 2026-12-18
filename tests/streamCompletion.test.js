@@ -5,7 +5,17 @@ const {
   StreamCompletionGuard,
   isRecoverableStreamInterruption,
   normalizeFinishReason,
+  stoppedEarly,
 } = require('../out/streamCompletion.js');
+
+test('finish reasons that stop a reply before its end are told apart from normal ends', () => {
+  for (const reason of ['length', 'max_tokens', 'MAX_TOKENS', 'content_filter', 'SAFETY', 'refusal', 'error', 'model_context_window_exceeded']) {
+    assert.equal(stoppedEarly(reason), true, reason);
+  }
+  for (const reason of ['stop', 'tool_calls', 'end_turn', 'tool_use', 'eos']) {
+    assert.equal(stoppedEarly(reason), false, reason);
+  }
+});
 
 test('unexpected EOF is reported until a terminal marker is seen', () => {
   const guard = new StreamCompletionGuard();
