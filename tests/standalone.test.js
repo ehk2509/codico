@@ -27,6 +27,9 @@ test('CLI parser is portable and read-only by default', () => {
   assert.equal(parsed.json, true);
   assert.throws(() => parseCliArgs(['agent']), /requires a task/);
   assert.throws(() => parseCliArgs(['agent', 'hello', '--max-steps', '-3']), /1 to 100/);
+  assert.equal(parsed.effort, 'medium', 'medium effort by default');
+  assert.equal(parseCliArgs(['agent', 'hello', '--effort', 'high']).effort, 'high');
+  assert.throws(() => parseCliArgs(['agent', 'hello', '--effort', 'max']), /low, medium or high/);
 });
 
 test('workspace tools cannot escape root or traverse symlinks', async t => {

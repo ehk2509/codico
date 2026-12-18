@@ -54,6 +54,7 @@ export const HELP = [
 '  --browser-local                   Permit browser access to localhost/private sites',
 '  --yes                             Grant all permitted approval requests (unsafe)',
 '  --max-steps <n>                   Max requests per turn (1-100, default 50)',
+'  --effort <low|medium|high>        How hard the model thinks (default medium)',
 '  --resume <id|last>                Resume a saved workspace session',
 '  -c, --continue                    Resume the latest session (same as --resume last)',
 '  --no-session                      Do not persist conversation',
@@ -98,6 +99,9 @@ export interface CliOptions {
     yes:boolean;
     maxSteps:number;
     maxStepsExplicit:boolean;
+    /** Reasoning effort sent to models that take one. */
+    effort:'low'|'medium'|'high';
+    effortExplicit:boolean;
     ollamaUrl:string;
     ollamaUrlExplicit:boolean;
     json:boolean;
@@ -126,7 +130,7 @@ export function parseCliArgs(argv:string[]):CliOptions {
     if(['agent','chat','run','doctor','config'].includes(first)){args.shift();}
     const opts:CliOptions={
         mode,prompt:'',cwd:process.cwd(),model:process.env.CODICO_MODEL||DEFAULT_MODEL,
-        modelExplicit:!!process.env.CODICO_MODEL,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,
+        modelExplicit:!!process.env.CODICO_MODEL,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,effort:'medium',effortExplicit:false,
         ollamaUrl:'http://localhost:11434',ollamaUrlExplicit:false,
         json:false,help:false,noSession:false,allowMcp:false,allowBrowser:false,allowWeb:false,browserLocal:false,
         verbose:false,args:[],
@@ -149,6 +153,11 @@ export function parseCliArgs(argv:string[]):CliOptions {
                 const n=Number(value());
                 if(!Number.isInteger(n)||n<1||n>100){throw new Error('--max-steps must be 1 to 100');}
                 opts.maxSteps=n;opts.maxStepsExplicit=true;break;
+            }
+            case '--effort':{
+                const level=value();
+                if(level!=='low'&&level!=='medium'&&level!=='high'){throw new Error('--effort must be low, medium or high');}
+                opts.effort=level;opts.effortExplicit=true;break;
             }
             case '--resume':opts.resume=value();break;
             case '-c':case '--continue':opts.resume='last';break;
@@ -333,6 +342,7 @@ export async function main(argv:string[]):Promise<number> {
     if(!opts.modelExplicit&&config.model){opts.model=config.model;}
     if(!opts.ollamaUrlExplicit&&config.ollamaUrl){opts.ollamaUrl=config.ollamaUrl;}
     if(!opts.maxStepsExplicit&&config.maxSteps){opts.maxSteps=config.maxSteps;}
+    if(!opts.effortExplicit&&config.effort){opts.effort=config.effort;}
     if(!opts.verbose&&config.verbose){opts.verbose=true;}
 
     if(opts.mode==='doctor'){
@@ -470,7 +480,7 @@ export async function main(argv:string[]):Promise<number> {
         const makeAgent=(history:ChatMessage[]):StandaloneAgent=>{
             const instance=new StandaloneAgent({
                 cwd:opts.cwd,model:opts.model,permissions:opts.permissions,approve,
-                maxSteps:opts.maxSteps,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
+                maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
             });
             instance.history.push(...history);
             files.current=new FileIndex(instance.workspace);
@@ -740,7 +750,7 @@ export async function main(argv:string[]):Promise<number> {
             const rows:[string,string][]=[
                 ['version',version],['model',opts.model],['mode',MODE_LABEL[modeOf(opts)]+(sessionAllow.size?` · auto-approving ${[...sessionAllow].join(', ')}`:'')],
                 ['cwd',tildify(opts.cwd)],['session',session?.id??'(not saved)'],
-                ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],
+                ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
                 ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],

@@ -344,6 +344,55 @@ function _streamOpenAICompat(
 
 // ── Anthropic streaming ───────────────────────────────────────────────────────
 
+/** The output allowance Codico always sent; Claude 3 models allow no more. */
+const LEGACY_CLAUDE_MAX_TOKENS = 8192;
+/** Claude 4 and later: room for (adaptive) thinking and a whole file in one reply. Claude Code's default too. */
+const CLAUDE_MAX_TOKENS = 32_000;
+/** Models that refused the thinking or effort options in this session: they are not sent again. */
+const claudePlainModels = new Set<string>();
+/** Models whose larger output allowance the account's rate limit refused in this session. */
+const claudeReducedOutputModels = new Set<string>();
+
+/** Family and version of a Claude model ID (claude-opus-4-1-20250805: opus 4.1); undefined for Claude 3 names. */
+export function claudeModelVersion(modelId: string): { family: string; version: number } | undefined {
+    const match = /^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d))?(?=-|$)/.exec(modelId);
+    return match ? { family: match[1], version: Number(match[2]) + (match[3] ? Number(match[3]) / 10 : 0) } : undefined;
+}
+
+export interface ClaudeRequestOptions {
+    max_tokens: number;
+    thinking?: { type: 'adaptive'; display: 'summarized' };
+    output_config?: { effort: 'high' | 'medium' | 'low' };
+}
+
+/**
+ * Output allowance, thinking and effort for a Claude model.
+ * - Claude 4 and later get 32k output tokens: on Claude 5 models thinking is always on and counts
+ *   against this allowance, so 8192 cut replies off mid-file. CODICO_MAX_OUTPUT_TOKENS overrides it.
+ * - Codico's effort setting is sent as `output_config.effort` to the models that take it
+ *   (Opus 4.5+, Sonnet 4.6+, every Claude 5 model).
+ * - Models that think by default (Claude 5, Fable, Mythos) are asked for a summary of their thinking
+ *   so it can be shown while they work, instead of a silent wait. This does not change how much
+ *   they think or what it costs. Older models keep thinking off, as before.
+ * @param plain leave thinking and effort out (the model refused them)
+ */
+export function claudeRequestOptions(modelId: string, effort: 'high' | 'medium' | 'low' = 'medium', plain = false, env: NodeJS.ProcessEnv = process.env): ClaudeRequestOptions {
+    const model = claudeModelVersion(modelId);
+    const override = Number(env.CODICO_MAX_OUTPUT_TOKENS);
+    const max_tokens = Number.isInteger(override) && override > 0 ? override
+        : model && model.version >= 4 && !claudeReducedOutputModels.has(modelId) ? CLAUDE_MAX_TOKENS : LEGACY_CLAUDE_MAX_TOKENS;
+    if (!model || plain || claudePlainModels.has(modelId)) { return { max_tokens }; }
+    const { family, version } = model;
+    const frontier = family === 'fable' || family === 'mythos';
+    const takesEffort = frontier || version >= 5 || (family === 'opus' && version >= 4.5) || (family === 'sonnet' && version >= 4.6);
+    const thinksByDefault = frontier || version >= 5;
+    return {
+        max_tokens,
+        ...(thinksByDefault ? { thinking: { type: 'adaptive', display: 'summarized' } } : {}),
+        ...(takesEffort ? { output_config: { effort } } : {}),
+    };
+}
+
 function _streamAnthropic(
     apiKey: string,
     modelId: string,
@@ -352,15 +401,23 @@ function _streamAnthropic(
     signal: AbortSignal | undefined,
     push: (v: StreamChunk | null | Error) => void,
     nativeTools: NativeToolDefinition[],
-    optimizer?: ProviderRequestOptimizer
+    optimizer?: ProviderRequestOptimizer,
+    effort: 'high' | 'medium' | 'low' = 'medium',
+    /** A test server (evaluation mode) instead of api.anthropic.com. */
+    endpoint?: OpenRouterEndpoint,
+    /** Leave out thinking and effort (a retry after the API refused them). */
+    plain = false
 ): void {
     const messages = toAnthropicMessages(history, nativeTools.length > 0);
+    const options = claudeRequestOptions(modelId, effort, plain);
+    const retry = (tools: NativeToolDefinition[], withoutExtras: boolean): void =>
+        _streamAnthropic(apiKey, modelId, history, system, signal, push, tools, optimizer, effort, endpoint, withoutExtras);
 
     const requestBody: Record<string, unknown> = {
         model: modelId,
         system,
         messages,
-        max_tokens: 8192,
+        ...options,
         stream: true,
         // Caches the request up to its last block; the next request in the task reuses it
         cache_control: { type: 'ephemeral' },
@@ -374,17 +431,33 @@ function _streamAnthropic(
     };
 
     const send = (body: string): void => {
-        const req = https.request(
-            { hostname: 'api.anthropic.com', path: '/v1/messages', method: 'POST',
+        // `endpoint` is for automated tests only (evaluation mode): a normal install talks to api.anthropic.com over HTTPS
+        const transport = endpoint?.protocol === 'http:' ? http : https;
+        const req = transport.request(
+            { hostname: endpoint?.hostname ?? 'api.anthropic.com', port: endpoint?.port, path: endpoint?.path ?? '/v1/messages', method: 'POST',
               headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } },
             (res) => {
                 if (res.statusCode && res.statusCode >= 400) {
                     res.setEncoding('utf8'); // keeps characters split across chunks intact
                     let e = ''; res.on('data', (d: string) => { e += d; });
                     res.on('end', () => {
-                        if (nativeTools.length > 0 && /tool|function|unsupported|not supported/i.test(e) && !signal?.aborted) {
+                        if (signal?.aborted) { push(null); return; }
+                        // An option this model does not take: once more without thinking and effort, and not again this session
+                        if (res.statusCode === 400 && (options.thinking || options.output_config) && /thinking|output_config|effort|display/i.test(e)) {
+                            claudePlainModels.add(modelId);
+                            retry(nativeTools, true);
+                            return;
+                        }
+                        // A low rate-limit tier counts the whole output allowance up front: once more with the old one
+                        if ((res.statusCode === 429 || res.statusCode === 400) && options.max_tokens > LEGACY_CLAUDE_MAX_TOKENS &&
+                            !process.env.CODICO_MAX_OUTPUT_TOKENS && /output tokens per minute|max_tokens/i.test(e)) {
+                            claudeReducedOutputModels.add(modelId);
+                            retry(nativeTools, plain);
+                            return;
+                        }
+                        if (nativeTools.length > 0 && /tool|function|unsupported|not supported/i.test(e)) {
                             push({ type: 'thinking', text: '\n[Native tools unavailable for this model — retrying with compatibility tool format…]\n' });
-                            _streamAnthropic(apiKey, modelId, history, system, signal, push, [], optimizer);
+                            retry([], plain);
                             return;
                         }
                         push(new Error(`Anthropic HTTP ${res.statusCode}: ${e.slice(0, 300)}`));
@@ -688,7 +761,7 @@ export function streamDirect(
         signal?.addEventListener('abort', () => push(null), { once: true });
         switch (provider.format) {
             case 'openai':     _streamOpenAICompat(apiKey, provider.apiBase, modelId, history, system, signal, push, nativeTools, provider.adapter, thinkingEffort, endpoint, false, requestOptimizer); break;
-            case 'anthropic':  _streamAnthropic(apiKey, modelId, history, system, signal, push, nativeTools, requestOptimizer); break;
+            case 'anthropic':  _streamAnthropic(apiKey, modelId, history, system, signal, push, nativeTools, requestOptimizer, thinkingEffort, endpoint); break;
             case 'google':     _streamGoogle(apiKey, modelId, history, system, signal, push, nativeTools, thinkingEffort, true, requestOptimizer); break;
         }
     }

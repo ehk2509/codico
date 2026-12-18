@@ -77,6 +77,8 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 
 When a task needs more than its step budget (50 model requests per turn by default; `--max-steps`, or `codico config set maxSteps`), Codico asks **"Keep going?"**: Enter continues where it stopped, Esc stops.
 
+`--effort low|medium|high` (or `codico config set effort high`) sets how hard models that reason think before they answer: Claude, OpenAI's reasoning models, Gemini, DeepSeek and local thinking models. `medium` is the default; `high` suits hard bugs and design work, `low` quick questions.
+
 On Windows, commands run in `cmd.exe`; the model is told so, and output in the console's code page (accented messages from `cmd.exe` and `dir`) is decoded correctly.
 
 ### Commands
@@ -108,7 +110,7 @@ codico agent "Summarise src/" --json          # JSONL events
 
 When stdout is not a terminal, `codico agent` prints plain text, and `--json` output has no streaming `delta` events. Colors follow `NO_COLOR`, `FORCE_COLOR` and `--no-color`.
 
-`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `ollamaUrl`, `maxSteps`, `verbose`); `codico --version` prints the version.
+`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `ollamaUrl`, `maxSteps`, `effort`, `verbose`); `codico --version` prints the version.
 
 ## How the agent works on a change
 
