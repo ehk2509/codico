@@ -2,7 +2,7 @@ import { ToolCall, toolFingerprint } from './toolParser';
 
 /** Calls whose result depends on the workspace, so it can differ after a write or a command. */
 const WORKSPACE_READS = new Set<ToolCall['type']>([
-    'read_file', 'list_directory', 'search_files', 'find_files', 'get_diagnostics', 'lsp_symbol',
+    'read_file', 'list_directory', 'search_files', 'search_code', 'find_files', 'get_diagnostics', 'lsp_symbol',
 ]);
 const WRITES = new Set<ToolCall['type']>(['write_file', 'edit_file']);
 

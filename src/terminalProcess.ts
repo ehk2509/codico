@@ -54,8 +54,14 @@ const TAIL_CHARS = 16_000;
 export function clipTerminalOutput(output: string, maxChars = 4000): string {
     if (output.length <= maxChars) { return output; }
     const head = Math.floor(maxChars / 4);
-    const tailLength = maxChars - head;
-    return `${output.slice(0, head)}\n… (${(output.length - maxChars).toLocaleString('en-US')} characters omitted) …\n${output.slice(-tailLength)}`;
+    // Preserve the first diagnostic buried in a long build/test log. In
+    // particular, a test runner's final totals alone rarely locate the bug.
+    const middle = output.slice(head, output.length - (maxChars - head));
+    const failure = maxChars >= 1000 ? /^(?:[ \t]*(?:not ok\b|FAIL\b|FAILED\b|[✖×❌]|AssertionError|Traceback \(most recent call last\)|error(?:\[|:))|.{0,220}: error (?:TS\d+|[A-Z]+\d+):)/im.exec(middle) : null;
+    const excerpt = failure ? middle.slice(failure.index, failure.index + Math.floor(maxChars / 4)) : '';
+    const tailLength = maxChars - head - excerpt.length;
+    const omitted = (output.length - maxChars).toLocaleString('en-US');
+    return `${output.slice(0, head)}\n… (${omitted} characters omitted) …\n${excerpt ? excerpt + '\n…\n' : ''}${output.slice(-tailLength)}`;
 }
 
 export function processGroupAlive(pgid: number): boolean {

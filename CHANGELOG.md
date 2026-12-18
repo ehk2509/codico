@@ -5,6 +5,10 @@ All notable changes to Codico will be documented in this file.
 ## Unreleased
 
 ### Added
+
+- The CLI ranks code searches with the editor’s shared index, suggests related tests, batches independent reads and shows the agent’s checklist.
+- The CLI and SDK report verification after code edits. A failed check causes a one-shot run to exit with code 1.
+- `npm run eval:runtime` measures search relevance, timing, result size and concurrent reads offline.
 - Standalone CLI: a modern terminal interface. Answers stream live with Markdown rendering (headings, lists, quotes, highlighted code blocks); tool calls the model writes as text are hidden while streaming. Each tool call is one line with a short result, a spinner shows elapsed time and tokens, and each turn ends with its time, tool count and token use.
 - Standalone CLI: approvals show a colored diff and take a single keypress (Enter or `y` approves, Esc or `n` denies, `a` approves for the rest of the session); keys typed during a turn are kept as type-ahead and cannot answer an approval.
 - Standalone CLI: `@file` attachments (with line ranges), Tab completion for commands, skills, agents and paths, persistent prompt history, `!command` shell passthrough, multi-line prompts with a trailing `\`.
@@ -17,6 +21,9 @@ All notable changes to Codico will be documented in this file.
 - SDK: `delta` events stream reply text; `TranscriptRenderer`, `MarkdownStream` and the config/doctor helpers are exported.
 
 ### Fixed
+
+- Large tool batches now share a context budget. Saved CLI sessions retain complete tool exchanges when older messages are dropped.
+- Verification accounts for failed teardown, hidden exit codes and empty test summaries. A later build cannot erase an outstanding failed test.
 - Standalone CLI: each launch started a new conversation, so typing "resume" reached a model with no history; starting `codico` in a folder with a conversation from the last three days now offers to continue it (Enter) or start a new one (Esc).
 - Standalone CLI: looking for a file that does not exist showed a red "Tool error: ENOENT…" and counted as a failed step; it now reads "Not found: <path>" (ignored and protected files: "Skipped"), in gray, and is not counted as a failure.
 - Standalone CLI: long conversations overflowed small context windows (a local 32k model ended with "the reply was cut off", then "too long for this model"), and `/compact` failed with the same error because it sent the whole conversation to be summarised. The agent now learns the model's window from the local server, trims old tool output to fit it, compacts automatically before a request passes 60% of it (keeping the current request and latest steps verbatim), and compacts and retries once when a server still refuses a request for its size. `/compact` uses the same engine, so its summary request always fits.

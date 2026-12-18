@@ -1,7 +1,7 @@
 import * as cp from 'child_process';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { bestLines, CodeBoost, CodeIndex, renderSearchResults, RenderedHit, tokenize } from './codeSearch';
+import { collectSearchHits, CodeBoost, CodeIndex, renderSearchResults, tokenize } from './codeSearch';
 import { ignoreRules } from './ignoreRules';
 import { resolveWorkspaceToolPath } from './workspaceSecurity';
 
@@ -11,14 +11,8 @@ import { resolveWorkspaceToolPath } from './workspaceSecurity';
  * leaves the machine and no key is needed.
  */
 
-const DEFAULT_MAX_FILES = 5000;
-/** A file larger than this is generated, minified or data: not worth indexing. */
-const MAX_FILE_BYTES = 200_000;
-/** Text indexed in total; the index takes roughly two to three times this in memory. */
-const MAX_TOTAL_CHARS = 30_000_000;
-const READ_CONCURRENCY = 24;
-const SKIP_DIRS = new Set(['node_modules', '.git', 'out', 'dist', '.next', '__pycache__', '.venv', 'venv', 'build', 'coverage', '.nyc_output', '.cache', '.turbo', '.svelte-kit', 'target', 'vendor']);
-const SKIP_FILE_RE = /\.(?:png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|map|lock|bin|exe|dll|so|dylib|zip|tar|gz|7z|rar|pdf|docx?|xlsx?|mp[34]|avi|mov|mkv|pyc|pyo|min\.js|min\.css|snap|vsix)$|(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$|(?:^|\/)\.(?:env(?:\.[^/]*)?|npmrc|netrc|pypirc|codicoignore|copilotignore|gitignore|gitattributes)$|\.(?:pem|key|p12|pfx|keystore|jks)$|(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)[^/]*$/i;
+import { DEFAULT_MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_CHARS, READ_CONCURRENCY, SKIP_DIRS, SKIP_FILE_RE, searchPathPrefix } from './searchPolicy';
+export { searchPathPrefix } from './searchPolicy';
 
 /** The optional embeddings index (Codico: Index Workspace), when the user has built one. */
 export interface SemanticIndex {
@@ -29,22 +23,11 @@ export interface SemanticIndex {
 /** How long a search waits for the language servers and the embeddings index before going on without them. */
 const EVIDENCE_TIMEOUT_MS = 1500;
 
-function within<T>(work: Thenable<T>, fallback: T): Promise<T> {
-    return Promise.race([Promise.resolve(work).catch(() => fallback), new Promise<T>(resolve => setTimeout(() => resolve(fallback), EVIDENCE_TIMEOUT_MS))]);
-}
-
-/**
- * The folder prefix files must start with, from the `path` a model gave. "." and "./" mean the whole
- * project (they used to become the prefix "." and match no file, so a search reported zero results
- * for symbols that exist). A name without an extension is a folder: "src" must not match "src2/a.ts".
- */
-export function searchPathPrefix(raw: string): string {
-    let prefix = raw.trim().replace(/\\/g, '/').replace(/\*+.*$/, '');
-    prefix = prefix.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
-    if (prefix === '.' || prefix === '') { return ''; }
-    if (prefix.endsWith('/')) { return prefix; }
-    const last = prefix.slice(prefix.lastIndexOf('/') + 1);
-    return last.includes('.') ? prefix : `${prefix}/`;
+async function within<T>(work: Thenable<T>, fallback: T): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<T>(resolve => { timer = setTimeout(() => resolve(fallback), EVIDENCE_TIMEOUT_MS); });
+    try { return await Promise.race([Promise.resolve(work).catch(() => fallback), timeout]); }
+    finally { clearTimeout(timer); }
 }
 
 export class CodeSearchService {
@@ -61,15 +44,15 @@ export class CodeSearchService {
     private _note = '';
 
     /** A file was created or saved. */
-    changed(uri: vscode.Uri): void { if (this._index) { this._pending.set(this._relative(uri), uri); } }
+    changed(uri: vscode.Uri): void { if (this._index || this._building) { this._pending.set(this._relative(uri), uri); } }
     /** A file the agent has just written, by its workspace-relative path. */
     changedPath(relativePath: string): void {
-        if (!this._index || path.isAbsolute(relativePath)) { return; }
+        if ((!this._index && !this._building) || path.isAbsolute(relativePath)) { return; }
         // Resolved like the file tools resolve it, so "folder/path" works when several folders are open
         void resolveWorkspaceToolPath(relativePath).then(target => this._pending.set(this._relative(target.uri), target.uri), () => { /* not a path the agent may read */ });
     }
     /** A file was deleted. */
-    removed(uri: vscode.Uri): void { if (this._index) { this._pending.set(this._relative(uri), null); } }
+    removed(uri: vscode.Uri): void { if (this._index || this._building) { this._pending.set(this._relative(uri), null); } }
     /** Forget the index (the workspace folders changed): it is rebuilt on the next search. */
     reset(): void { this._index = undefined; this._building = undefined; this._pending.clear(); }
 
@@ -96,18 +79,8 @@ export class CodeSearchService {
         await this._applyPending(index);
         const prefix = searchPathPrefix(pathPrefix);
         const hits = index.search(query, Math.min(20, Math.max(1, limit)), prefix, await this._evidence(query, index));
-        const terms = tokenize(query);
-        const rendered: RenderedHit[] = [];
-        for (const [position, hit] of hits.entries()) {
-            // Removed or no longer readable since it was indexed: shown without lines
-            const lines = (await this._read(hit.file))?.split('\n') ?? [];
-            rendered.push({
-                ...hit,
-                lines: bestLines(lines, hit, terms).map(line => ({ number: line + 1, text: lines[line] })),
-                // Who depends on it matters for the first results; computing it for all would be noise
-                usedBy: position < 3 ? index.importersOf(hit.file) : [],
-            });
-        }
+        const rendered = await collectSearchHits(index, hits, query, file => this._read(file));
+        signal?.throwIfAborted();
         return { text: renderSearchResults(query, rendered, index.fileCount, this._note + (prefix ? `, under ${prefix}` : '')), results: rendered.length };
     }
 
@@ -140,10 +113,18 @@ export class CodeSearchService {
         return boosts;
     }
 
-    private _ready(folders: readonly vscode.WorkspaceFolder[], signal?: AbortSignal): Promise<CodeIndex> {
+    private async _ready(folders: readonly vscode.WorkspaceFolder[], signal?: AbortSignal): Promise<CodeIndex> {
         if (this._index) { return Promise.resolve(this._index); }
-        this._building ??= this._build(folders, signal).then(index => { this._index = index; this._building = undefined; return index; }, err => { this._building = undefined; throw err; });
-        return this._building;
+        if (this._building) { return this._building; }
+        const building = this._build(folders, signal);
+        this._building = building;
+        try {
+            const index = await building;
+            // A cancelled or superseded build must not poison future searches.
+            if (signal?.aborted || building !== this._building) { throw new Error('Search cancelled'); }
+            this._index = index;
+            return index;
+        } finally { if (this._building === building) { this._building = undefined; } }
     }
 
     private async _build(folders: readonly vscode.WorkspaceFolder[], signal?: AbortSignal): Promise<CodeIndex> {

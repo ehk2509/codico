@@ -301,6 +301,21 @@ The median successful-run provider-token count was **672,686 with ACCO** versus
 **1,362,844 without ACCO**. This is evidence for that exact task/model/runtime
 combination, not a universal savings percentage.
 
+## Offline runtime measurements
+
+Run these commands from the repository root with dependencies installed.
+
+```sh
+npm run compile
+npm run eval:runtime
+# Optional comparison against a previously built standalone bundle
+npm run eval:runtime -- /path/to/old/standalone.cjs
+```
+
+Each run copies the current `src` tree into a temporary workspace. Ten development queries measure expected file rank, result characters, first search time and the median for subsequent searches. Five literal queries measure exact search separately. A scripted provider then requests ten reads, including duplicates, to count actual workspace calls and peak concurrency.
+
+Use the same checkout for both bundles and repeat runs on an idle machine. Ranked search includes index construction on its first call. These measurements exercise search and scheduling only. Use the coding holdout above to evaluate a model's ability to solve tasks.
+
 ## Freeze policy
 
 `codico-coding-holdout-v1` through `v6` are burned evidence and stay reproducible. `codico-coding-holdout-v7` is active and frozen.

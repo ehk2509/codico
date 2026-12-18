@@ -1,0 +1,372 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { StandaloneAgent, NodeWorkspace, SessionStore } = require('../dist/standalone.js');
+const { projectHistoryForModel } = require('../out/contextProjection');
+const { CodeIndex } = require('../out/codeSearch');
+const { ExplorationController } = require('../out/explorationController');
+const { assessCheck } = require('../out/patchPassport');
+
+const signal = new AbortController().signal;
+const put = (cwd, file, text) => {
+  const name = path.join(cwd, file);
+  fs.mkdirSync(path.dirname(name), { recursive: true });
+  fs.writeFileSync(name, text);
+};
+function fixture(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-turn-'));
+  t.after(() => fs.rmSync(cwd, { force: true, recursive: true }));
+  return cwd;
+}
+const call = (name, args, id) => ({ type: 'native_tool', call: { name, arguments: args, id } });
+const read = (file, id) => call('read_file', { filepath: file }, id);
+const write = (file, content) => call('write_file', { filepath: file, content });
+const check = command => call('run_terminal', { command });
+const say = text => ({ type: 'content', text });
+
+function scripted(cwd, steps, config = {}) {
+  const events = [], seen = [];
+  const agent = new StandaloneAgent({
+    cwd, model: 'offline', permissions: 'all', approve: async () => true,
+    onEvent: e => events.push(e),
+    stream: async function* (history) {
+      const row = steps[seen.length];
+      seen.push([...history]);
+      assert.ok(row, 'unexpected extra model request');
+      yield* row;
+    }, ...config,
+  });
+  return { agent, events, seen };
+}
+
+test('ranked CLI search uses all terms, follows imports, respects scope, and observes same-size edits and removals', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'src/rates.ts', 'export function computeAnnualRate() { return 7; }');
+  put(cwd, 'src/invoice.ts', "import { computeAnnualRate } from './rates';");
+  put(cwd, 'src2/no.ts', 'export function computeAnnualRate() {}');
+  put(cwd, 'src/.env.local', 'secretAnnualRate');
+  put(cwd, 'src/private.pem', 'secretAnnualRate');
+  put(cwd, '.codicoignore', 'src/ignored.ts');
+  put(cwd, 'src/ignored.ts', 'secretAnnualRate');
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(path.join(cwd, 'src/ignored.ts'), path.join(cwd, 'src/linked.ts'));
+  }
+  const ws = new NodeWorkspace(cwd);
+  const search = (query, maxResults = 8) => ws.execute({ type: 'search_code', query, path: './src', maxResults }, signal);
+  const found = await search('where is compute annual rate', 1);
+  assert.match(found, /1\. src\/rates.ts:1-1  defines: computeAnnualRate/);
+  assert.match(found, /used by: src\/invoice.ts/);
+  assert.doesNotMatch(found, /2\. |src2|secretAnnualRate|private.pem|ignored.ts|linked.ts/);
+  assert.match(await search('secret'), /No match/);
+  put(cwd, 'src/rates.ts', 'export function computeHourlyFeeX() { return 3; }');
+  fs.unlinkSync(path.join(cwd, 'src/invoice.ts'));
+  assert.doesNotMatch(await search('computeHourlyFeeX'), /invoice|Annual/);
+  assert.match(await search('hourly'), /src\/rates.ts/);
+  put(cwd, '.codicoignore', 'src/ignored.ts\nsrc/rates.ts');
+  assert.match(await search('hourly'), /No match/);
+  put(cwd, 'src/new.ts', 'export function computeHourlyFee() {}');
+  assert.match(await search('hourly'), /new.ts/);
+});
+
+test('reverse imports are recalculated after edits, removals and newly resolved modules', () => {
+  const index = new CodeIndex();
+  index.addFile('a.ts', "import { foo } from './b';");
+  assert.deepEqual(index.importersOf('b.ts'), []);
+  index.addFile('b.ts', 'export function foo() {}');
+  assert.deepEqual(index.importersOf('b.ts'), ['a.ts']);
+  index.addFile('a.ts', "import { foo } from './c';");
+  assert.deepEqual(index.importersOf('b.ts'), []);
+  index.addFile('c.ts', 'export function foo() {}');
+  assert.deepEqual(index.importersOf('c.ts'), ['a.ts']);
+  index.removeFile('a.ts');
+  assert.deepEqual(index.importersOf('c.ts'), []);
+});
+
+test('large reads expose definition locations and exact numbered edits preserve CRLF and dollar signs', async t => {
+  const cwd = fixture(t);
+  const source = '// line\r\n'.repeat(310) + 'function convert() {\r\n  return 42;\r\n}\r\n';
+  put(cwd, 'file.ts', source);
+  const ws = new NodeWorkspace(cwd, 'edits', async () => true);
+  assert.match(await ws.execute({ type: 'read_file', filepath: 'file.ts' }, signal), /311 convert/);
+  const edited = await ws.execute({ type: 'edit_file', filepath: 'file.ts',
+    oldStr: '311\tfunction convert() {\n312\t  return 42;', newStr: '311\tfunction convert() {\n312\t  return "$&";' }, signal);
+  assert.match(edited, /Edited file.ts at line 311/);
+  assert.equal(fs.readFileSync(path.join(cwd, 'file.ts'), 'utf8'), source.replace('42', () => '"$&"'));
+  put(cwd, 'overlap.txt', 'aaa');
+  assert.match(await ws.execute({ type: 'edit_file', filepath: 'overlap.txt', oldStr: 'aa', newStr: 'b' }, signal), /exactly once/);
+});
+
+test('batched reads run at most four at once, coalesce duplicates, preserve IDs and never cross a write', async t => {
+  const cwd = fixture(t);
+  const { agent, events } = scripted(cwd, [[...Array.from('abcde', name => read(name, name)),
+    read('a', 'again'), write('a.txt', 'new'), read('a', 'after')], [say('finished')] ]);
+  let active = 0, peak = 0, reads = 0, version = 0;
+  agent.workspace.execute = async tool => {
+    if (tool.type === 'write_file') { assert.equal(active, 0); version++; return 'Wrote a.txt (3 bytes)'; }
+    reads++; active++; peak = Math.max(peak, active);
+    await new Promise(resolve => setTimeout(resolve, tool.filepath === 'a' ? 8 : 1));
+    active--;
+    return tool.filepath + version;
+  };
+  await agent.run('work');
+  const results = agent.history.filter(m => m.role === 'tool');
+  assert.deepEqual(results.map(r => r.content), ['a0','b0','c0','d0','e0','a0','Wrote a.txt (3 bytes)','a1']);
+  assert.deepEqual(results.map(r => r.toolCallId), agent.history[1].nativeToolCalls.map(c => c.id));
+  assert.equal(peak, 4);
+  assert.equal(reads, 6);
+  for (const result of events.filter(e => e.type === 'toolResult')) {
+    assert.ok(events.some(e => e.type === 'toolStart' && e.callId === result.callId && e.text === result.argument));
+  }
+});
+
+test('text batches share read deduplication and approvals stay serialized', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'a.txt', 'old');
+  const tool = (name, body) => ['```' + name, body, '```'].join('\n');
+  const readA = tool('read_file', 'filepath: a.txt');
+  const { agent, events } = scripted(cwd, [[say([readA, readA, tool('edit_file', 'filepath: a.txt\nold_str:\nold\nnew_str:\nnew'), readA].join('\n'))], [say('done')] ]);
+  await agent.run('change');
+  assert.deepEqual(events.filter(e => e.type === 'toolStart').map(e => e.tool), ['read_file','edit_file','read_file']);
+  assert.match(agent.history[2].content, /old[\s\S]*old[\s\S]*Edited[\s\S]*new/);
+});
+
+test('cancellation while awaiting approval prevents the write and later actions, keeping native pairs', async t => {
+  const cwd = fixture(t);
+  const controller = new AbortController();
+  const { agent, events } = scripted(cwd, [[write('a.ts', 'new'), check('npm test')]], {
+    approve: async () => { controller.abort(); return true; },
+  });
+  await assert.rejects(agent.run('work', controller.signal), /stopped/);
+  assert.equal(fs.existsSync(path.join(cwd, 'a.ts')), false);
+  assert.equal(events.filter(e => e.type === 'toolStart').length, 1);
+  assert.equal(agent.history.filter(m => m.role === 'tool').length, 2);
+});
+
+test('a repeating model is stopped well before its step budget', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'x.txt', 'x');
+  const { agent, events, seen } = scripted(cwd, Array.from({length: 8}, () => [read('x.txt')]));
+  await assert.rejects(agent.run('inspect'), /No tool could run/);
+  assert.equal(events.filter(e => e.type === 'toolStart').length, 3);
+  assert.equal(seen.length, 6);
+});
+
+test('real edit, failing test, premature completion, repair and passing rerun', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'math.js', 'exports.add = (a,b) => a - b;\n');
+  put(cwd, 'math.test.js', "require('node:assert/strict').equal(require('./math').add(2, 3), 5);");
+  const run = check('node --test math.test.js');
+  const { agent, events, seen } = scripted(cwd, [
+    [write('math.js', 'exports.add = (a,b) => a * b;'), run], [say('Everything passed prematurely.')],
+    [call('edit_file', { filepath: 'math.js', old_str: 'a * b', new_str: 'a + b' }), run], [say('Fixed.')],
+  ]);
+  assert.equal(await agent.run('fix addition and test it'), 'Fixed.');
+  assert.match(seen[2].at(-1).content, /Verification.*failed/);
+  assert.deepEqual(events.filter(e => e.tool === 'run_terminal' && e.type === 'toolResult').map(e => e.ok), [false, true]);
+  assert.ok(!events.some(e => e.text?.includes('prematurely')));
+  const report = events.find(e => e.type === 'verification').report;
+  assert.equal(report.status, 'passed');
+  assert.deepEqual(report.files, ['math.js']);
+  assert.equal(report.checks[0].kind, 'test');
+  assert.match(fs.readFileSync(path.join(cwd, 'math.js'), 'utf8'), /a \+ b/);
+});
+
+test('new edits invalidate passes and unanswered verification prompts are bounded', async t => {
+  const cwd = fixture(t);
+  const { agent, seen, events } = scripted(cwd, [
+    [write('a.ts','first'), check('npm test'), write('a.ts','second')], [say('Done!')], [say('No further checks.')],
+  ]);
+  agent.workspace.execute = async tool => tool.type === 'write_file' ? 'Wrote a.ts (5 bytes)' : 'Exit code: 0\n# pass 5\n# fail 0';
+  assert.match(await agent.run('fix'), /No successful project check/);
+  assert.equal(seen.length, 3);
+  assert.equal(events.find(e => e.type === 'verification').report.status, 'unverified');
+});
+
+test('verification does not consume the last request when there is no room to report the result', async t => {
+  const { agent, seen } = scripted(fixture(t), [[write('a.ts', 'x')], [say('Edited.')]], { maxSteps: 3 });
+  assert.match(await agent.run('fix'), /No successful project check/);
+  assert.equal(agent.lastVerification.status, 'unverified');
+  assert.equal(seen.length, 2);
+});
+
+test('a denied check never prompts again and documentation does not require tests', async t => {
+  const cwd = fixture(t);
+  const { agent, seen } = scripted(cwd, [[write('a.ts','x'), check('npm test')], [say('Stopped.')]], {approve: async kind => kind === 'write'});
+  assert.match(await agent.run('fix'), /approval declined/);
+  assert.equal(seen.length, 2);
+  const docs = scripted(cwd, [[write('README.md', 'intro')], [say('Done.')]]);
+  assert.equal(await docs.agent.run('docs'), 'Done.');
+  assert.equal(docs.seen.length, 2);
+});
+
+test('an earlier failing check is not erased by an unrelated passing check', async t => {
+  const cwd = fixture(t);
+  const { agent, events } = scripted(cwd, [[write('x.js', 'x'), check('npm test'), check('npm run build')], [say('Done')], [say('Blocked')]]);
+  agent.workspace.execute = async tool => tool.type === 'write_file' ? 'Wrote x.js' : tool.command === 'npm test' ? 'Exit code: 1' : 'Exit code: 0';
+  assert.match(await agent.run('fix'), /check failed/);
+  assert.equal(events.find(e => e.type === 'verification').report.status, 'failed');
+});
+
+test('a successful test in another package does not clear a failed check after a repair', async t => {
+  const cwd = fixture(t);
+  const { agent, events } = scripted(cwd, [
+    [write('a/x.js', 'x'), check('cd a && npm test'), write('a/x.js', 'y'), check('cd b && npm test')],
+    [say('Done')], [say('Blocked')],
+  ]);
+  agent.workspace.execute = async tool => tool.type === 'write_file' ? 'Wrote a/x.js' :
+    tool.command.startsWith('cd a') ? 'Exit code: 1' : 'Exit code: 0';
+  assert.match(await agent.run('fix'), /previously failing test check/);
+  assert.equal(events.find(e => e.type === 'verification').report.status, 'unverified');
+});
+
+test('missing diagnostics do not register a failed build or block an alternative check', async t => {
+  const cwd = fixture(t);
+  const { agent } = scripted(cwd, [
+    [write('x.js', 'void 0'), call('get_diagnostics', {}), check('node --test x.js')], [say('Passed')],
+  ]);
+  await agent.run('fix');
+  assert.equal(agent.lastVerification.status, 'passed');
+  assert.equal(agent.lastVerification.checks.length, 1);
+});
+
+test('long sessions retain the user request and complete pairs for native and text calls', t => {
+  const cwd = fixture(t);
+  const store = new SessionStore(cwd, path.join(cwd, '.sessions'));
+  const session = store.create('offline');
+  const prompt = { role: 'user', content: 'Fix the calculations.' };
+  for (const native of [true, false]) {
+    session.history = [prompt];
+    for (let i = 0; i < 155; i++) {
+      const id = String(i);
+      if (native) {
+        session.history.push({ role: 'assistant', content: '', nativeToolCalls: [read('x.js', id).call] },
+          { role: 'tool', content: 'result', toolCallId: id });
+      } else {
+        session.history.push({ role: 'assistant', content: 'read ' + id }, { role: 'user', content: '[Tool Results] ' + id });
+      }
+    }
+    session.history.push({ role: 'assistant', content: 'Done' });
+    store.save(session);
+    const { history } = store.load(session.id);
+    assert.ok(history.length <= 300 && history.length >= 298);
+    assert.equal(session.history.length, 312);
+    assert.deepEqual(history[0], prompt);
+    assert.equal(history.at(-1).content, 'Done');
+    for (let i = 1; i < history.length - 1; i += 2) {
+      assert.equal(history[i].role, 'assistant');
+      if (native) { assert.equal(history[i].nativeToolCalls[0].id, history[i+1].toolCallId); }
+      else { assert.equal(history[i+1].content, '[Tool Results] ' + history[i].content.slice(5)); }
+    }
+  }
+});
+
+test('editor and terminal check assessment reject hidden failures, empty tests and failed teardown', () => {
+  assert.equal(assessCheck('npm run build || true','build',0,'').outcome, 'unknown');
+  assert.equal(assessCheck('npm test','test',1,'# pass 5\n# fail 0').outcome, 'failed');
+  assert.equal(assessCheck('npm test','test',null,'# pass 5\n# fail 0').outcome, 'failed');
+  assert.equal(assessCheck('node --test','test',0,'ℹ pass 0\r\nℹ fail 0').outcome, 'unknown');
+  const control = new ExplorationController('fix');
+  control.beginIteration();
+  control.after({ type: 'edit_file', filepath: 'x.js' }, 'Edit applied successfully');
+  control.after({ type: 'run_terminal', command: 'npm test | tail' }, '[run_terminal]\nExit: 0\n# pass 4\n# fail 2');
+  assert.equal(control.verificationPending, true);
+});
+
+test('a large recent batch fits its tool allowance without breaking IDs, request text, or canonical history', () => {
+  const request = { role: 'user', content: 'Preserve this entire request.' };
+  const history = [request, { role: 'assistant', content: '', nativeToolCalls: [] }];
+  for (let i=0; i<5; i++) {
+    history[1].nativeToolCalls.push({ name: 'read_file', id: String(i), arguments: { filepath: i + '.ts' } });
+    history.push({ role: 'tool', content: i + 'a'.repeat(12000) + 'end', toolName: 'read_file', toolCallId: String(i) });
+  }
+  const copy = JSON.stringify(history);
+  const projected = projectHistoryForModel(history, { maxToolChars: 6000 });
+  assert.equal(projected.history[0].content, request.content);
+  assert.ok(projected.history.slice(2).reduce((sum,m) => sum + m.content.length, 0) <= 6000);
+  assert.deepEqual(projected.history.slice(2).map(m => m.toolCallId), ['0','1','2','3','4']);
+  assert.ok(projected.history.slice(2).every(m => m.content.endsWith('end') && m.content.includes('omitted')));
+  assert.equal(JSON.stringify(history), copy);
+});
+
+test('search suggests tests of callers and naming matches without asserting coverage', () => {
+  const index = new CodeIndex();
+  index.addFile('src/rate.ts', 'export const rate = 3');
+  index.addFile('src/price.ts', "import { rate } from './rate';");
+  index.addFile('tests/checkout.test.ts', "import '../src/price';");
+  index.addFile('spec/rate.spec.ts', '// black-box test');
+  assert.deepEqual(index.relatedTests('src/rate.ts'), ['tests/checkout.test.ts', 'spec/rate.spec.ts']);
+  index.removeFile('src/price.ts');
+  assert.deepEqual(index.relatedTests('src/rate.ts'), ['spec/rate.spec.ts']);
+});
+
+test('plan updates are visible but a self-reported completed checklist never counts as a check', async t => {
+  const cwd = fixture(t);
+  const items = [{ status: 'done', text: 'Run all tests' }];
+  const { agent, events } = scripted(cwd, [[write('a.js', 'a'), call('update_todo', { items })], [say('Edited.')]], { permissions: 'edits' });
+  assert.match(await agent.run('edit'), /No successful project check/);
+  assert.deepEqual(events.find(e => e.items).items, items);
+  assert.equal(agent.lastVerification.status, 'unverified');
+});
+
+test('batched exact search retains the last partial batch, glob filters and symbol literals', async t => {
+  const cwd = fixture(t);
+  for (let i=0; i<17; i++) { put(cwd, 'dir/file' + i + '.js', 'function $rate() {}\nfunction $rateAbove() {}'); }
+  put(cwd, 'other.ts', 'function $rate() {}');
+  const ws = new NodeWorkspace(cwd);
+  const matches = await ws.execute({ type: 'search_files', glob: 'dir/*.js', pattern: '$rate()', isRegex: false }, signal);
+  assert.equal(matches.split('\n').length, 17);
+  const symbols = await ws.execute({ type: 'lsp_symbol', query: '$rate' }, signal);
+  assert.equal(symbols.split('\n').length, 18);
+  assert.doesNotMatch(symbols, /rateAbove/);
+});
+
+test('clipped logs keep a middle failure and the runner summary', () => {
+  const { clipTerminalOutput } = require('../out/terminalProcess');
+  const output = 'start\n' + 'OK\n'.repeat(5000) + 'FAIL math.test.js\nExpected 2 but received 1\n' + 'OK\n'.repeat(5000) + '# fail 1';
+  const visible = clipTerminalOutput(output, 4000);
+  assert.match(visible, /^start[\s\S]*FAIL math.test.js\nExpected 2[\s\S]*# fail 1$/);
+  assert.ok(visible.length < 4100);
+});
+
+test('packaged CLI across a local streaming provider reports failed checks to automation', async t => {
+  const cwd = fixture(t);
+  const http = require('node:http');
+  const { execFile } = require('node:child_process');
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      if (req.url === '/api/tags') { res.end('{"models":[{"name":"offline"}]}'); return; }
+      if (req.url === '/api/ps') { res.end('{"models":[{"name":"offline","context_length":32768}]}'); return; }
+      if (req.url !== '/v1/chat/completions') { res.writeHead(404); res.end(); return; }
+      requests.push(JSON.parse(body));
+      const tools = [write('math.test.js', "throw Error('offline test failure')"), check('node --test math.test.js')];
+      const delta = requests.length === 1 ? { tool_calls: tools.map(({call}, index) => ({
+        index, id: 'tool' + index, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+      })) } : {content: 'Could not repair the failing test.'};
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: ' + JSON.stringify({ choices: [{ delta, finish_reason: delta.tool_calls ? 'tool_calls' : 'stop' }] }) + '\n\n');
+      res.end('data: [DONE]\n\n');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const endpoint = 'http://127.0.0.1:' + server.address().port;
+  const { error, stdout, stderr } = await new Promise(resolve => {
+    const child = execFile(process.execPath, [path.resolve(__dirname, '../packages/cli/bin/codico.js'), 'agent',
+      'create and run test', '--allow-commands', '--yes', '--json', '--no-session', '--max-steps', '4',
+      '--model', 'ollama/offline', '--ollama-url', endpoint], {cwd, timeout: 20000, env: {...process.env, HOME: cwd, USERPROFILE: cwd}},
+      (error, stdout, stderr) => resolve({error, stdout, stderr}));
+    child.stdin.end();
+  });
+  assert.equal(error?.code, 1, stderr + stdout);
+  const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(events.find(e => e.type === 'verification')?.report.status, 'failed', stdout + stderr);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[1].messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), ['tool0', 'tool1']);
+  assert.match(requests[2].messages.at(-1).content, /Verification/);
+});
