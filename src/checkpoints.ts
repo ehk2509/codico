@@ -1,5 +1,7 @@
+import { createHash, randomUUID } from 'crypto';
+import { promises as fs } from 'fs';
 import * as path from 'path';
-import { ChangedFile, changesBetween, deleteSnapshots, keepSnapshot, keptSnapshot, pruneSnapshots, restoreSnapshot, snapshotExists, takeSnapshot } from './checkpointGit';
+import { ChangedFile, changesBetween, deleteSnapshots, keepSnapshot, pruneSnapshots, restoreSnapshot, snapshotExists, takeSnapshot } from './checkpointGit';
 
 /** A checkpoint: for each workspace folder, the snapshot of it taken when a message was sent. */
 export type Checkpoint = Record<string, string>;
@@ -59,57 +61,92 @@ export class CheckpointService {
      * can no longer be used (its snapshots are gone, or its folders are no longer open).
      */
     plan(checkpoint: Checkpoint | undefined): Promise<RestorePlan | undefined> {
-        return this._next(async () => {
-            if (!checkpoint || !this._enabled()) { return undefined; }
-            const open = new Set(this._folders());
-            const folders: FolderRestore[] = [];
-            for (const [folder, target] of Object.entries(checkpoint)) {
-                if (!open.has(folder) || !await snapshotExists(this._storageRoot, folder, target)) { continue; }
-                const now = await takeSnapshot(this._storageRoot, folder, 'before rewind');
-                if (!now) { continue; }
-                folders.push({ folder, target, now, changes: await changesBetween(this._storageRoot, folder, target, now) });
-            }
-            if (folders.length === 0) { return undefined; }
-            return { folders, files: folders.reduce((sum, item) => sum + item.changes.length, 0) };
-        });
+        return this._next(() => this.buildPlan(checkpoint));
     }
 
-    /** Puts every folder of the plan back to its checkpoint. The state it leaves is kept for `undoLast`. */
-    restore(plan: RestorePlan): Promise<{ restored: number; errors: string[] }> {
-        return this._next(async () => {
-            let restored = 0; const errors: string[] = [];
-            for (const item of plan.folders) {
-                if (item.changes.length === 0) { continue; }
+    private async buildPlan(checkpoint: Checkpoint | undefined): Promise<RestorePlan | undefined> {
+        if (!checkpoint || !this._enabled()) { return undefined; }
+        const open = new Set(this._folders());
+        const folders: FolderRestore[] = [];
+        for (const [folder, target] of Object.entries(checkpoint)) {
+            if (!open.has(folder) || !await snapshotExists(this._storageRoot, folder, target)) { continue; }
+            const now = await takeSnapshot(this._storageRoot, folder, 'before rewind');
+            if (!now) { continue; }
+            folders.push({ folder, target, now, changes: await changesBetween(this._storageRoot, folder, target, now) });
+        }
+        if (folders.length === 0) { return undefined; }
+        return { folders, files: folders.reduce((sum, item) => sum + item.changes.length, 0) };
+    }
+
+    // The manifest survives restarts and identifies exactly the roots in the last
+    // operation. A stale per-folder Git ref alone must never authorize an undo.
+    private manifest(): string {
+        const key = createHash('sha256').update(JSON.stringify([...this._folders()].sort())).digest('hex');
+        return path.join(this._storageRoot, 'undo-' + key + '.json');
+    }
+
+    private async apply(plan: RestorePlan): Promise<{ restored: number; errors: string[] }> {
+        const result = { restored: 0, errors: [] as string[] };
+        const items = plan.folders.filter(item => item.changes.length);
+        if (!items.length) { return result; }
+        const manifest = this.manifest();
+        const open = new Set(this._folders());
+        try {
+            // Validate every root before writing to any of them. Compare trees, since
+            // otherwise the new timestamp and label would invalidate every preview.
+            for (const { folder, now, target, changes } of items) {
+                if (!this._enabled() || !open.has(folder)) { throw new Error('Workspace unavailable'); }
+                const fresh = await takeSnapshot(this._storageRoot, folder, 'validate rewind');
+                if (!fresh || (await changesBetween(this._storageRoot, folder, now, fresh)).length) {
+                    throw new Error('Workspace changed after preview. Review the changes and retry.');
+                }
+                const check = await restoreSnapshot(this._storageRoot, folder, fresh, target, changes, true);
+                if (check.error) { throw new Error(check.error); }
+            }
+            const transaction = { id: randomUUID(), before: {} as Checkpoint };
+            for (const item of items) {
                 await keepSnapshot(this._storageRoot, item.folder, BEFORE_REWIND, item.now);
-                const result = await restoreSnapshot(this._storageRoot, item.folder, item.target);
-                if (result.error) { errors.push(`${path.basename(item.folder)}: ${result.error}`); } else { restored += item.changes.length; }
+                transaction.before[item.folder] = item.now;
             }
-            return { restored, errors };
-        });
+            const temp = manifest + '.' + transaction.id;
+            try {
+                await fs.writeFile(temp, JSON.stringify(transaction), { mode: 0o600, flag: 'wx' });
+                await fs.rename(temp, manifest);
+            } finally { await fs.rm(temp, { force: true }); }
+            for (const { folder, now, target, changes } of items) {
+                const restored = await restoreSnapshot(this._storageRoot, folder, now, target, changes);
+                if (restored.error) { result.errors.push(path.basename(folder) + ': ' + restored.error); }
+                else { result.restored += changes.length; }
+            }
+        } catch (error) { result.errors.push((error as Error).message); }
+        return result;
     }
 
-    /** Returns the files to what they were just before the last rewind. Doing it twice undoes the undo. */
+    restore(plan: RestorePlan): Promise<{ restored: number; errors: string[] }> {
+        return this._next(() => this.apply(plan));
+    }
+
+    /** Undo is itself a rewind, with the same conflict checks and a new undo record. */
     undoLast(): Promise<{ restored: number; errors: string[] } | undefined> {
         return this._next(async () => {
-            let found = false; let restored = 0; const errors: string[] = [];
-            for (const folder of this._folders()) {
-                const before = await keptSnapshot(this._storageRoot, folder, BEFORE_REWIND);
-                if (!before) { continue; }
-                found = true;
-                const now = await takeSnapshot(this._storageRoot, folder, 'before undoing a rewind');
-                if (!now) { errors.push(`${path.basename(folder)}: the present state could not be recorded, so nothing was changed`); continue; }
-                const changes = await changesBetween(this._storageRoot, folder, before, now);
-                await keepSnapshot(this._storageRoot, folder, BEFORE_REWIND, now);
-                const result = await restoreSnapshot(this._storageRoot, folder, before);
-                if (result.error) { errors.push(`${path.basename(folder)}: ${result.error}`); } else { restored += changes.length; }
+            if (!this._enabled()) { return undefined; }
+            let before: Checkpoint;
+            try { before = JSON.parse(await fs.readFile(this.manifest(), 'utf8')).before; }
+            catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'ENOENT') { return undefined; }
+                return { restored: 0, errors: ['Cannot read undo record'] };
             }
-            return found ? { restored, errors } : undefined;
+            const plan = await this.buildPlan(before);
+            if (!plan || plan.folders.length !== Object.keys(before).length) {
+                return { restored: 0, errors: ['Undo checkpoint unavailable'] };
+            }
+            return this.apply(plan);
         });
     }
 
     /** Deletes every checkpoint of the open folders. Messages keep their place in the conversation; their files can no longer be restored. */
     clear(): Promise<void> {
-        return this._next(async () => { for (const folder of this._folders()) { await deleteSnapshots(this._storageRoot, folder); } });
+        return this._next(async () => { await fs.rm(this.manifest(), { force: true }); for (const folder of this._folders()) { await deleteSnapshots(this._storageRoot, folder); } });
     }
 }
 

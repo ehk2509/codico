@@ -20,3 +20,4 @@ export { select } from './tui/select';
 export { friendlyError, modelProblem, modelChoices } from './models';
 export { workspaceMode, rememberWorkspaceMode } from './config';
 export { environmentSection } from './agent';
+export type { CheckReport } from './turnChecks';

@@ -1,14 +1,21 @@
 export type AgentRole = 'system' | 'user' | 'assistant' | 'tool';
 export type CliPermission = 'read' | 'edits' | 'all';
 export type ChatMessage = { role: AgentRole; content: string | Array<{type: string; text?: string; image_url?: {url:string}}>; [key: string]: unknown };
+export interface CheckReport {
+  status: 'passed' | 'failed' | 'unverified';
+  files: string[];
+  checks: Array<{ kind: 'test' | 'typecheck' | 'lint' | 'build'; outcome: 'passed' | 'failed' | 'unknown'; detail: string }>;
+  note: string;
+}
 /** `delta` streams visible model text as it arrives; `text` is the complete visible text of one model reply. */
-export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolResult' | 'usage' | 'thinking'; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
+export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
 export interface StandaloneConfig {
   cwd: string;
   model: string;
   permissions?: CliPermission;
   approve?: (kind: 'write' | 'command', description: string) => Promise<boolean>;
   maxSteps?: number;
+  contextWindow?: number;
   ollamaUrl?: string;
   onEvent?: (event: StandaloneEvent) => void;
   project?: ProjectContext;
@@ -20,7 +27,10 @@ export interface StandaloneConfig {
 export declare class StandaloneAgent {
   constructor(config: StandaloneConfig);
   readonly history: ChatMessage[];
+  lastVerification?: CheckReport;
   readonly workspace: NodeWorkspace;
+  contextWindow(): Promise<number | undefined>;
+  compact(signal?: AbortSignal): Promise<boolean>;
   run(prompt: string, signal?: AbortSignal): Promise<string>;
   runStream(prompt: string, signal?: AbortSignal): AsyncIterable<StandaloneEvent>;
 }

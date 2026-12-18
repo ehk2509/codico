@@ -89,6 +89,7 @@ export function classifyCheck(command: string): CheckKind | null {
  */
 export function exitCodeHidden(command: string): boolean {
     const unquoted = command.replace(/'[^']*'|"[^"]*"/g, '');
+    if (/\|\|/.test(unquoted)) { return true; }
     if (/(?<!\|)\|(?!\|)/.test(unquoted) && !/pipefail/.test(command)) { return true; }
     const segments = unquoted.split(/;|\n/).map(segment => segment.trim()).filter(Boolean);
     return segments.length > 1 && !classifyCheck(segments[segments.length - 1]) && segments.slice(0, -1).some(segment => classifyCheck(segment) !== null);
@@ -96,14 +97,14 @@ export function exitCodeHidden(command: string): boolean {
 
 /** Pass and fail counts printed by a test runner, when the output has a summary we know. */
 export function testSummary(output: string): { passed: number; failed: number } | null {
-    const text = output.replace(/\x1b\[[0-9;]*m/g, '');
+    const text = output.replace(/\r\n/g, '\n').replace(/\x1b\[[0-9;]*m/g, '');
     const last = (pattern: RegExp): number | null => {
         const all = [...text.matchAll(pattern)];
         return all.length ? Number(all[all.length - 1][1]) : null;
     };
     const pair = (passed: number | null, failed: number | null): { passed: number; failed: number } | null =>
         passed === null && failed === null ? null : { passed: passed ?? 0, failed: failed ?? 0 };
-    return pair(last(/^# pass (\d+)$/gm), last(/^# fail (\d+)$/gm))                                   // node --test (TAP)
+    return pair(last(/^(?:#|ℹ) pass (\d+)$/gm), last(/^(?:#|ℹ) fail (\d+)$/gm))                                   // node --test (TAP)
         ?? pair(last(/^\s*Tests:\s.*?(\d+) passed/gm), last(/^\s*Tests:\s.*?(\d+) failed/gm))        // jest
         ?? pair(last(/^\s*Tests\s+.*?(\d+) passed/gm), last(/^\s*Tests\s+.*?(\d+) failed/gm))        // vitest
         ?? pair(last(/=+ .*?(\d+) passed.*? in [\d.]+s/g), last(/=+ .*?(\d+) (?:failed|error)/g))    // pytest
@@ -115,6 +116,21 @@ export function testSummary(output: string): { passed: number; failed: number } 
 /** Whether a check's result cannot be told: its exit code is hidden by a pipe and it printed no test summary. */
 export function checkResultHidden(command: string, output: string): boolean {
     return exitCodeHidden(command) && !(classifyCheck(command) === 'test' && testSummary(output));
+}
+
+/** Shared by the editor's report and completion gate, and the terminal agent. */
+export function assessCheck(command: string, kind: CheckKind, exitCode: number | null, output: string): { outcome: CheckOutcome; detail: string } {
+    if (exitCode === null) { return { outcome: 'failed', detail: 'did not finish' }; }
+    const summary = kind === 'test' ? testSummary(output) : null;
+    const counts = summary ? `${summary.passed} passed, ${summary.failed} failed` : '';
+    if (summary?.failed) { return { outcome: 'failed', detail: counts }; }
+    // A passing summary can be followed by a failing teardown or a failed build.
+    if (exitCode !== 0) { return { outcome: 'failed', detail: `exit ${exitCode}` }; }
+    if (summary) {
+        return summary.passed > 0 ? { outcome: 'passed', detail: counts } : { outcome: 'unknown', detail: 'no passing tests reported' };
+    }
+    if (exitCodeHidden(command)) { return { outcome: 'unknown', detail: 'result hidden by a pipe or a later command' }; }
+    return { outcome: 'passed', detail: 'exit 0' };
 }
 
 // ── Lines changed ────────────────────────────────────────────────────────────
@@ -181,21 +197,9 @@ export class PassportRecorder {
         const key = checkKey(command);
         const record = this._checks.get(key) ?? { command: key, kind, runs: [] };
         this._checks.set(key, record);
-        const outcome = this._outcome(command, kind, exitCode, output);
+        const outcome = assessCheck(command, kind, exitCode, output);
         record.runs.push({ ...outcome, at: ++this._clock });
         return this.acceptance.addEvidence({ kind: 'check', description: `${kind}: ${key}`, passed: outcome.outcome === 'passed', ...(outcome.outcome === 'unknown' ? { unknown: true } : {}), detail: outcome.detail });
-    }
-
-    private _outcome(command: string, kind: CheckKind, exitCode: number | null, output: string): { outcome: CheckOutcome; detail: string } {
-        const summary = kind === 'test' ? testSummary(output) : null;
-        if (summary) {
-            return { outcome: summary.failed > 0 ? 'failed' : 'passed', detail: `${summary.passed} passed, ${summary.failed} failed` };
-        }
-        if (exitCode === null) { return { outcome: 'failed', detail: 'did not finish' }; }
-        // A failure always counts; a success behind a pipe proves nothing
-        if (exitCode !== 0) { return { outcome: 'failed', detail: `exit ${exitCode}` }; }
-        if (exitCodeHidden(command)) { return { outcome: 'unknown', detail: 'result hidden by a pipe or a later command' }; }
-        return { outcome: 'passed', detail: 'exit 0' };
     }
 
     /** A file's text before the turn changed it (null: it did not exist), or undefined when the turn did not change it. */

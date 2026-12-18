@@ -50,7 +50,7 @@ export class Spinner {
 const TOOL_LABELS: Record<string, string> = {
     read_file: 'Read', list_directory: 'List', find_files: 'Find', search_files: 'Search', search_code: 'Search code',
     write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols',
-    remember: 'Remember', delegate: 'Task', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
+    update_todo: 'Plan', remember: 'Remember', delegate: 'Task', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
     browser_navigate: 'Browser', browser_click: 'Click', browser_type: 'Type', browser_get_text: 'Page text',
     browser_screenshot: 'Screenshot', browser_close: 'Close browser',
 };
@@ -77,7 +77,7 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
     }
     switch (tool) {
         case 'read_file': {
-            const m = /lines (\d+)-(\d+) of (\d+)/.exec(lines[0]);
+            const m = /lines (\d+)[–-](\d+) of (\d+)/.exec(lines[0]);
             return { summary: m ? `Read ${Number(m[2]) - Number(m[1]) + 1} lines` + (m[3] !== m[2] || m[1] !== '1' ? ` (${m[1]}-${m[2]} of ${m[3]})` : '') : 'Read file', preview: [] };
         }
         case 'list_directory': case 'find_files': {
@@ -85,7 +85,7 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
             return { summary: `${n} ${tool === 'find_files' ? 'match' + (n === 1 ? '' : 'es') : 'entr' + (n === 1 ? 'y' : 'ies')}`, preview: [] };
         }
         case 'search_files': case 'search_code': {
-            const hits = lines.filter(l => /:\d+[:\s]/.test(l)).length;
+            const hits = lines.filter(l => /:\d+[:\s-]/.test(l)).length;
             return { summary: hits ? `${hits} result${hits === 1 ? '' : 's'}` : truncate(lines[0], 120), preview: [] };
         }
         case 'run_terminal': case 'get_diagnostics': {
@@ -122,6 +122,7 @@ export class TranscriptRenderer {
     private streamed = false;
     /** Argument of the running tool call, to name the file in a short result. */
     private toolArg = '';
+    private verification?: 'passed' | 'failed' | 'unverified';
     turn: TurnStats = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
     readonly totals = { promptTokens: 0, completionTokens: 0, turns: 0 };
 
@@ -131,6 +132,7 @@ export class TranscriptRenderer {
     }
 
     beginTurn(): void {
+        this.verification = undefined;
         this.turn = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
         this.streamed = false;
         this.spinner.detail = '';
@@ -156,7 +158,13 @@ export class TranscriptRenderer {
         const p = this.paint;
         switch (event.type) {
             case 'thinking':
-                this.spinner.setLabel(event.text === 'Compacting' ? 'Compacting the conversation' : 'Thinking');
+                this.spinner.setLabel(event.text === 'Compacting' ? 'Compacting the conversation' : event.text === 'Verifying' ? 'Checking the changes' : 'Thinking');
+                break;
+            case 'verification':
+                this.verification = event.report?.status;
+                if (!event.ok) { break; } // A limitation is already part of the final answer.
+                this.spinner.stop();
+                this.err.write('  ' + p.gray(sanitize(event.text ?? '')) + '\n');
                 break;
             case 'compacted': {
                 const active = this.spinner.active;
@@ -200,13 +208,23 @@ export class TranscriptRenderer {
             }
             case 'toolResult': {
                 this.spinner.stop();
+                if (event.items) {
+                    const markers = { active: '→', done: '✓', pending: '○', failed: '✗' };
+                    for (const item of event.items) {
+                        const color = item.status === 'active' ? p.accent : item.status === 'failed' ? p.red : item.status === 'done' ? p.green : p.gray;
+                        this.err.write('    ' + color(markers[item.status] + ' ' + truncate(sanitize(item.text).replace(/\s+/g, ' '), terminalWidth(this.err) - 8)) + '\n');
+                    }
+                    this.spinner.start('Thinking');
+                    break;
+                }
                 const ok = event.ok !== false;
                 const { summary, preview, quiet } = summarizeResult(event.tool ?? '', event.text ?? '', ok);
                 // A missing or skipped file is part of exploring: shown calmly and not counted as a failure.
                 if (!ok && !quiet) { this.turn.failed++; }
                 const denied = /^Denied:/.test(event.text ?? '');
                 const color = ok || quiet ? p.gray : denied ? p.yellow : p.red;
-                const shown = summary === 'Not found' && this.toolArg ? `Not found: ${this.toolArg}` : summary;
+                const argument = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
+                const shown = summary === 'Not found' && argument ? `Not found: ${argument}` : summary;
                 this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 8))}\n`);
                 const extra = this.verbose ? sanitize(event.text ?? '').split('\n').slice(0, 40) : preview;
                 for (const line of extra) { this.err.write('     ' + p.gray(truncate(line, terminalWidth(this.err) - 8)) + '\n'); }
@@ -240,7 +258,9 @@ export class TranscriptRenderer {
             if (this.turn.tools || this.turn.promptTokens) { this.err.write(p.gray(`  ${parts.join(' · ')}`) + '\n'); }
             return;
         }
-        const head = outcome === 'done' ? p.green(SYMBOLS.check + ' Done') : outcome === 'stopped' ? p.yellow('■ Interrupted') : p.red(SYMBOLS.cross + ' Failed');
+        const head = outcome === 'done' && this.verification === 'failed' ? p.red(SYMBOLS.cross + ' Checks failed')
+            : outcome === 'done' && this.verification === 'unverified' ? p.yellow('Changes unverified')
+            : outcome === 'done' ? p.green(SYMBOLS.check + ' Done') : outcome === 'stopped' ? p.yellow('■ Interrupted') : p.red(SYMBOLS.cross + ' Failed');
         this.err.write(`${head} ${p.gray('· ' + parts.join(' · '))}\n`);
     }
 }

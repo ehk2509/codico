@@ -110,11 +110,32 @@ When stdout is not a terminal, `codico agent` prints plain text, and `--json` ou
 
 `codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `ollamaUrl`, `maxSteps`, `verbose`); `codico --version` prints the version.
 
+## How the agent works on a change
+
+- Ask about a concept or identifier with `search_code`. The CLI ranks code by query terms and definitions, then shows source ranges, importers and possible tests. Test suggestions come from imports and file names. They do not prove coverage. Use `search_files` for exact text or a regular expression.
+- The first ranked search builds an in-memory index. Further searches check for changes and reuse unchanged files. The index covers up to 5,000 files, 200,000 bytes per file and 30 million characters in total. Large or generated files can be absent.
+- The agent can show a checklist for multi-step work. It runs up to four independent read tools together and shares duplicate results within a read batch. Writes, commands and approval prompts run in sequence. Repeated identical calls are limited.
+- With a known context window, the agent budgets roughly 35% for tool output. It trims oversized results in the request sent to the model. Saved sessions keep up to 300 messages and skip incomplete tool exchanges at the start.
+
+### How to interpret verification
+
+After a successful code change through `write_file` or `edit_file`, the agent tracks recognized checks in that turn. A new edit invalidates older passes. If commands are allowed and the model tries to finish early, Codico can ask it to verify the change or repair a failure, once per status within the step limit. A declined check suppresses further reminders. Command permissions still apply.
+
+The SDK exposes `agent.lastVerification` and a `verification` event. In `--json` output, read the event's `report.status`, `files`, `checks` and `note`.
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | Recognized checks passed after the latest edit. Look for a check of kind `test` to distinguish a test run from a build or type check. |
+| `failed` | A check failed on the latest edit. A one-shot CLI run exits with code 1. |
+| `unverified` | Evidence is missing or inconclusive. This includes a previously failing check that has yet to pass on the new edit. |
+
+A zero exit code alone does not establish test coverage. For automation that requires tests, require a passing report with a passing test check. The tracker cannot infer every change made through shell commands or external tools. It skips documentation-only edits and resets for each new request.
+
 ## Permissions and security
 
 In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
 
-In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (loaded at session startup), rejects symlink traversal, and truncates tool output. Shell commands still have the operating-system rights of the user running Codico and are **not** fully sandboxed: use Auto and `--yes` only in folders and environments you trust.
+In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (reloaded before workspace tools run), rejects symlink traversal, and truncates tool output. Shell commands still have the operating-system rights of the user running Codico and are **not** fully sandboxed: use Auto and `--yes` only in folders and environments you trust.
 
 ## Cross-platform tests
 

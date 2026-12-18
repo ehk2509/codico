@@ -48,7 +48,7 @@ import { ExternalToolRuntime, WEB_SEARCH_KEY } from './externalToolRuntime';
 import { WebviewAssets } from './webviewAssets';
 import { DisplayMessage, ExtensionMessage, ReplayEvent, REPLAY_BUDGET, REPLAY_DIFF_LIMIT, REPLAY_TYPES, ThreadEntry, WebviewMessage } from './chatProtocol';
 import { buildEvaluationRunMetrics, EvaluationRunMetrics, EvaluationToolTraceEvent } from './evaluationMetrics';
-import { projectHistoryForModel } from './contextProjection';
+import { projectEditorHistory } from './contextProjection';
 import { readFileTool } from './readFileTool';
 import { accoOptimizerFromConfiguration } from './accoProviderOptimizer';
 import { resolveWorkspaceToolPath } from './workspaceSecurity';
@@ -1243,7 +1243,7 @@ export class AgentProvider implements vscode.WebviewViewProvider {
             }
             case 'read_file': {
                 this._post({ type: 'toolStart', id: msgId, tool: 'read_file', label: tool.filepath });
-                result = await readFileTool(tool, this._delegating ? null : projectHistoryForModel(this._history).history, outcome => this._post({ type: 'toolResult', id: msgId, tool: 'read_file', ...outcome }));
+                result = await readFileTool(tool, this._delegating ? null : projectEditorHistory(this._history, this._compaction.contextLength).history, outcome => this._post({ type: 'toolResult', id: msgId, tool: 'read_file', ...outcome }));
                 break;
             }
             case 'list_directory': {

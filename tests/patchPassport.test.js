@@ -141,8 +141,12 @@ test('a pipe hides the exit code: success is only believed with a test summary',
   seen.recordChange('a', 'a', 'b');
   seen.recordCommand('npm test 2>&1 | tail -5', 0, '# pass 3\n# fail 2\n');
   assert.deepEqual([seen.build().verdict, seen.build().checks[0].detail], ['failing', '3 passed, 2 failed']);
-  // pipefail, a quoted bar and "||" are not hidden results
-  for (const command of ['set -o pipefail; npm run compile | tail -5', 'npm run compile -- --define "a|b"', 'npm run compile || true']) {
+  const masked = new PassportRecorder();
+  masked.recordChange('a', 'a', 'b');
+  masked.recordCommand('npm run compile || true', 0, '');
+  assert.equal(masked.build().verdict, 'unverified');
+  // pipefail and a quoted bar do not hide the result
+  for (const command of ['set -o pipefail; npm run compile | tail -5', 'npm run compile -- --define "a|b"']) {
     const r = new PassportRecorder(); r.recordChange('a', 'a', 'b'); r.recordCommand(command, 0, '');
     assert.equal(r.build().checks[0].outcome, 'passed', command);
   }

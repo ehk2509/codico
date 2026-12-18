@@ -482,7 +482,9 @@ The sandbox applies to the agent's terminal commands. Approvals, remembered comm
 When you send a message, Codico records the workspace as it is, before the agent does anything. Rewinding to that message restores exactly that.
 
 - **Where they are kept.** In a git repository of Codico's own, in the extension's storage, one per workspace folder. Your project's `.git` is never read or written, your branches and history are untouched, and nothing is added to the project folder. Git must be installed; without it, rewind falls back to the edits Codico itself made in the current session.
-- **What they hold.** Every file your `.gitignore` does not exclude, except two kinds that are left out whatever `.gitignore` says: folders that are rebuilt (`node_modules`, virtual environments), and files that hold credentials (`.env` and `.env.*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `.netrc`, `credentials.json`, Terraform state and the like). A checkpoint is therefore never a second copy of a secret; the price is that a rewind does not restore those files.
+- **What they hold.** Every file your `.gitignore` does not exclude, except two kinds that are left out whatever `.gitignore` says: folders that are rebuilt (`node_modules`, virtual environments), and files that hold credentials (`.env` and `.env.*`, `*.pem`, `*.key`, SSH keys, `.npmrc`, `.netrc`, `credentials.json`, Terraform state and the like). These rules match file names. They cannot detect secrets embedded in other files. The templates `.env.example`, `.env.sample` and `.env.template` are eligible for snapshots.
+- **Upgrading checkpoints.** Codico checks stores created under version 2 of the exclusion rules. It keeps clean history and rebuilds stores that contain protected paths. Rebuilding removes that folder’s old checkpoints and leaves the project files alone.
+- **Rewind conflicts.** Codico stops if a folder being restored changed after preview or if restoring a file would overwrite excluded data. Review the current files and retry. Undo applies to the folders in the last rewind for the same set of workspace roots.
 - **How long.** 14 days by default (`codico.checkpointRetentionDays`; `0` keeps them until you clear them). Older checkpoints are deleted together with the file contents only they held.
 - **Who can read them.** The store is created readable by your user only.
 - **What runs.** Nothing of your git setup: no hooks, no commit signing, no line-ending conversion. Files come back byte for byte.
@@ -969,7 +971,7 @@ Or click the Codico icon in the Activity Bar.
 | `codico.inlineCompletionsEnabled` | `boolean` | `true` | Enable ghost-text inline completions |
 | `codico.inlineCompletionsDebounceMs` | `number` | `600` | Debounce delay (ms) before requesting a completion |
 | `codico.commandSandbox` | `string` | `"off"` | Confine terminal commands with an OS sandbox: `off`, `auto` (when available) or `required` |
-| `codico.commandSandboxNetwork` | `boolean` | `true` | Whether sandboxed commands may use the network |
+| `codico.commandSandboxNetwork` | `boolean` | `true` | Whether sandboxed commands may use the network. With sandboxing enabled and network access disabled, Codico refuses to start commands if network isolation is unavailable. |
 | `codico.commandSandboxWritablePaths` | `string[]` | `[]` | Further folders sandboxed commands may write to |
 | `codico.memory` | `boolean` | `true` | Let the agent keep notes about the project in `.codico/memory.md` and read them at the start of each session |
 | `codico.checkpointRetentionDays` | `number` | `14` | Days a checkpoint is kept before it is deleted (`0`: until cleared) |

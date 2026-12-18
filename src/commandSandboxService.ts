@@ -7,15 +7,19 @@ import { hitTheSandbox, sandboxedCommand, sandboxExplanation, SandboxPolicy, san
 export type SandboxMode = 'off' | 'auto' | 'required';
 
 /** Whether the sandbox of this system actually works here (the tool is installed and allowed to run). Asked once. */
-let probed: Promise<boolean> | undefined;
-export function sandboxWorks(tool: SandboxTool | undefined = sandboxToolFor(process.platform)): Promise<boolean> {
+const probes = new Map<string, Promise<boolean>>();
+export function sandboxWorks(tool: SandboxTool | undefined = sandboxToolFor(process.platform), network = true): Promise<boolean> {
     if (!tool) { return Promise.resolve(false); }
-    probed ??= new Promise<boolean>(resolve => {
-        const policy = sandboxPolicy({ workspaceFolders: [], home: os.homedir(), tmp: os.tmpdir() });
+    const key = tool + ':' + network;
+    const cached = probes.get(key);
+    if (cached) { return cached; }
+    const probed = new Promise<boolean>(resolve => {
+        const policy = sandboxPolicy({ workspaceFolders: [], network, home: os.homedir(), tmp: os.tmpdir() });
         const { file, args } = sandboxedCommand(tool, policy, '/bin/sh', 'exit 0');
         // From the root: the folder this process happens to be in may not exist inside the sandbox
         cp.execFile(file, args, { timeout: 10_000, cwd: '/' }, error => resolve(!error));
     });
+    probes.set(key, probed);
     return probed;
 }
 
@@ -35,7 +39,13 @@ export async function commandSandbox(): Promise<CommandSandbox> {
     const none: CommandSandbox = { explain: () => '' };
     if (mode !== 'auto' && mode !== 'required') { return none; }
     const tool = sandboxToolFor(process.platform);
-    if (!tool || !await sandboxWorks(tool)) {
+    const network = config.get<boolean>('commandSandboxNetwork', true);
+    // Some hosts permit filesystem isolation but prohibit network namespaces.
+    // Never fall back to a networked command when isolation was requested.
+    if (!network && !await sandboxWorks(tool, false)) {
+        return { ...none, refusal: 'Not run: network isolation is unavailable on this system. The command was not started.' };
+    }
+    if (!tool || (network && !await sandboxWorks(tool))) {
         if (mode === 'auto') { return none; }
         const why = !tool ? 'this operating system has no sandbox Codico can use' : tool === 'bubblewrap' ? 'bubblewrap (the "bwrap" command) is not installed or not allowed to run' : 'the system sandbox could not be started';
         return { ...none, refusal: `Not run: commands must be sandboxed (the codico.commandSandbox setting is "required") and ${why}. Tell the user; do not look for another way to run it.` };
@@ -44,7 +54,7 @@ export async function commandSandbox(): Promise<CommandSandbox> {
         workspaceFolders: (toolFolders() ?? []).filter(folder => folder.uri.scheme === 'file').map(folder => folder.uri.fsPath),
         home: os.homedir(), tmp: os.tmpdir(),
         extraWritable: config.get<string[]>('commandSandboxWritablePaths', []).map(item => item.replace(/^~(?=$|[\\/])/, os.homedir())),
-        network: config.get<boolean>('commandSandboxNetwork', true),
+        network,
     });
     return {
         wrap: (shell, command) => sandboxedCommand(tool, policy, shell, command),

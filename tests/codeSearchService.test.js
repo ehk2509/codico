@@ -170,3 +170,13 @@ test('the path a model gives is read the way it means it: "." is the whole proje
   // "web" no longer also matches a sibling folder that merely starts with the same letters
   assert.equal((await service.search('total', 8, 'we')).text.includes('web/src'), false);
 });
+
+test('a cancelled first build cannot leave an empty index for later searches', async () => {
+  workspace();
+  const service = new CodeSearchService();
+  const controller = new AbortController();
+  const first = service.run({ query: 'cart total' }, controller.signal);
+  controller.abort();
+  assert.equal((await first).success, false);
+  assert.equal(top((await service.search('cart total', 8, '')).text)[0], 'web/src/cart.ts');
+});

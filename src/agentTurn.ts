@@ -16,7 +16,7 @@ import { SubagentHost } from './subagent';
 import { appendAssistantIteration, NativeToolExecution } from './agentHistory';
 import { DisplayMessage, ExtensionMessage } from './chatProtocol';
 import { EvaluationToolTraceEvent } from './evaluationMetrics';
-import { projectHistoryForModel } from './contextProjection';
+import { projectEditorHistory } from './contextProjection';
 import { evaluationToolTarget } from './evaluationTrace';
 import { ExplorationController } from './explorationController';
 import { shouldRunAgentIteration } from './iterationBudget';
@@ -378,7 +378,7 @@ export class AgentTurn {
                 // their prompt cache. A phase change is added to the conversation instead (append-only).
                 const { systemPrompt: systemPromptOverride, phaseNote } = splitPhasePrompt(exploration.systemPrompt(this._host.readOnly));
                 if (phaseNote !== currentPhaseNote && (phaseNote || currentPhaseNote)) { appendPhaseNote(this._host.history, phaseNote); currentPhaseNote = phaseNote; }
-                const projectedHistory = projectHistoryForModel(this._host.history);
+                const projectedHistory = projectEditorHistory(this._host.history, this._host.compaction.contextLength);
                 const requestHistory = projectedHistory.history;
                 if (this._host.evaluationMode) {
                     this._host.evalProjectedCharsOmitted += projectedHistory.omittedChars;

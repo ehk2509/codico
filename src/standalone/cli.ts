@@ -444,6 +444,7 @@ export async function main(argv:string[]):Promise<number> {
         if(opts.json){if(e.type!=='delta'){stdout.write(JSON.stringify(e)+'\n');}return;}
         if(e.type==='text'){stdout.write('\n'+(e.text??'')+'\n');}
         else if(e.type==='toolStart'){stderr.write('  > '+e.tool+' '+(e.text??'')+'\n');}
+        else if(e.type==='toolResult'&&e.items){stderr.write(sanitize(e.text??'')+'\n');}
         else if(e.type==='toolResult'&&!e.ok){stderr.write('  ! '+e.tool+': '+(e.text??'').slice(0,300)+'\n');}
     };
     // The agent's own step-limit note is replaced by the friendly failure line.
@@ -557,7 +558,7 @@ export async function main(argv:string[]):Promise<number> {
         if(opts.mode==='agent'){
             await run(opts.plan?PLAN_PROMPT+opts.prompt:opts.prompt);
             if(opts.json&&session){stdout.write(JSON.stringify({type:'session',id:session.id})+'\n');}
-            return 0;
+            return agent.lastVerification?.status==='failed'?1:0;
         }
         if(!stdin.isTTY){stderr.write('codico: chat requires a TTY; use codico agent "<task>" for scripts\n');return 64;}
 

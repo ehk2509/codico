@@ -6,11 +6,15 @@ import * as path from 'path';
 
 export interface GitResult { ok: boolean; stdout: string; stderr: string }
 
-export function git(cwd: string, args: string[], timeoutMs = 60_000): Promise<GitResult> {
+export function git(cwd: string, args: string[], timeoutMs = 60_000, input?: string): Promise<GitResult> {
     return new Promise(resolve => {
-        cp.execFile('git', args, { cwd, timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        const child = cp.execFile('git', args, { cwd, timeout: timeoutMs, maxBuffer: 20 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
             resolve({ ok: !error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (error ? error.message : '') });
         });
+        if (input !== undefined && child.stdin) {
+            child.stdin.on('error', error => resolve({ ok: false, stdout: '', stderr: error.message }));
+            child.stdin.end(input);
+        }
     });
 }
 

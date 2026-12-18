@@ -77,6 +77,10 @@ export function stem(word: string): string {
 export function tokenize(text: string): string[] {
     const out: string[] = [];
     for (const word of text.match(/[A-Za-z_][A-Za-z0-9_]*|\d{2,}/g) ?? []) {
+        if (!/[_A-Z]/.test(word)) {
+            if (word.length >= 2 && !STOP.has(word)) { out.push(stem(word)); }
+            continue;
+        }
         const parts = word.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(/[\s_]+/).filter(Boolean);
         for (const part of parts) {
             const lower = part.toLowerCase();
@@ -181,9 +185,12 @@ export function chunkBySymbols(lines: string[], symbols: CodeSymbol[], maxLines 
             chunks.push({ start: from, end: to, symbols: [] });
         }
     });
+    // Definitions arrive in source order. Walk both lists once for large files.
+    let cursor = 0;
     for (const symbol of symbols) {
-        const chunk = chunks.find(candidate => symbol.line >= candidate.start && symbol.line < candidate.end);
-        if (chunk && !chunk.symbols.includes(symbol.name)) { chunk.symbols.push(symbol.name); }
+        while (cursor + 1 < chunks.length && symbol.line >= chunks[cursor].end) { cursor++; }
+        const chunk = chunks[cursor];
+        if (chunk && symbol.line >= chunk.start && symbol.line < chunk.end && !chunk.symbols.includes(symbol.name)) { chunk.symbols.push(symbol.name); }
     }
     return chunks;
 }
@@ -222,6 +229,9 @@ export class CodeIndex {
     private readonly _postings = new Map<string, number[]>();
     private readonly _docsOfFile = new Map<string, number[]>();
     private readonly _importsOfFile = new Map<string, string[]>();
+    private _importers?: Map<string, Set<string>>;
+    private _filesByName?: Map<string, string[]>;
+    private readonly _tests = new Set<string>();
     private _alive = 0;
     private _totalLength = 0;
 
@@ -259,6 +269,7 @@ export class CodeIndex {
         }
         this._docsOfFile.set(file, ids);
         this._importsOfFile.set(file, extractImports(text, ext));
+        if (TEST_FILE_RE.test(file) || /(?:^|\/)test_.*\.py$/.test(file)) { this._tests.add(file); }
     }
 
     removeFile(file: string): void {
@@ -266,8 +277,11 @@ export class CodeIndex {
             const doc = this._docs[id];
             if (doc.alive) { doc.alive = false; this._alive--; this._totalLength -= doc.length; }
         }
+        this._importers = undefined;
+        this._filesByName = undefined;
         this._docsOfFile.delete(file);
         this._importsOfFile.delete(file);
+        this._tests.delete(file);
     }
 
     /**
@@ -276,6 +290,10 @@ export class CodeIndex {
      */
     search(query: string, limit = 8, pathPrefix = '', boosts: CodeBoost[] = []): CodeHit[] {
         const terms = [...new Set(tokenize(query))];
+        // Favour a single definition covering multiple concepts over a large
+        // caller that happens to mention them in unrelated places.
+        const roots = new Set(terms.map(term => term.replace(/e$/, '')));
+        const identifier = /^[a-zA-Z_$][\w$]*$/.test(query.trim()) ? query.trim().toLowerCase() : undefined;
         if ((terms.length === 0 && boosts.length === 0) || this._alive === 0) { return []; }
         const average = this._totalLength / this._alive;
         const scores = new Map<number, number>();
@@ -301,10 +319,21 @@ export class CodeIndex {
         }
         // A chunk that has more of the query's terms beats one that repeats a single term
         const lexical = new Map<number, number>();
-        for (const [id, score] of scores) { lexical.set(id, score * (0.5 + 0.5 * hits.get(id)!.size / Math.max(1, terms.length))); }
+        let best = 1;
+        for (const [id, score] of scores) {
+            let boost = 1;
+            for (const symbol of this._docs[id].symbols) {
+                if (identifier && symbol.toLowerCase() === identifier) { boost = 2; break; }
+                if (roots.size < 2) { continue; }
+                const shared = new Set(tokenize(symbol).filter(term => roots.has(term.replace(/e$/, ''))));
+                if (shared.size >= 2) { boost = Math.max(boost, 1 + shared.size / roots.size); }
+            }
+            const weighted = score * (0.5 + 0.5 * hits.get(id)!.size / Math.max(1, terms.length)) * boost;
+            lexical.set(id, weighted);
+            best = Math.max(best, weighted);
+        }
         // Evidence from outside the index (a language server's symbols, an embeddings search) lifts the chunk
         // it points at, in proportion to the best lexical score, and can bring in a chunk no word matched
-        const best = Math.max(1, ...lexical.values());
         const extraSymbols = new Map<number, string[]>();
         for (const boost of boosts) {
             if (pathPrefix && !boost.file.startsWith(pathPrefix)) { continue; }
@@ -344,15 +373,67 @@ export class CodeIndex {
      * TypeScript, Python modules, Java and Kotlin classes, Rust modules and Go packages.
      */
     importersOf(file: string): string[] {
-        const result: string[] = [];
-        const fileDir = file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '';
-        for (const [from, specifiers] of this._importsOfFile) {
-            if (from === file) { continue; }
-            const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
-            const go = from.endsWith('.go');
-            if (specifiers.some(specifier => go ? goPackageIs(specifier, fileDir, dir) && file.endsWith('.go') : this._resolve(from, dir, specifier) === file)) { result.push(from); }
+        // Resolve each edge once per index revision, rather than rescanning the
+        // entire project for each hit of every query.
+        if (!this._importers) {
+            const reverse = new Map<string, Set<string>>();
+            const record = (file: string, from: string) => {
+                if (file === from) { return; }
+                let callers = reverse.get(file);
+                if (!callers) { callers = new Set(); reverse.set(file, callers); }
+                callers.add(from);
+            };
+            const packages = new Map<string, string[]>();
+            for (const name of this._docsOfFile.keys()) {
+                if (!name.endsWith('.go') || !name.includes('/')) { continue; }
+                const dir = name.slice(0, name.lastIndexOf('/'));
+                if (!packages.has(dir)) { packages.set(dir, []); }
+                packages.get(dir)!.push(name);
+            }
+            for (const [from, specifiers] of this._importsOfFile) {
+                const dir = from.includes('/') ? from.slice(0, from.lastIndexOf('/')) : '';
+                for (const specifier of specifiers) {
+                    if (from.endsWith('.go')) {
+                        if (specifier.length > 1024) { continue; }
+                        const parts = specifier.split('/');
+                        for (let i = 0; i < parts.length; i++) {
+                            const name = parts.slice(i).join('/');
+                            if (name !== dir) { for (const target of packages.get(name) ?? []) { record(target, from); } }
+                        }
+                    } else {
+                        const target = this._resolve(from, dir, specifier);
+                        if (target) { record(target, from); }
+                    }
+                }
+            }
+            this._importers = reverse;
         }
-        return result.sort();
+        return [...(this._importers.get(file) ?? [])].sort();
+    }
+
+    /** Test candidates, not a coverage claim. Prefer direct imports, then
+     * tests of callers, and finally matching names for black-box test suites. */
+    relatedTests(file: string, limit = 3): string[] {
+        if (!this.has(file) || this._tests.has(file) || !this._tests.size) { return []; }
+        const direct = this.importersOf(file);
+        const tests = new Set(direct.filter(name => this._tests.has(name)));
+        for (const caller of direct.slice(0, 20)) {
+            if (tests.size >= limit) { break; }
+            if (!this._tests.has(caller)) {
+                for (const next of this.importersOf(caller)) {
+                    if (this._tests.has(next)) { tests.add(next); }
+                }
+            }
+        }
+        const basename = (name: string) => name.slice(name.lastIndexOf('/') + 1).replace(/\.\w+$/, '').toLowerCase();
+        const target = basename(file);
+        if (tests.size < limit && !['index', 'main', '__init__'].includes(target)) {
+            for (const test of this._tests) {
+                if (basename(test).replace(/^test_/, '').replace(/[._-](test|spec)$/, '') === target) { tests.add(test); }
+                if (tests.size >= limit) { break; }
+            }
+        }
+        return [...tests].slice(0, limit);
     }
 
     private _first(candidates: string[]): string | undefined {
@@ -367,7 +448,18 @@ export class CodeIndex {
         for (const extension of extensions) {
             const wanted = suffix + extension;
             if (this._docsOfFile.has(wanted)) { return wanted; }
-            for (const file of this._docsOfFile.keys()) { if (file.endsWith(`/${wanted}`)) { return file; } }
+            // Avoid walking the whole workspace for each external Java or Python import.
+            if (!this._filesByName) {
+                this._filesByName = new Map();
+                for (const file of this._docsOfFile.keys()) {
+                    const name = file.slice(file.lastIndexOf('/') + 1);
+                    const entries = this._filesByName.get(name);
+                    if (entries) { entries.push(file); } else { this._filesByName.set(name, [file]); }
+                }
+            }
+            const candidates = this._filesByName.get(wanted.slice(wanted.lastIndexOf('/') + 1));
+            const match = candidates?.find(file => file.endsWith(`/${wanted}`));
+            if (match) { return match; }
         }
         return undefined;
     }
@@ -416,17 +508,12 @@ export class CodeIndex {
     }
 }
 
-/** A Go import names a package, which is a folder: "example.com/app/internal/store" is the folder internal/store. */
-function goPackageIs(specifier: string, fileDir: string, importerDir: string): boolean {
-    if (!fileDir || fileDir === importerDir) { return false; }
-    return specifier === fileDir || specifier.endsWith(`/${fileDir}`);
-}
-
 // ── The tool's answer ────────────────────────────────────────────────────────
 
 /** The lines of a chunk worth showing: where the symbols are defined and where most query terms meet. */
 export function bestLines(lines: string[], hit: CodeHit, queryTerms: string[], max = 4): number[] {
     const wanted = new Set(queryTerms);
+    const symbols = new Set(hit.symbols);
     const scored: Array<{ line: number; score: number }> = [];
     for (let i = hit.startLine - 1; i < Math.min(hit.endLine, lines.length); i++) {
         const text = lines[i];
@@ -434,13 +521,40 @@ export function bestLines(lines: string[], hit: CodeHit, queryTerms: string[], m
         const terms = new Set(tokenize(text));
         let score = 0;
         for (const term of terms) { if (wanted.has(term)) { score++; } }
-        if (hit.symbols.some(symbol => new RegExp(`\\b${symbol.replace(/[$]/g, '\\$')}\\b`).test(text) && /\b(?:function|class|def|fn|func|interface|type|enum|const|let|var|struct|impl|module|trait)\b/.test(text))) { score += 1.5; }
+        if (symbols.size && /\b(?:function|class|def|fn|func|interface|type|enum|const|let|var|struct|impl|module|trait)\b/.test(text)
+            && text.match(/[A-Za-z_$][\w$]*/g)?.some(word => symbols.has(word))) { score += 1.5; }
         if (score > 0) { scored.push({ line: i, score }); }
     }
     return scored.sort((a, b) => b.score - a.score || a.line - b.line).slice(0, max).map(entry => entry.line).sort((a, b) => a - b);
 }
 
-export interface RenderedHit extends CodeHit { lines: Array<{ number: number; text: string }>; usedBy: string[] }
+export interface RenderedHit extends CodeHit { lines: Array<{ number: number; text: string }>; usedBy: string[]; tests?: string[] }
+
+/** Read each matched file once and in parallel. Each host supplies its own guarded reader. */
+export async function collectSearchHits(index: CodeIndex, hits: CodeHit[], query: string,
+    read: (file: string) => Promise<string | undefined>): Promise<RenderedHit[]> {
+    const terms = tokenize(query);
+    const sources = new Map<string, string[]>();
+    await Promise.all([...new Set(hits.map(hit => hit.file))].map(async file => {
+        const text = await read(file);
+        if (text !== undefined) { sources.set(file, text.split('\n')); }
+    }));
+    const described = new Set<string>();
+    const rendered: RenderedHit[] = [];
+    for (const hit of hits) {
+        const lines = sources.get(hit.file);
+        if (!lines) { continue; }
+        const describe = described.size < 3 && !described.has(hit.file);
+        described.add(hit.file);
+        rendered.push({
+            ...hit,
+            lines: bestLines(lines, hit, terms).map(line => ({ number: line + 1, text: lines[line] })),
+            usedBy: describe ? index.importersOf(hit.file) : [],
+            tests: describe ? index.relatedTests(hit.file) : [],
+        });
+    }
+    return rendered;
+}
 
 /** The result text of the search_code tool. */
 export function renderSearchResults(query: string, hits: RenderedHit[], files: number, note = ''): string {
@@ -451,7 +565,8 @@ export function renderSearchResults(query: string, hits: RenderedHit[], files: n
         const defines = hit.symbols.length > 0 ? `  defines: ${hit.symbols.slice(0, 6).join(', ')}${hit.symbols.length > 6 ? ', …' : ''}` : '';
         const lines = hit.lines.map(line => `   ${line.number}\t${line.text.length > 200 ? `${line.text.slice(0, 200)}…` : line.text}`);
         const usedBy = hit.usedBy.length > 0 ? [`   used by: ${hit.usedBy.slice(0, 5).join(', ')}${hit.usedBy.length > 5 ? ` (+${hit.usedBy.length - 5} more)` : ''}`] : [];
-        return [`${index + 1}. ${hit.file}:${hit.startLine}-${hit.endLine}${defines}`, ...lines, ...usedBy].join('\n');
+        const candidates = hit.tests?.length ? ['   related tests: ' + hit.tests.join(', ')] : [];
+        return [`${index + 1}. ${hit.file}:${hit.startLine}-${hit.endLine}${defines}`, ...lines, ...usedBy, ...candidates].join('\n');
     });
     return `[search_code: ${query}] ${hits.length} best match${hits.length === 1 ? '' : 'es'} in ${files.toLocaleString('en-US')} indexed files${note}, best first. ` +
         `Each shows a few lines only: read a range with read_file before relying on it.\n\n${blocks.join('\n\n')}`;

@@ -1,5 +1,15 @@
 import type { ChatMessage } from './openRouterClient';
 
+/** Allow tool output about 35% of the window, estimating three code characters per token. */
+export function toolResultBudget(contextTokens?: number): number | undefined {
+    return contextTokens ? Math.floor(contextTokens * 3 * 0.35) : undefined;
+}
+
+/** Editor reads must see exactly the lines the next model request will retain. */
+export function projectEditorHistory(history: ChatMessage[], contextTokens?: number): HistoryProjection {
+    return projectHistoryForModel(history, { maxToolChars: toolResultBudget(contextTokens) });
+}
+
 export interface HistoryProjection {
     history: ChatMessage[];
     omittedMessages: number;
@@ -8,6 +18,8 @@ export interface HistoryProjection {
 
 export interface HistoryProjectionOptions {
     recentMessages?: number;
+    /** Total character allowance for tool output, including the most recent batch. */
+    maxToolChars?: number;
     largeResultChars?: number;
     maxLargeResultChars?: number;
     preserveNewestLargeResults?: number;
@@ -53,6 +65,10 @@ function nativeCallTarget(name: string, args: Record<string, unknown>): string |
             const pattern = stringArg(args, 'pattern');
             if (!pattern) { return null; }
             return `search_files:${pattern}:${stringArg(args, 'glob') ?? ''}`;
+        }
+        case 'search_code': {
+            const query = stringArg(args, 'query');
+            return query ? `search_code:${query}:${stringArg(args, 'path') ?? ''}` : null;
         }
         case 'find_files': {
             const pattern = stringArg(args, 'pattern');
@@ -253,5 +269,32 @@ export function projectHistoryForModel(
             };
     }
 
+    // An entire parallel batch can exceed a local window before the next
+    // compaction. Preserve every call/result pair, user request and small result.
+    // Split the remaining space among the larger ones, retaining the tail where
+    // test runners print failures. Only the provider-facing copy is shortened.
+    if (options.maxToolChars !== undefined) {
+        const results: Array<{ index: number; text: string }> = [];
+        projected.forEach((message, index) => {
+            if (typeof message.content === 'string' && (message.role === 'tool' ||
+                (message.role === 'user' && message.content.startsWith('[Tool Results]')))) {
+                results.push({ index, text: message.content });
+            }
+        });
+        let remaining = Math.max(0, options.maxToolChars);
+        results.sort((a, b) => a.text.length - b.text.length);
+        for (const [at, { index, text }] of results.entries()) {
+            const share = Math.max(1, Math.floor(remaining / (results.length - at)));
+            if (text.length <= share) { remaining -= text.length; continue; }
+            const marker = '\n[Middle omitted to fit context. Request a narrower range if needed.]\n';
+            const keep = Math.max(0, share - marker.length);
+            const tail = Math.floor(keep * 0.4);
+            const clipped = keep > 0 ? text.slice(0, keep - tail) + marker + (tail ? text.slice(-tail) : '') : '[Tool Results] …'.slice(0, share);
+            if (projected[index] === history[index]) { omittedMessages++; }
+            omittedChars += text.length - clipped.length;
+            projected[index] = { ...projected[index], content: clipped };
+            remaining -= clipped.length;
+        }
+    }
     return { history: projected, omittedMessages, omittedChars };
 }

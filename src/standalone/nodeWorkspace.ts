@@ -1,9 +1,15 @@
 /** Portable Node.js workspace tools used by Codico outside the VS Code extension host. */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { buildTerminalEnvironment, clipTerminalOutput, runTerminalProcess } from '../terminalProcess';
 import type { ToolCall } from '../toolParser';
+import { buildLocalInvariantAudit } from '../localInvariantAudit';
+import { extractSymbols } from '../codeSearch';
+import { editResultSnippet, numberLines, sliceFileByLines, withoutLineNumbers } from '../fileReadWindow';
+import { DEFAULT_MAX_FILES, SKIP_DIRS as INDEX_SKIP, SKIP_FILE_RE } from '../searchPolicy';
+import { WorkspaceCodeSearch } from './codeSearch';
 import { computeLineDiff } from '../lineDiff';
 import { CompiledRule, compileIgnoreRules, ignoredByRules } from '../ignorePattern';
 
@@ -15,6 +21,14 @@ const PROTECTED = new Set(['.git', '.env', '.npmrc', '.ssh', '.aws', '.gnupg', '
 const READ_LIMIT = 16_000;
 const TOOL_LIMIT = 12_000;
 const FILE_LIMIT = 2 * 1024 * 1024;
+
+async function readEditable(target: string): Promise<string> {
+    const bytes = await fs.promises.readFile(target);
+    if (!isUtf8(bytes) || bytes.includes(0)) {
+        throw new Error('Edit rejected: expected a UTF-8 text file');
+    }
+    return bytes.toString('utf8');
+}
 
 function fileGlob(pattern: string): RegExp {
     // Cross-platform: glob syntax always uses '/', even on Windows.
@@ -37,13 +51,25 @@ export class NodeWorkspace {
     readonly cwd: string;
     readonly permissions: CliPermission;
     private readonly approve: CliApproval;
-    private readonly ignoreRules: CompiledRule[];
+    private ignoreRules: CompiledRule[];
+    private readonly search = new WorkspaceCodeSearch(async signal => {
+        const files: Array<{ file: string; absolute: string }> = [];
+        await this.walk(this.cwd, (file, absolute) => {
+            if (!SKIP_FILE_RE.test(file)) { files.push({ file, absolute }); }
+            return files.length > DEFAULT_MAX_FILES;
+        }, signal, true);
+        return files;
+    }, name => this.resolve(name));
 
     constructor(cwd: string, permissions: CliPermission = 'read', approve: CliApproval = async () => false) {
         this.cwd = fs.realpathSync(cwd);
         if (!fs.statSync(this.cwd).isDirectory()) { throw new Error('Workspace must be a directory'); }
         this.permissions = permissions;
         this.approve = approve;
+        this.ignoreRules = this.loadRules();
+    }
+
+    private loadRules(): CompiledRule[] {
         const load = (name: string): CompiledRule[] => {
             const filename = path.join(this.cwd, name);
             try {
@@ -54,10 +80,11 @@ export class NodeWorkspace {
                 throw error;
             }
         };
-        this.ignoreRules = [...load('.copilotignore'), ...load('.codicoignore')];
+        return [...load('.copilotignore'), ...load('.codicoignore')];
     }
 
     private ignored(relative: string): boolean {
+        if (!this.ignoreRules.length) { return false; }
         const parts = relative.split(path.sep).filter(Boolean);
         for (let i = 1; i <= parts.length; i++) {
             if (ignoredByRules(this.ignoreRules, parts.slice(0, i).join('/'))) { return true; }
@@ -70,7 +97,7 @@ export class NodeWorkspace {
      * Renaming replaces a final symlink instead of following it, protecting against a
      * symlink introduced after approval. Preserve POSIX executable mode on replacements.
      */
-    private async replaceAtomic(target: string, content: string): Promise<void> {
+    private async replaceAtomic(target: string, content: string, signal: AbortSignal): Promise<void> {
         const relative = path.relative(this.cwd, target);
         this.resolve(relative);
         const parent = path.dirname(target);
@@ -89,6 +116,7 @@ export class NodeWorkspace {
                 await fs.promises.chmod(temp, previous.mode);
             }
             this.resolve(relative);
+            signal.throwIfAborted();
             await fs.promises.rename(temp, target);
         } finally {
             await fs.promises.rm(temp, { force: true }).catch(() => {});
@@ -118,23 +146,26 @@ export class NodeWorkspace {
         return resolved;
     }
 
-    private async walk(folder: string, collect: (relative: string, absolute: string) => Promise<boolean> | boolean): Promise<void> {
+    private async walk(folder: string, collect: (relative: string, absolute: string) => Promise<boolean> | boolean, signal: AbortSignal, indexing = false): Promise<void> {
         const pending = [folder];
         let visited = 0;
         while (pending.length && visited < 10_000) {
+            signal.throwIfAborted();
             const current = pending.pop()!;
             let entries: fs.Dirent[];
             try { entries = await fs.promises.readdir(current, { withFileTypes: true }); } catch { continue; }
             for (const item of entries) {
+                signal.throwIfAborted();
                 if (visited++ >= 10_000) { break; }
                 if (item.isSymbolicLink()) { continue; }
                 const absolute = path.join(current, item.name);
-                const relative = path.relative(this.cwd, absolute).split(path.sep).join('/');
-                if (this.ignored(path.relative(this.cwd, absolute))) { continue; }
+                const relative = path.relative(this.cwd, absolute);
+                if (this.ignored(relative)) { continue; }
                 if (item.isDirectory()) {
-                    if (!SKIP_DIRS.has(item.name) && !PROTECTED.has(item.name.toLowerCase()) && !item.name.startsWith('.env')) { pending.push(absolute); }
+                    if ((!indexing || !INDEX_SKIP.has(item.name)) && !SKIP_DIRS.has(item.name) && !PROTECTED.has(item.name.toLowerCase()) && !item.name.startsWith('.env')) { pending.push(absolute); }
                 } else if (item.isFile() && !PROTECTED.has(item.name.toLowerCase()) && !item.name.startsWith('.env')) {
-                    if (await collect(relative, absolute)) { return; }
+                    const done = collect(relative.split(path.sep).join('/'), absolute);
+                    if (typeof done === 'boolean' ? done : await done) { return; }
                 }
             }
         }
@@ -142,17 +173,26 @@ export class NodeWorkspace {
 
     async execute(tool: ToolCall, signal: AbortSignal): Promise<string> {
         if (signal.aborted) { return 'Stopped'; }
+        // A command or another editor may have changed the workspace exclusions.
+        this.ignoreRules = this.loadRules();
         switch (tool.type) {
             case 'read_file': {
                 const absolute = this.resolve(tool.filepath);
                 const stat = await fs.promises.stat(absolute);
                 if (!stat.isFile()) { return 'Not a file'; }
                 if (stat.size > FILE_LIMIT) { return 'File too large to read (2 MB limit)'; }
-                const content = await fs.promises.readFile(absolute, 'utf8');
-                const lines = content.split(/\r?\n/);
-                const start = Math.max(1, Math.floor(tool.startLine ?? 1));
-                const end = Math.min(lines.length, Math.max(start, Math.floor(tool.endLine ?? start + 159)));
-                return `[${tool.filepath}, lines ${start}-${end} of ${lines.length}]\n` + lines.slice(start - 1, end).map((line, i) => `${start + i}: ${line}`).join('\n').slice(0, READ_LIMIT);
+                const content = await fs.promises.readFile(absolute, { encoding: 'utf8', signal });
+                if (content.includes('\0')) { return 'Binary file: use a text file'; }
+                const large = tool.startLine == null && tool.endLine == null && content.split('\n', 301).length > 300;
+                const view = sliceFileByLines(content.replace(/\r\n/g, '\n'), tool.startLine, tool.endLine, large ? 60 : 160);
+                const numbered = numberLines(view.text, view.startLine);
+                const visible = numbered.slice(0, READ_LIMIT);
+                const end = view.startLine + visible.split('\n').length - 1;
+                const clipped = visible.length < numbered.length ? ', some characters are left out' : '';
+                const header = `[read_file: ${tool.filepath} lines ${view.startLine}–${end} of ${view.totalLines}${clipped}]`;
+                const outline = large ? extractSymbols(content.split('\n'), path.extname(absolute))
+                    .slice(0, 60).map(symbol => `${symbol.line + 1} ${symbol.name}`).join(', ').slice(0, 1500) : '';
+                return header + '\n' + visible + (outline ? '\n[Outline, use start_line and end_line for details] ' + outline : '');
             }
             case 'list_directory': {
                 const absolute = this.resolve(tool.dirpath || '.');
@@ -161,36 +201,50 @@ export class NodeWorkspace {
                     .slice(0, 200).map(e => `${e.isDirectory() ? 'dir ' : 'file'} ${e.name}`).join('\n');
             }
             case 'search_files': {
+                const literal = tool.pattern.toLowerCase();
                 const regex = tool.isRegex ? new RegExp(tool.pattern, 'i') : null;
                 const glob = tool.glob ? fileGlob(tool.glob) : null;
                 const matches: string[] = [];
-                await this.walk(this.cwd, async (relative, absolute) => {
-                    if (glob && !glob.test(relative)) { return false; }
-                    const stat = await fs.promises.stat(absolute);
-                    if (stat.size > FILE_LIMIT) { return false; }
-                    const text = await fs.promises.readFile(absolute, 'utf8');
-                    if (text.includes('\0')) { return false; }
-                    for (const [index, line] of text.split(/\r?\n/).entries()) {
-                        if (regex ? regex.test(line.slice(0, 1000)) : line.toLowerCase().includes(tool.pattern.toLowerCase())) {
-                            matches.push(`${relative}:${index + 1}: ${line.trim().slice(0, 200)}`);
-                            if (matches.length >= 60) { return true; }
+                // Process small batches in parallel. Merge in directory order
+                // and stop at the result cap, without reading the whole repo.
+                const batch: string[] = [];
+                const flush = async (): Promise<boolean> => {
+                    const files = batch.splice(0);
+                    const contents = await Promise.all(files.map(async file => {
+                        try {
+                            const absolute = this.resolve(file);
+                            if ((await fs.promises.stat(absolute)).size > FILE_LIMIT) { return; }
+                            return await fs.promises.readFile(absolute, { encoding: 'utf8', signal });
+                        } catch { return; } // a concurrent deletion should not cancel other matches
+                    }));
+                    signal.throwIfAborted();
+                    for (const [i, text] of contents.entries()) {
+                        if (!text || text.includes('\0') || (!regex && !text.toLowerCase().includes(literal))) { continue; }
+                        for (const [lineNo, line] of text.split(/\r?\n/).entries()) {
+                            if (regex ? regex.test(line.slice(0, 1000)) : line.toLowerCase().includes(literal)) {
+                                matches.push(`${files[i]}:${lineNo + 1}: ${line.trim().slice(0, 200)}`);
+                                if (matches.length >= 60) { return true; }
+                            }
                         }
                     }
                     return false;
-                });
+                };
+                await this.walk(this.cwd, relative => {
+                    if (glob && !glob.test(relative)) { return false; }
+                    batch.push(relative);
+                    return batch.length >= 6 ? flush() : false;
+                }, signal);
+                if (batch.length) { await flush(); }
                 return matches.join('\n').slice(0, TOOL_LIMIT) || 'No matches';
             }
             case 'search_code': {
-                const words = tool.query.split(/[^a-zA-Z0-9_$-]+/).filter(w => w.length >= 2);
-                if (!words.length) { return 'Search query must contain a word or identifier'; }
-                const pattern = words.slice(0, 2).join('|');
-                return this.execute({ type: 'search_files', pattern, isRegex: true }, signal);
+                return (await this.search.search(tool, signal)).slice(0, TOOL_LIMIT);
             }
             case 'lsp_symbol': {
                 const query = tool.query.trim().replace(/[^a-zA-Z0-9_$]/g, '');
                 if (query.length < 2) { return 'Symbol name must contain at least two characters'; }
                 // Portable lexical fallback for projects without an LSP server.
-                const pattern = '(?:function|class|interface|type|const|let|def|fn|struct|enum)\\s+' + query;
+                const pattern = '(?:function|class|interface|type|const|let|def|fn|func|struct|enum)\\s+' + query.replace(/\$/g, '\\$$') + '(?![\\w$])';
                 return this.execute({ type: 'search_files', pattern, isRegex: true }, signal);
             }
             case 'get_diagnostics': {
@@ -200,7 +254,7 @@ export class NodeWorkspace {
                 if (!await this.approve('command','Run local TypeScript diagnostics (tsc --noEmit)')) { return 'Denied: diagnostics not approved'; }
                 const cmd = JSON.stringify(process.execPath) + ' ' + JSON.stringify(script) + ' --noEmit --pretty false';
                 const run = await runTerminalProcess({command:cmd,cwd:this.cwd,timeoutMs:120_000,signal,env:buildTerminalEnvironment()});
-                return 'Exit code: '+run.exitCode+'\n'+clipTerminalOutput(run.output,TOOL_LIMIT);
+                return `Exit code: ${run.exitCode}${run.timedOut ? ' (timed out)' : ''}${run.stopped ? ' (stopped)' : ''}\n${clipTerminalOutput(run.output, TOOL_LIMIT)}`;
             }
             case 'find_files': {
                 const base = this.resolve(tool.dirpath ?? '.');
@@ -209,41 +263,65 @@ export class NodeWorkspace {
                 await this.walk(base, relative => {
                     if (glob.test(relative)) { found.push(relative); }
                     return found.length >= 100;
-                });
+                }, signal);
                 return found.join('\n') || 'No files found';
             }
             case 'write_file': {
                 if (this.permissions === 'read') { return 'Denied: file changes are disabled. Use --allow-edits.'; }
                 const target = this.resolve(tool.filepath);
                 let original: string | undefined;
-                try { original = await fs.promises.readFile(target, 'utf8'); }
+                try { original = await readEditable(target); }
                 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
                 if (Buffer.byteLength(tool.content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 if (original === tool.content) { return `Unchanged ${tool.filepath}`; }
                 const diff = computeLineDiff(original ?? '', tool.content, 80);
                 if (!await this.approve('write', `Write ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve file write'; }
-                const current = await fs.promises.readFile(target, 'utf8').catch((error: NodeJS.ErrnoException) => {
+                signal.throwIfAborted();
+                this.resolve(tool.filepath);
+                const current = await readEditable(target).catch((error: NodeJS.ErrnoException) => {
                     if (error.code === 'ENOENT') { return undefined; }
                     throw error;
                 });
                 if (current !== original) { return 'Edit rejected: file changed while awaiting approval'; }
-                await this.replaceAtomic(target, tool.content);
+                await this.replaceAtomic(target, tool.content, signal);
                 return `Wrote ${tool.filepath} (${Buffer.byteLength(tool.content, 'utf8')} bytes)`;
             }
             case 'edit_file': {
                 if (this.permissions === 'read') { return 'Denied: edits are disabled. Use --allow-edits.'; }
                 const target = this.resolve(tool.filepath);
-                const original = await fs.promises.readFile(target, 'utf8');
-                if (!tool.oldStr || original.split(tool.oldStr).length !== 2) { return 'Edit rejected: old_str must match exactly once'; }
-                const proposed = original.replace(tool.oldStr, tool.newStr);
+                const original = await readEditable(target);
+                // A model often copies LF text from the numbered view of a CRLF file.
+                // Keep literal matching and reject even overlapping duplicate matches.
+                const windows = original.includes('\r\n') && !/(^|[^\r])\n/.test(original);
+                const eol = (text: string) => windows ? text.replace(/\r?\n/g, '\r\n') : text;
+                let oldText = eol(tool.oldStr), replacement = eol(tool.newStr);
+                if (!original.includes(oldText)) {
+                    const bare = withoutLineNumbers(tool.oldStr);
+                    if (bare !== null) {
+                        oldText = eol(bare);
+                        replacement = eol(withoutLineNumbers(tool.newStr) ?? tool.newStr);
+                    }
+                }
+                const offset = original.indexOf(oldText);
+                if (!oldText || offset < 0 || offset !== original.lastIndexOf(oldText)) {
+                    return 'Edit rejected: old_str must match exactly once. ' + (offset < 0
+                        ? 'Read the current lines and match their exact indentation.'
+                        : 'Include unique neighboring lines in old_str and new_str.');
+                }
+                const proposed = original.slice(0, offset) + replacement + original.slice(offset + oldText.length);
+                if (proposed === original) { return `Unchanged ${tool.filepath}`; }
                 if (Buffer.byteLength(proposed, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 const diff = computeLineDiff(original, proposed, 80);
                 if (!await this.approve('write', `Edit ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve edit'; }
+                signal.throwIfAborted();
                 this.resolve(tool.filepath);
-                const latest = await fs.promises.readFile(target, 'utf8');
+                const latest = await readEditable(target);
                 if (latest !== original) { return 'Edit rejected: file changed while awaiting approval'; }
-                await this.replaceAtomic(target, proposed);
-                return `Edited ${tool.filepath}`;
+                await this.replaceAtomic(target, proposed, signal);
+                const line = original.slice(0, offset).split('\n').length;
+                const snippet = editResultSnippet(proposed.split(/\r?\n/), line - 1, replacement.split('\n').length, 3);
+                const audit = buildLocalInvariantAudit(proposed, replacement, tool.filepath, original);
+                return `Edited ${tool.filepath} at line ${line}\n${snippet.text}${audit.slice(0, 2000)}`;
             }
             case 'run_terminal': {
                 if (this.permissions !== 'all') { return 'Denied: commands are disabled. Use --allow-commands.'; }

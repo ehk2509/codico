@@ -1,4 +1,4 @@
-import { checkResultHidden, classifyCheck } from './patchPassport';
+import { assessCheck, classifyCheck } from './patchPassport';
 import { COMMAND_CHANGED_FILES } from './commandChanges';
 import type { ToolCall } from './toolParser';
 import type { NativeToolDefinition } from './nativeTools';
@@ -244,14 +244,23 @@ export class ExplorationController {
             if (this._unwiredImports.size) {
                 return '[System Verification] A command cannot close the acceptance gate while a local import is unwired in: ' + [...this._unwiredImports].join(', ') + '. Connect the helper or remove its import before final verification.';
             }
-            if (!/\bExit:\s*0\b/.test(result)) {
+            const exit = /^Exit: (-?\d+)\r?$/m.exec(result);
+            if (!exit || Number(exit[1]) !== 0) {
                 return '[System Verification] Verification failed. Use the failure as evidence, revise the implementation, and verify again.';
             }
             // Only a check of the project verifies a change, and only when its result can be told
-            if (!classifyCheck(tool.command)) {
+            const kind = classifyCheck(tool.command);
+            if (!kind) {
                 return '[System Verification] That command ran, but it is not a check of the project (a test, build, type-check or lint command), so it does not verify the change. Run the project\'s tests, or the focused test file that covers the change.';
             }
-            if (checkResultHidden(tool.command, result)) {
+            const check = assessCheck(tool.command, kind, 0, result);
+            if (check.outcome === 'failed') {
+                return `[System Verification] Verification failed (${check.detail}). Inspect the failures, repair the cause and rerun the check.`;
+            }
+            if (check.outcome === 'unknown' && check.detail === 'no passing tests reported') {
+                return '[System Verification] No passing tests were reported. Check test discovery before claiming success.';
+            }
+            if (check.outcome === 'unknown') {
                 return '[System Verification] The check ran, but its result cannot be told: a pipe or a command after it hides its exit code, and it printed no test summary. Run it again on its own, with its output shown (or with set -o pipefail).';
             }
 

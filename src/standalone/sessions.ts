@@ -4,10 +4,32 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ChatMessage } from '../openRouterClient';
+import { isUserRequest, messageText } from '../historyCompaction';
 
 const MAX_SESSION_BYTES = 8 * 1024 * 1024;
 const MAX_MESSAGES = 300;
 const SESSION_ID = /^[a-f0-9-]{36}$/i;
+
+/** Keep the initiating request when cutting a long turn. Never resume
+ * inside a native or text tool exchange, including in older saved files. */
+function sessionTail(history: ChatMessage[]): ChatMessage[] {
+    let start = Math.max(0, history.length - MAX_MESSAGES);
+    let request: ChatMessage | undefined;
+    if (start > 0 && !isUserRequest(history[start])) {
+        for (let i = start - 1; i >= 0; i--) {
+            if (isUserRequest(history[i])) { request = history[i]; start++; break; }
+        }
+    }
+    while (start < history.length) {
+        const message = history[start];
+        if (message.role === 'tool' || (message.role === 'user' && /^\[(?:Tool Results|System Verification)\]/.test(messageText(message).trimStart()))) {
+            start++;
+        } else { break; }
+    }
+    const tail = history.slice(start);
+    if (request && (!tail.length || tail[0].role === 'assistant')) { tail.unshift(request); }
+    return tail;
+}
 
 export interface SavedSession {
     version: 1;
@@ -53,7 +75,7 @@ export class SessionStore {
         const target = this.file(session.id);
         this.ensureDir();
         const updated: SavedSession = { ...session, updatedAt: new Date().toISOString(),
-            history: session.history.slice(-MAX_MESSAGES) };
+            history: sessionTail(session.history) };
         const serialized = JSON.stringify(updated);
         if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) { throw new Error('Session too large to persist'); }
         const temp = path.join(this.root, '.' + randomUUID() + '.tmp');
@@ -81,6 +103,7 @@ export class SessionStore {
                 throw new Error('Malformed session message');
             }
         }
+        parsed.history = sessionTail(parsed.history);
         return parsed as SavedSession;
     }
 
