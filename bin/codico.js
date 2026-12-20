@@ -223,7 +223,10 @@ async function packageTools(argv) {
 async function main(argv) {
   // The native CLI runs in Node.js on Windows, macOS and Linux: it never launches VS Code.
   // Keep the legacy 'run' and 'automate' subcommands intact for backwards compatibility.
-  if (argv.length === 0 || argv[0] === 'chat' || argv[0] === 'agent' || argv[0] === 'doctor' || argv[0] === 'config' || argv[0] === '-v' || (argv[0]?.startsWith('--') && argv[0] !== '--help')) {
+  // Everything but the editor-backed commands and the combined help goes to the native CLI, including a
+  // task given first with piped input: git diff | codico "review this".
+  const legacy = ['run', 'automate', 'package', 'registry', '--help', '-h'];
+  if (argv.length === 0 || !legacy.includes(argv[0])) {
     let native;
     try { native = require(path.join(EXTENSION_ROOT, 'dist', 'standalone.js')); }
     catch { process.stderr.write('codico: the standalone CLI is not built. Run "npm run compile".\n'); return EXIT.failed; }

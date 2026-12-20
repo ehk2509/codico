@@ -166,7 +166,7 @@ export function colorDiff(text: string, paint: Paint, maxLines = 60): string {
     return shown.map(l => '    ' + l).join('\n');
 }
 
-export interface TurnStats { tools: number; failed: number; promptTokens: number; completionTokens: number; started: number }
+export interface TurnStats { tools: number; failed: number; promptTokens: number; completionTokens: number; started: number; costUsd?: number }
 
 export function formatTokens(n: number): string {
     return n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
@@ -352,6 +352,7 @@ export class TranscriptRenderer {
             case 'usage':
                 this.turn.promptTokens += event.promptTokens ?? 0;
                 this.turn.completionTokens += event.completionTokens ?? 0;
+                if (event.costUsd) { this.turn.costUsd = (this.turn.costUsd ?? 0) + event.costUsd; }
                 this.spinner.detail = `${SYMBOLS.arrow} ${formatTokens(this.turn.promptTokens + this.turn.completionTokens)} tokens`;
                 break;
         }
@@ -390,6 +391,7 @@ export class TranscriptRenderer {
         if (this.turn.promptTokens || this.turn.completionTokens) {
             parts.push(`${formatTokens(this.turn.promptTokens)} in · ${formatTokens(this.turn.completionTokens)} out`);
         }
+        if (this.turn.costUsd) { parts.push(`$${this.turn.costUsd < 0.01 ? this.turn.costUsd.toFixed(4) : this.turn.costUsd.toFixed(2)}`); }
         if (outcome === 'failed' && message) {
             this.err.write(`\n${p.red(SYMBOLS.cross)} ${p.bold(sanitize(message))}\n`);
             if (hint) { this.err.write(`  ${p.gray(sanitize(hint))}\n`); }

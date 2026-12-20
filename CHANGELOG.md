@@ -2,9 +2,19 @@
 
 All notable changes to Codico will be documented in this file.
 
-## Unreleased
+## 0.12.0 - 2026-12-20
 
 ### Added
+
+- Standalone CLI: **checkpoints and undo.** Before each request that may change files, the folder is recorded in a git repository of Codico's own (the project's `.git` is untouched); `/undo` puts the files back as they were before the last request (asking first, listing them), `/checkpoints` goes back to any point of the session, `/redo` takes an undo back, and the agent is told what was undone.
+- Standalone CLI: **piped input.** `git diff | codico "review this"` uses the piped text as material for the task; `echo "task" | codico` takes it as the task; runs can be chained. `--no-stdin` skips it.
+- Standalone CLI: **images.** `@screenshot.png` attaches the image for models that see images.
+- Standalone CLI: **background jobs and schedules.** `codico agent "…" --background` returns at once; `codico jobs` lists, shows and stops jobs. `codico schedule add "<cron>" "<task>"` with `codico schedule run` as the scheduler runs tasks on a schedule.
+- Standalone CLI: **saved conversations.** `codico history` lists, shows, exports (HTML or Markdown), renames and deletes them; titles show what was asked.
+- Standalone CLI: **MCP over HTTP** (streamable HTTP, with headers read from the environment) next to local servers, and `codico mcp add|list|remove` to manage `.mcp.json`.
+- Standalone CLI: **`codico auth`** saves provider API keys privately (`~/.codico/credentials.json`, used when the environment has none); **`codico local`** lists, downloads (with progress), removes and selects local models; **`codico skill add owner/repo`** installs skills from a git repository, per project or `--global`; **`codico update`** updates an npm install or a git checkout.
+- Standalone CLI: **rules and hooks.** The rule files of other AI coding tools, `.codico/rules/` and global `~/.codico/rules` and `~/.codico/AGENTS.md` are read; a rule with `paths:` applies once a matching file is touched. Project hooks (`.codico/hooks.json`) run around edits and commands once allowed (asked once per hook, or `--allow-hooks`).
+- Standalone CLI: **options** `--timeout`, `--system` (extra instructions), `--compaction off`, `--worktree` (work in a new git worktree), and a final `run_result` line with `--json`. Delegated read-only helpers run in parallel. Cost is shown in the status line, the turn summary and `/cost` when the provider reports it.
 
 - Standalone CLI, a complete terminal experience:
   - **Multi-line messages.** The input box grows as you type (long lines wrap instead of scrolling sideways). Ctrl+J, Alt+Enter or a backslash before Enter adds a new line; ↑↓ move between lines before they browse history. Pasted text stays one message, with bracketed paste where the terminal supports it and burst detection where it does not.

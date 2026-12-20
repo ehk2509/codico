@@ -33,6 +33,11 @@ The module exports `add` and `subtract` …
 - Answers stream with Markdown rendering; each tool call is one line (`--verbose` or `/verbose` for full output).
 - `@path` attaches a file (`@path:10-40` for a range); Tab completes paths, `/commands` and `@agents`; `/` opens the command menu.
 - `!command` runs a shell command yourself; its output is shared with Codico.
+- `/undo`, `/redo` and `/checkpoints`: every request that may change files is checkpointed first, so its changes can be put back.
+- Piped input (`git diff | codico "review this"`), `@image.png` attachments, `--timeout`, `--system`, `--worktree`, and a `run_result` line with `--json`.
+- Background jobs (`--background`, `codico jobs`) and schedules (`codico schedule add "0 9 * * 1-5" "…"`, `codico schedule run`).
+- `codico history` (export as HTML/Markdown, rename, delete), `codico mcp add|list|remove` (local or HTTP servers), `codico auth`, `codico local pull|use|rm`, `codico skill add owner/repo`, `codico update`.
+- Rules from `.codico/rules/` (with `paths:` for rules that apply to some files only) and other tools' rule files; project hooks once allowed.
 - Multi-line messages (Ctrl+J, or paste: pasted text stays one message); live `/` command and `@` file suggestions under the box; `?` lists every shortcut.
 - A status line with the mode, context-window use, the model and the git branch; file changes shown as diffs; tables as aligned grids.
 - An input box pinned to the bottom, as in Claude Code: type at any time, even while Codico works (Enter sends the message, read at its next step; `!command` runs at once; Esc stops the turn).

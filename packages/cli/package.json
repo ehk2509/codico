@@ -1,6 +1,6 @@
 {
   "name": "codico_cli",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "Standalone cross-platform AI coding agent and programmatic Node.js SDK",
   "license": "MIT",
   "keywords": [

@@ -4,11 +4,21 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ChatMessage } from '../openRouterClient';
-import { isUserRequest, messageText } from '../historyCompaction';
+import { isUserRequest, messageText, userRequestText } from '../historyCompaction';
 
 const MAX_SESSION_BYTES = 8 * 1024 * 1024;
 const MAX_MESSAGES = 300;
 const SESSION_ID = /^[a-f0-9-]{36}$/i;
+
+/** Codico's own prompts and notes in a conversation, as opposed to what the user typed. */
+const OWN_PROMPT = /^(\[|You are a task planner|The user approved the plan|Continue the task from where)/;
+
+/** The requests the user typed in a conversation, oldest first, as text. */
+export function typedRequests(history: ChatMessage[], maxChars = 2000): string[] {
+    // Piped input and attached files are appended to a request: they are not what the user typed.
+    return history.filter(isUserRequest).map(m => userRequestText(m, maxChars).split(/\n\n\[(?:Piped input|Attached by the user)/)[0])
+        .filter(text => !OWN_PROMPT.test(text.trimStart()));
+}
 
 /** Keep the initiating request when cutting a long turn. Never resume
  * inside a native or text tool exchange, including in older saved files. */
@@ -38,7 +48,12 @@ export interface SavedSession {
     model: string;
     updatedAt: string;
     history: ChatMessage[];
+    /** A name the user gave the conversation (codico history rename). */
+    title?: string;
 }
+
+/** What a session list shows: when, which model, and a name (its title, or what was last asked). */
+export interface SessionSummary { id: string; model: string; updatedAt: string; title: string; requests: number }
 
 export class SessionStore {
     readonly root: string;
@@ -107,16 +122,18 @@ export class SessionStore {
         return parsed as SavedSession;
     }
 
-    list(): Array<Pick<SavedSession,'id'|'model'|'updatedAt'>> {
+    list(): SessionSummary[] {
         if (!fs.existsSync(this.root)) { return []; }
         this.ensureDir();
-        const result: Array<Pick<SavedSession,'id'|'model'|'updatedAt'>> = [];
+        const result: SessionSummary[] = [];
         // Sort by saved timestamp before applying the display limit: otherwise
         // newer sessions past the first 300 directory entries become invisible.
         for (const name of fs.readdirSync(this.root).filter(x => SESSION_ID.test(x.replace(/\.json$/, '')) && x.endsWith('.json'))) {
             try {
                 const session = this.load(name.slice(0, -5));
-                result.push({ id: session.id, model: session.model, updatedAt: session.updatedAt });
+                const asked = typedRequests(session.history, 120);
+                const title = session.title?.trim() || (asked.length ? asked[asked.length - 1].replace(/\s+/g, ' ').trim() : '(empty)');
+                result.push({ id: session.id, model: session.model, updatedAt: session.updatedAt, title, requests: asked.length });
             } catch { /* ignore corrupt sessions */ }
         }
         return result.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 300);
@@ -125,6 +142,14 @@ export class SessionStore {
     latest(): SavedSession | undefined {
         const id = this.list()[0]?.id;
         return id ? this.load(id) : undefined;
+    }
+
+    /** The saved session whose id starts with the given prefix (at least 4 characters). */
+    find(prefix: string): SavedSession | undefined {
+        const wanted = prefix.trim().toLowerCase();
+        if (wanted.length < 4) { return undefined; }
+        const match = this.list().filter(s => s.id.toLowerCase().startsWith(wanted));
+        return match.length === 1 ? this.load(match[0].id) : undefined;
     }
 
     remove(id: string): void {
