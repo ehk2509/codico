@@ -1,8 +1,20 @@
 {
-  "name": "@codico/cli",
-  "version": "0.1.0",
+  "name": "codico",
+  "version": "0.11.0",
   "description": "Standalone cross-platform AI coding agent and programmatic Node.js SDK",
   "license": "MIT",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "cli",
+    "llm",
+    "ollama",
+    "claude",
+    "openai",
+    "sdk"
+  ],
+  "homepage": "https://github.com/ehk2509/codico/blob/main/STANDALONE-CLI.md",
+  "bugs": "https://github.com/ehk2509/codico/issues",
   "repository": {
     "type": "git",
     "url": "https://github.com/ehk2509/codico.git",

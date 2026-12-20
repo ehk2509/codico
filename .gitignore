@@ -6,3 +6,4 @@ out/
 eval/results/
 .vscode-test/
 dist/
+packages/cli/LICENSE
