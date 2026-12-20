@@ -79,9 +79,13 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | line ending in `\` | Continue the prompt on the next line |
 | Tab | Complete `/commands`, project skills, `@agents` and file paths |
 | Shift+Tab | Switch mode |
+| typing during a turn | Message Codico while it works (see below); `!command` runs at once |
+| Esc | Stop the turn (when the box is empty) |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
 
 When a reply reaches the model's output limit, Codico runs none of its tool calls (one may be unfinished) and asks the model to continue in smaller steps; after three cut-offs in a row it stops and says so. While the model thinks, the spinner shows the last words of its thinking when the model shares them.
+
+**The input box** stays pinned to the bottom of the terminal, as in Claude Code: the spinner above it, the mode and the keys you can press below it, and everything Codico prints scrolling above. You can type at any time, including while Codico works. Enter sends the message, and Codico reads it at its next step (if the turn ends first, it runs as the next request). `!command` runs at once and Codico sees its output; `/commands` run when the turn ends. Esc, or Ctrl+C on an empty box, stops the turn (Ctrl+C first clears what you typed). If an approval comes up, it takes the keyboard and your draft comes back afterwards.
 
 When a task needs more than its step budget (50 model requests per turn by default; `--max-steps`, or `codico config set maxSteps`), Codico asks **"Keep going?"**: Enter continues where it stopped, Esc stops.
 

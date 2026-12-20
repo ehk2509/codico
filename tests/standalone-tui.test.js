@@ -403,3 +403,89 @@ test('the spinner shows the end of the model\'s thinking on one line that fits t
   assert.ok(frames.some(frame => /Continuing the cut-off reply/.test(frame)));
   assert.ok(frames.every(frame => [...frame.split('\n')[0]].length < 80), 'every frame fits an 80-column line (no colours here)');
 });
+
+test('diagnostics are offered only where the project has its own TypeScript compiler', async t => {
+  const cwd = fixture(t);
+  const offered = [];
+  const stream = async function* (_history, definitions) { offered.push(definitions.map(d => d.name)); yield { type: 'content', text: 'ok' }; };
+  await new m.StandaloneAgent({ cwd, model: 'mock', permissions: 'all', stream }).run('hi');
+  assert.ok(!offered[0].includes('get_diagnostics'));
+  fs.mkdirSync(path.join(cwd, 'node_modules', 'typescript', 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'node_modules', 'typescript', 'bin', 'tsc'), '');
+  await new m.StandaloneAgent({ cwd, model: 'mock', permissions: 'all', stream }).run('hi');
+  assert.ok(offered[1].includes('get_diagnostics'));
+});
+
+test('a message sent while the agent works is read at its next step, after the tool results', async t => {
+  const cwd = fixture(t);
+  const sent = [];
+  let agent;
+  const stream = async function* (history) {
+    sent.push(history.map(msg => ({ role: msg.role, content: String(msg.content) })));
+    if (sent.length === 1) {
+      agent.steer('also add a README');   // typed while the first step runs
+      yield { type: 'native_tool', call: { id: 'c1', name: 'read_file', arguments: { filepath: 'math.ts' } } };
+      return;
+    }
+    yield { type: 'content', text: 'Done, and README noted.' };
+  };
+  const events = [];
+  agent = new m.StandaloneAgent({ cwd, model: 'mock', stream, onEvent: e => events.push(e) });
+  await agent.run('explain math.ts');
+  const second = sent[1];
+  const last = second[second.length - 1];
+  assert.match(last.content, /Message from the user, sent while you were working[\s\S]*also add a README/);
+  assert.ok(!(second.length >= 2 && second[second.length - 2].role === 'user' && last.role === 'user'), 'no two user turns in a row');
+  assert.ok(events.some(e => e.type === 'steered' && e.text === 'also add a README'));
+  // A message that arrives after the final reply is handed back to run next.
+  agent.steer('one more thing');
+  assert.deepEqual(agent.takePendingSteers(), ['one more thing']);
+  assert.deepEqual(agent.takePendingSteers(), []);
+});
+
+test('output typed over is held while the user writes a message, then printed in order', () => {
+  let out = '';
+  const sink = { write: t => { out += t; }, isTTY: false, columns: 100 };
+  const r = new m.TranscriptRenderer(sink, sink, m.painter(false), new Set());
+  r.beginTurn();
+  r.handle({ type: 'toolStart', tool: 'read_file', text: 'a.ts' });
+  r.hold();
+  r.handle({ type: 'toolResult', tool: 'read_file', text: '[a.ts, lines 1-3 of 3]', ok: true });
+  r.handle({ type: 'steered', text: '[The user ran a shell command in the workspace: npm test]\n[exit code 0]\nok' });
+  assert.doesNotMatch(out, /Read 3 lines/, 'held while typing');
+  r.release();
+  assert.match(out, /Read 3 lines[\s\S]*Codico read the output of npm test/);
+  r.handle({ type: 'steered', text: 'also add a README' });
+  assert.match(out, /Codico read your message: also add a README/);
+});
+
+test('the pinned input box reserves the bottom rows and routes all output above it', () => {
+  const { EventEmitter } = require('node:events');
+  const fake = () => { const s = new EventEmitter(); s.columns = 60; s.rows = 20; s.isTTY = true; s.writes = []; s.write = t => { s.writes.push(String(t)); return true; }; return s; };
+  const out = fake(), err = fake();
+  const originalWrite = out.write;
+  let input = { line: 'next question', cursor: 13 };
+  const footer = new m.Footer(out, err, m.painter(false), () => input);
+  footer.status = () => '  ⏵⏵ auto mode';
+  footer.attach();
+  const drawn = out.writes.join('');
+  assert.match(drawn, /\x1b\[1;15r/, 'scroll region stops above the 5 footer rows');
+  assert.match(drawn, /❯ next question/);
+  assert.match(drawn, /⏵⏵ auto mode/);
+  out.writes.length = 0;
+  out.write('answer line\n');          // the program writes normally...
+  err.write('● Tool(x)\n');
+  const routed = out.writes.join('');  // ...and it lands at the saved output position, then the cursor returns to the box
+  assert.match(routed, /\x1b8answer line\n\x1b7/);
+  assert.match(routed, /\x1b8● Tool\(x\)\n\x1b7/);
+  assert.match(routed, /\x1b\[18;\d+H/, 'cursor back on the input row');
+  assert.equal(err.writes.length, 0, 'stderr goes through the same place');
+  footer.suspend();                    // a picker takes the screen
+  out.writes.length = 0;
+  out.write('menu\n');
+  assert.deepEqual(out.writes, ['menu\n'], 'written as-is while suspended');
+  footer.resume();
+  footer.detach();
+  assert.match(out.writes.join(''), /\x1b\[r/, 'scroll region removed');
+  assert.equal(out.write, originalWrite, 'writes restored');
+});

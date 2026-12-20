@@ -4,7 +4,13 @@ All notable changes to Codico will be documented in this file.
 
 ## Unreleased
 
+### Added
+
+- Standalone CLI: an input box pinned to the bottom of the terminal, as in Claude Code, with the spinner above it and the mode and keys below. You can type at any time, including while Codico works: Enter sends the message, which Codico reads at its next step (if the turn ends first, it runs next); `!command` runs at once and Codico sees its output; `/commands` run when the turn ends; Esc (or Ctrl+C on an empty box) stops the turn. It uses a terminal scroll region, so output scrolls above the box without redrawing it. `CODICO_DEBUG_KEYS=1` logs key events (never typed text) to `~/.codico/keys.log` for terminals where input misbehaves.
+
 ### Fixed
+
+- Standalone CLI: the TypeScript check (`get_diagnostics`) was offered in projects without TypeScript and showed a red "Project-local TypeScript compiler not found"; it is only offered where the project has its own compiler.
 
 - The README and the CLI guide gave the npm package as `codico`, a name npm refuses because it is too close to `codecov`. The package is `codico_cli`; the command it installs is still `codico`.
 

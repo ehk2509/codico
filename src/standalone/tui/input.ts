@@ -128,6 +128,8 @@ export async function attachMentions(prompt: string, workspace: NodeWorkspace, s
  */
 export class MutableOutput extends EventEmitter {
     muted = false;
+    /** The pinned input footer draws the input line itself: readline never writes while it is on. */
+    forceMute = false;
     constructor(private readonly target: NodeJS.WriteStream) {
         super();
         target.on('resize', () => this.emit('resize'));
@@ -137,7 +139,7 @@ export class MutableOutput extends EventEmitter {
     get rows(): number { return this.target.rows; }
     write(chunk: string | Uint8Array, encoding?: unknown, callback?: unknown): boolean {
         const done = typeof encoding === 'function' ? encoding : callback;
-        if (!this.muted) { this.target.write(chunk); }
+        if (!this.muted && !this.forceMute) { this.target.write(chunk); }
         if (typeof done === 'function') { (done as () => void)(); }
         return true;
     }

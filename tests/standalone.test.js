@@ -16,6 +16,13 @@ function fixture(t) {
   return cwd;
 }
 
+function withTypeScript(cwd) {
+  const bin = path.join(cwd, 'node_modules', 'typescript', 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'tsc'), '');
+  return cwd;
+}
+
 test('CLI parser is portable and read-only by default', () => {
   assert.equal(parseCliArgs([]).mode, 'chat');
   assert.equal(parseCliArgs(['chat']).permissions, 'read');
@@ -455,7 +462,7 @@ test('delegated read-only agents do not inherit network or mutating capabilities
 });
 
 test('model receives only tools allowed by the active permission tier', async t => {
-  const cwd=fixture(t);
+  const cwd=withTypeScript(fixture(t));
   const cases=[
     {permissions:'read', allowed:['read_file','delegate'], forbidden:['write_file','edit_file','remember','run_terminal','get_diagnostics']},
     {permissions:'edits', allowed:['read_file','write_file','edit_file','remember'], forbidden:['run_terminal','get_diagnostics']},
@@ -476,7 +483,7 @@ test('model receives only tools allowed by the active permission tier', async t 
 });
 
 test('a failed diagnostics command has unsuccessful SDK toolResult status', async t => {
-  const cwd=fixture(t);
+  const cwd=withTypeScript(fixture(t));
   const events=[];
   let step=0;
   const agent=new StandaloneAgent({

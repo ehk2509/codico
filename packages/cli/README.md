@@ -32,7 +32,8 @@ The module exports `add` and `subtract` …
 - **Errors** are explained in plain words with a next step; running out of steps offers "Keep going".
 - Answers stream with Markdown rendering; each tool call is one line (`--verbose` or `/verbose` for full output).
 - `@path` attaches a file (`@path:10-40` for a range); Tab completes paths, `/commands` and `@agents`; `/` opens the command menu.
-- `!command` runs a shell command yourself; its output is shared with your next message.
+- `!command` runs a shell command yourself; its output is shared with Codico.
+- An input box pinned to the bottom, as in Claude Code: type at any time, even while Codico works (Enter sends the message, read at its next step; `!command` runs at once; Esc stops the turn).
 - Ctrl+C interrupts the turn; twice at the prompt (or `exit`) quits. Prompt history persists across sessions.
 - `/status`, `/cost`, `/diff`, `/compact`, `/init`, `/sessions`, `/resume`; `codico -c` continues the last session.
 - `codico config set model ollama/qwen3:14b` stores defaults in `~/.codico/config.json` (user-level only, so a cloned repository cannot redirect your model or endpoint).
