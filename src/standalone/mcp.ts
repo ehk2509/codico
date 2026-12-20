@@ -1,4 +1,7 @@
-/** Portable stdio MCP client; subprocess execution is explicitly gated by CLI permissions. */
+/**
+ * Portable MCP client: local servers over stdio, remote ones over streamable HTTP. Starting a server and
+ * calling its tools are gated by CLI approvals.
+ */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cp from 'node:child_process';
@@ -7,7 +10,11 @@ import { buildMcpEnvironment } from '../mcpEnvironment';
 import { wrapUntrusted } from '../untrustedContent';
 import type { CliApproval } from './nodeWorkspace';
 
-export interface StdioServerConfig { name: string; command: string; args: string[]; env: Record<string,string> }
+export interface StdioServerConfig {
+    name: string; command: string; args: string[]; env: Record<string,string>;
+    /** A remote server (streamable HTTP) instead of a command, with the headers it needs. */
+    url?: string; headers?: Record<string,string>;
+}
 export interface StdioMcpTool {
     server: string;
     name: string;
@@ -28,6 +35,16 @@ function decodeConfigs(filename: string): StdioServerConfig[] {
     for (const [name, value] of Object.entries(object.mcpServers).slice(0, 20)) {
         if (!value || typeof value !== 'object' || !/^[\w.-]{1,64}$/.test(name)) { throw new Error('Invalid MCP server name: ' + name); }
         const cfg = value as Record<string,unknown>;
+        const expand = (text: string): string => text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, variable: string) => process.env[variable] ?? '');
+        if (typeof cfg.url === 'string') {
+            if (!/^https?:\/\//i.test(cfg.url)) { throw new Error('MCP server ' + name + ': url must start with http:// or https://'); }
+            if (cfg.headers !== undefined && (typeof cfg.headers !== 'object' || !cfg.headers || Array.isArray(cfg.headers) ||
+                !Object.values(cfg.headers).every(x => typeof x === 'string'))) { throw new Error('Invalid MCP headers for ' + name); }
+            const headers: Record<string,string> = {};
+            for (const [key, val] of Object.entries(cfg.headers as Record<string,string> | undefined ?? {})) { headers[key] = expand(val); }
+            result.push({ name, command: '', args: [], env: {}, url: cfg.url, headers });
+            continue;
+        }
         if (typeof cfg.command !== 'string' || !cfg.command.trim() ||
             (cfg.args !== undefined && (!Array.isArray(cfg.args) || !cfg.args.every(a => typeof a === 'string'))) ||
             (cfg.env !== undefined && (typeof cfg.env !== 'object' || !cfg.env || Array.isArray(cfg.env) ||
@@ -76,7 +93,39 @@ class Connection {
         if (msg.error) { pending.reject(new Error('MCP response error: ' + JSON.stringify(msg.error).slice(0,600))); }
         else { pending.resolve(msg.result); }
     }
+    /** Session id a streamable-HTTP server gave at initialization. */
+    private session: string | undefined;
+
+    /** One JSON-RPC exchange over HTTP: the answer comes as JSON or as an event stream. */
+    private async post(method: string, params: unknown, signal?: AbortSignal, notification = false): Promise<unknown> {
+        const id = notification ? undefined : ++this.id;
+        const timeout = AbortSignal.timeout(method === 'tools/call' ? 120_000 : 15_000);
+        const response = await fetch(this.cfg.url!, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+                ...(this.session ? { 'mcp-session-id': this.session } : {}), ...(this.cfg.headers ?? {}) },
+            body: JSON.stringify(notification ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id, method, params }),
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+        this.session = response.headers.get('mcp-session-id') ?? this.session;
+        if (notification) { await response.body?.cancel().catch(() => undefined); return undefined; }
+        if (!response.ok) { throw new Error(`MCP server answered HTTP ${response.status}`); }
+        const text = (await response.text()).slice(0, 4_000_000);
+        const messages = (response.headers.get('content-type') ?? '').includes('text/event-stream')
+            ? text.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean)
+            : [text];
+        for (const raw of messages) {
+            let message: Record<string,unknown>;
+            try { message = JSON.parse(raw) as Record<string,unknown>; } catch { continue; }
+            if (message.id !== id) { continue; }
+            if (message.error) { throw new Error('MCP response error: ' + JSON.stringify(message.error).slice(0, 600)); }
+            return message.result;
+        }
+        throw new Error('MCP server sent no answer to ' + method);
+    }
+
     private request(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+        if (this.cfg.url) { return this.post(method, params, signal); }
         if (!this.proc || this.proc.exitCode !== null || signal?.aborted) { return Promise.reject(new Error('MCP server not running')); }
         const id = ++this.id;
         return new Promise((resolve,reject) => {
@@ -100,6 +149,13 @@ class Connection {
         });
     }
     async connect(): Promise<void> {
+        if (this.cfg.url) {
+            const init=await this.request('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'codico-cli',version:'1.0.0'}});
+            if (!init || typeof init !== 'object') { throw new Error('Invalid MCP initialization'); }
+            await this.post('notifications/initialized',{},undefined,true);
+            await this.listTools();
+            return;
+        }
         const env=buildMcpEnvironment(this.cfg.env);
         let command=this.cfg.command;
         let args=this.cfg.args;
@@ -127,6 +183,9 @@ class Connection {
         const init=await this.request('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'codico-cli',version:'1.0.0'}});
         if (!init || typeof init !== 'object') { throw new Error('Invalid MCP initialization'); }
         this.proc.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized',params:{}})+'\n');
+        await this.listTools();
+    }
+    private async listTools(): Promise<void> {
         const listed=await this.request('tools/list',{}) as {tools?:unknown};
         if (!Array.isArray(listed?.tools)) { throw new Error('MCP tools/list response missing tools'); }
         this.tools=listed.tools.slice(0,100).filter((t):t is {name:string;description?:string;inputSchema?:Record<string,unknown>}=>
@@ -163,7 +222,7 @@ export class StdioMcp {
         const issues:string[]=[];
         for(const cfg of configs){
             if (this.connections.has(cfg.name)) { continue; }
-            const accepted=await this.approve('command','Start MCP server '+cfg.name+': '+cfg.command+' '+cfg.args.join(' '));
+            const accepted=await this.approve('command',cfg.url?'Connect to MCP server '+cfg.name+' at '+cfg.url:'Start MCP server '+cfg.name+': '+cfg.command+' '+cfg.args.join(' '));
             if (!accepted){issues.push('MCP server '+cfg.name+' not approved');continue;}
             const c=new Connection(cfg,this.workspace);
             try {await c.connect();this.connections.set(cfg.name,c);this.tools.push(...c.tools);}

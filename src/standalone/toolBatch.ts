@@ -4,7 +4,8 @@ import { changedCode, TurnChecks } from './turnChecks';
 
 // Only local, side-effect-free operations. Diagnostics can launch a compiler.
 // External tools, delegation and approval prompts must never overlap a batch.
-const READS = new Set<ToolCall['type']>(['read_file', 'find_files', 'list_directory', 'search_files', 'search_code', 'lsp_symbol']);
+// Delegated helpers are read-only, so several run side by side like reads.
+const READS = new Set<ToolCall['type']>(['read_file', 'find_files', 'list_directory', 'search_files', 'search_code', 'lsp_symbol', 'delegate']);
 const WIDTH = 4;
 type Request = ToolCall | string;
 type Execute = (tool: ToolCall) => Promise<string>;

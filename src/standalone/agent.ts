@@ -115,6 +115,8 @@ export interface StandaloneEvent {
     report?: CheckReport;
     /** A write or edit: what changed in the file. */
     diff?: FileDiff;
+    /** usage: the request's cost in USD, when the provider reports it. */
+    costUsd?: number;
     text?: string;
     tool?: string;
     ok?: boolean;
@@ -138,6 +140,12 @@ export interface StandaloneConfig {
     allowDelegation?: boolean;
     /** The model's context window in tokens, if known; local servers are asked when it is not given. */
     contextWindow?: number;
+    /** Instructions added to the system prompt (--system). */
+    extraInstructions?: string;
+    /** 'off': never summarise the conversation to fit the window (default 'auto'). */
+    compaction?: 'auto' | 'off';
+    /** Project hooks run around edits and commands (.codico/hooks.json). */
+    hooks?: { before(tool: ToolCall, signal: AbortSignal): Promise<string>; after(tool: ToolCall, result: string, signal: AbortSignal): Promise<string> };
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
     stream?: (history: ChatMessage[], tools: NativeToolDefinition[], signal: AbortSignal) => AsyncIterable<StreamChunk>;
 }
@@ -152,6 +160,10 @@ export class StandaloneAgent {
     private lastPromptTokens = 0;
     private readonly projector = new StableHistoryProjector();
 
+    /** Files the conversation has read, written or mentioned: rules for those files apply. */
+    private readonly touched = new Set<string>();
+    /** The project has rules that apply only to some files (so touching files can change the prompt). */
+    private conditionalRules = 0;
     /** Messages the user sent during a turn, taken in at the agent's next step. */
     private readonly pendingSteers: string[] = [];
 
@@ -236,7 +248,9 @@ export class StandaloneAgent {
 
     private systemPrompt(): string {
         // Refresh project memory after a remember tool call, even within one turn.
-        const project = this.config.project ? new ProjectContext(this.workspace.cwd).preamble : '';
+        const context = this.config.project ? new ProjectContext(this.workspace.cwd, [...this.touched]) : undefined;
+        this.conditionalRules = context?.conditionalRules ?? 0;
+        const project = context?.preamble ?? '';
         const mcp = this.config.mcp?.prompt ?? '';
         const available = this.available();
         const enabled = [...available].join(', ');
@@ -247,7 +261,8 @@ export class StandaloneAgent {
         const mode = permission === 'read'
             ? 'This session is read-only: you cannot change files or run commands. When the user asks for a change, explain exactly what you would change, and tell them they can allow edits by pressing Shift+Tab or typing /mode.'
             : permission === 'edits' ? "You may edit files (each change needs the user's approval) but cannot run commands. If a command is needed, tell the user they can allow commands with Shift+Tab or /mode." : '';
-        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, project, mcp]
+        const extra = this.config.extraInstructions?.trim() ? '[Additional instructions from the user]\n' + this.config.extraInstructions.trim() : '';
+        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, project, mcp, extra]
             .filter(Boolean).join('\n\n');
     }
 
@@ -314,7 +329,7 @@ export class StandaloneAgent {
         const window = await this.contextWindow();
         const outgoing = this.outgoingHistory(window);
         const estimate = Math.max(this.lastPromptTokens, this.estimateTokens(outgoing, overhead));
-        if (estimate < compactThreshold(DEFAULT_COMPACT_TOKENS, window)) { return outgoing; }
+        if (this.config.compaction === 'off' || estimate < compactThreshold(DEFAULT_COMPACT_TOKENS, window)) { return outgoing; }
         try {
             if (await this.compact(signal)) { return this.outgoingHistory(window); }
         } catch (error) {
@@ -361,12 +376,16 @@ export class StandaloneAgent {
     }
 
     /** Run one user request; preserve history when the same agent handles another prompt. */
-    async run(prompt: string, signal: AbortSignal = new AbortController().signal): Promise<string> {
+    async run(prompt: string, signal: AbortSignal = new AbortController().signal, images: string[] = []): Promise<string> {
         if (!prompt.trim()) { return ''; }
         this.lastVerification = undefined;
         this.activePlan = '';
         const prepared = this.config.project?.expand(prompt.trim()) ?? prompt.trim();
-        this.history.push({ role: 'user', content: prepared });
+        for (const mention of prompt.matchAll(/(?:^|\s)@((?:[\w.-]+\/)*[\w.-]+\.[\w-]+)/g)) { this.touched.add(mention[1]); }
+        // Attached images (data: URLs) go with the request as image parts, for models that see images.
+        this.history.push(images.length
+            ? { role: 'user', content: [{ type: 'text', text: prepared }, ...images.map(url => ({ type: 'image_url' as const, image_url: { url } }))] }
+            : { role: 'user', content: prepared });
         const maxSteps = Math.min(100, Math.max(1, Math.floor(this.config.maxSteps ?? 50)));
         const scheduler = new ToolBatch();
         const available = this.available();
@@ -407,7 +426,7 @@ export class StandaloneAgent {
                     else if (chunk.type === 'native_tool') { nativeCalls.push(chunk.call); }
                     else if (chunk.type === 'usage') {
                         if (chunk.promptTokens) { this.lastPromptTokens = chunk.promptTokens; }
-                        this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens });
+                        this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens, costUsd: chunk.costUsd });
                     }
                     else if (chunk.type === 'stream_error') { throw new Error(chunk.message); }
                     else if (chunk.type === 'finish') { finish = normalizeFinishReason(chunk.reason); finishDetail = chunk.detail; }
@@ -472,6 +491,7 @@ export class StandaloneAgent {
                 return answer;
             }
             if (visible) { this.emit({ type: 'text', text: visible }); }
+            const touchedBefore = this.touched.size;
             const outputs = await scheduler.run(requests, signal, tool => this.executeTool(tool, signal));
             if (calls.length) {
                 appendAssistantIteration(this.history, response, calls.map((call, index) => ({ call, result: outputs[index] })), '', reasoning);
@@ -482,7 +502,9 @@ export class StandaloneAgent {
             }
             if (signal.aborted) { throw new Error('Agent stopped'); }
             if (scheduler.stuck) { throw new Error('No tool could run in three consecutive steps. The task may be incomplete.'); }
-            if (requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal'].includes(tool.type))) {
+            // Refresh the instructions after changes, or when new files bring rules that apply to them.
+            if ((this.conditionalRules && this.touched.size > touchedBefore) ||
+                requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal'].includes(tool.type))) {
                 system = this.systemPrompt();
             }
         }
@@ -520,6 +542,8 @@ export class StandaloneAgent {
 
     private async executeTool(tool: ToolCall, signal: AbortSignal): Promise<string> {
         const argument = toolArgument(tool);
+        const file = (tool as { filepath?: unknown }).filepath;
+        if (typeof file === 'string' && file) { this.touched.add(file); }
         const callId = randomUUID();
         this.emit({ type: 'toolStart', callId, tool: tool.type, text: argument });
         let result: string;
@@ -549,10 +573,18 @@ export class StandaloneAgent {
                 result = (await helper.run(tool.task, signal)).slice(0, 12000);
             } else {
                 before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
-                result = await this.workspace.execute(tool, signal);
+                // A project hook may refuse the edit or command before it runs, and report on it after.
+                const refused = await this.config.hooks?.before(tool, signal);
+                if (refused) {
+                    result = refused;
+                    before = undefined;
+                } else {
+                    result = await this.workspace.execute(tool, signal);
+                    result += await this.config.hooks?.after(tool, result, signal) ?? '';
+                }
             }
         } catch (error) { result = `Tool error: ${error instanceof Error ? error.message : String(error)}`; }
-        const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|Stopped(?:$|\s))/.test(result);
+        const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|Stopped(?:$|\s)|\[\w+\] Refused by the project's)/.test(result);
         const commandFailed = (tool.type === 'run_terminal' || tool.type === 'get_diagnostics') &&
             (!/^Exit code: 0(?:\s|$)/.test(result) || /\((?:timed out|stopped)\)/.test(result));
         const ok = !failed && !commandFailed;

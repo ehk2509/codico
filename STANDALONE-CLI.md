@@ -116,11 +116,28 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 | `/init` | Write an `AGENTS.md` that explains the project to agents (needs Agent) |
 | `/new`, `/clear` | Start a new conversation |
 | `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest) |
+| `/undo` | Put files back as they were before the last request (again: the one before) |
+| `/redo` | Take back the last `/undo` |
+| `/checkpoints` | Go back to before any earlier request of the session |
 | `/compact` | Summarise the conversation into a new session to free up context |
-| `/status`, `/cost` | Model, mode, session and token use |
+| `/status`, `/cost` | Model, mode, session, token use and cost (when the provider reports it) |
 | `/skills`, `/mcp` | Project agents and skills; connected MCP tools |
 | `/verbose` | Show or hide full tool output (also `--verbose`) |
 | `/help`, `/exit` | Short help; quit |
+
+### Undo and checkpoints
+
+Before each request that may change files (Agent and Auto modes), Codico records the folder in a git repository of its
+own under `~/.codico/checkpoints` (your project's `.git` is never read or written; git must be installed). `/undo` lists
+the files that changed since, asks, and puts them back: files the request created are deleted, deleted files come back,
+changed files are reverted. `/undo` again goes one request further back, `/checkpoints` picks any point of the session,
+and `/redo` takes the last undo back. Codico is told what was undone, so it does not rely on changes that are gone.
+Checkpoints older than a week are removed.
+
+### Attaching files and images
+
+`@path/file.ts` (or `@path/file.ts:10-40`) attaches a file's text. `@screenshot.png` (png, jpg, gif, webp, up to 5 MB)
+attaches the image itself, for models that can see images.
 
 ### One-shot runs and scripts
 
@@ -128,10 +145,106 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 codico agent "Review package.json"
 codico agent "Fix the failing tests" --auto
 codico agent "Plan the migration to ESM" --plan
-codico agent "Summarise src/" --json          # JSONL events
+codico agent "Summarise src/" --json          # JSONL events, ending with a run_result line
+git diff | codico "Review these changes"      # piped input is the material for the task
+echo "Explain src/app.ts" | codico            # or the task itself
+git diff | codico "Explain" | codico "Write a commit message for this explanation"
 ```
 
-When stdout is not a terminal, `codico agent` prints plain text, and `--json` output has no streaming `delta` events. Colors follow `NO_COLOR`, `FORCE_COLOR` and `--no-color`.
+When stdout is not a terminal, `codico agent` prints plain text, and `--json` output has no streaming `delta` events.
+With `--json` the last line is a `run_result`: `ok`, the final answer (`text`), `error`, `durationMs`, the model, the
+session, the verification status and the token use (and `costUsd` when the provider reports it). Colors follow
+`NO_COLOR`, `FORCE_COLOR` and `--no-color`. Piped input is read when standard input is a pipe or a file; `--no-stdin`
+skips it (for a CI runner that leaves standard input open).
+
+| Option | Effect |
+| --- | --- |
+| `--timeout <seconds>` | Stop the task after this long (it ends as failed, saying so) |
+| `--system <text>` | Add instructions to the system prompt |
+| `--compaction <auto\|off>` | Summarise long conversations to fit the model's window (default `auto`), or never |
+| `--allow-hooks` | Run the project's hooks without asking about each |
+| `--worktree` | Work in a new git worktree of the repository (under `~/.codico/worktrees`), so your checkout stays as it is; commit there, or remove it with `git worktree remove` |
+| `--background` | With `codico agent`: start the task as a background job and return at once |
+
+### Background jobs and schedules
+
+```sh
+codico agent "Update the dependencies and run the tests" --auto --background
+codico jobs                     # running and finished jobs
+codico jobs show <id>           # what a job did and answered
+codico jobs stop <id>
+
+codico schedule add "0 9 * * 1-5" "Summarise yesterday's commits" --allow-commands --yes
+codico schedule list
+codico schedule remove <id>
+codico schedule run             # the scheduler: keep it running (a terminal, or started at login)
+```
+
+A job runs this same command line without a person, logging to `~/.codico/jobs`: it may change files or run commands
+only with the permission options it was given (`--auto`, or `--allow-edits`/`--allow-commands` with `--yes`); otherwise
+it reads and answers. Schedules use the five cron fields (minute, hour, day of month, month, day of week; `*`, lists,
+ranges and steps) and run as jobs while `codico schedule run` is running.
+
+### Saved conversations
+
+```sh
+codico history                  # this folder's conversations, newest first (--json, --limit n)
+codico history show <id>
+codico history export <id> -o review.html     # or a .md name for Markdown
+codico history rename <id> "Login page"
+codico history delete <id>
+codico --resume <id>            # continue one; codico -c continues the latest
+```
+
+An id can be shortened to its first characters.
+
+### API keys, local models, MCP servers and skills
+
+```sh
+codico auth                     # choose a provider and type its key (hidden); saved in ~/.codico/credentials.json
+codico auth set deepseek <key>  ·  codico auth list  ·  codico auth remove deepseek
+
+codico local                    # models on the local server (Ollama, or any OpenAI-compatible server)
+codico local pull qwen2.5-coder:7b    # download into Ollama, with progress
+codico local use qwen2.5-coder:7b     # make it the default model
+codico local rm qwen2.5-coder:7b
+
+codico mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
+codico mcp add docs https://example.com/mcp --header "Authorization: Bearer ${DOCS_TOKEN}"
+codico mcp list  ·  codico mcp remove files
+
+codico skill add owner/repo     # every folder with a SKILL.md in that repository (--global: for every project)
+codico skill list  ·  codico skill remove <name>
+
+codico update                   # the latest npm release, or pull and rebuild a git checkout
+```
+
+Saved keys are used when the environment has none (an environment variable wins). The key file is readable only by
+you. MCP servers can be local commands (stdio) or remote URLs (streamable HTTP; `${VARIABLE}` in a header is read from
+the environment); they start only with `--allow-mcp`, and each start and tool call asks first. Skills are instructions
+the agent reads: look through what you install.
+
+### Instructions, rules and hooks
+
+Codico reads `AGENTS.md` and `.codico/instructions.md`, the rule files other AI coding tools keep in a project
+(`.cursorrules`, `.windsurfrules`, `.github/copilot-instructions.md`), every `.md` file in `.codico/rules/`, and for every
+project `~/.codico/AGENTS.md` and `~/.codico/rules/`. A rule file can apply only to some files:
+
+```markdown
+---
+paths: ["src/api/**", "*.sql"]
+---
+Validate every request body before using it.
+```
+
+Such a rule joins the instructions once the conversation reads, changes or mentions a matching file. Project rules come
+after global ones, so they win a conflict.
+
+Hooks are commands a project runs around the agent's edits and commands, declared in `.codico/hooks.json` (the same
+file the editor extension uses): `beforeEdit` and `beforeCommand` can refuse (a non-zero exit), `afterEdit` and
+`afterCommand` report back to the agent (a formatter, a linter). A cloned project could put any command there, so each
+hook runs only once you allowed it: asked once per hook in the terminal (remembered for the folder, even in Auto mode),
+or all of them with `--allow-hooks`. Without a terminal or that option, hooks do not run.
 
 `codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `ollamaUrl`, `maxSteps`, `effort`, `verbose`); `codico --version` prints the version.
 
@@ -186,8 +299,9 @@ All potentially mutating actions require an explicit opt-in and approval, except
 individual approvals for enabled tools; do not use it on untrusted workspaces or hosts.
 
 **Remaining gaps:** The standalone CLI does not replicate VS Code's interactive debugger, full LSP
-references/hover, visual screenshot interpretation, parallel Git worktree teams, or the existing
-editor-backed automation watcher. The CLI's `lsp_symbol` uses lexical fallback rather than a language
+references/hover, teams of agents working in parallel worktrees (`--worktree` gives one run its own worktree),
+command sandboxing, chat-app connectors, or the editor-backed automation watcher (`codico schedule` covers
+timed tasks). Images attached with `@` reach only models that accept images. The CLI's `lsp_symbol` uses lexical fallback rather than a language
 server. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.
