@@ -1,6 +1,7 @@
 /** Fully standalone, portable terminal and one-shot CLI; does not initialize VS Code. */
 import * as path from 'node:path';
 import * as os from 'node:os';
+import * as fs from 'node:fs';
 import * as readline from 'node:readline/promises';
 import { spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { stdin, stdout, stderr } from 'node:process';
@@ -17,7 +18,9 @@ import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode } from './config';
 import { CUSTOM_MODEL, friendlyError, modelChoices, modelProblem } from './models';
 import { select, SelectOptions } from './tui/select';
+import { Footer } from './tui/footer';
 import { isUserRequest, userRequestText } from '../historyCompaction';
+import { MAX_STEER_CHARS } from '../steering';
 import { cliVersion, formatDoctor, runDoctor } from './doctor';
 import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, terminalWidth, truncate } from './tui/ansi';
 import { TranscriptRenderer, colorDiff, formatTokens } from './tui/renderer';
@@ -283,7 +286,7 @@ function banner(p:Paint, version:string, model:string, permissions:ChatMode, cwd
     ];
     if(resumed&&session){rows.push(['session','continuing '+session.slice(0,8)]);}
     const title=`${p.accent('✻')} ${p.bold('Codico')} ${p.gray('v'+version)}`;
-    const body=rows.map(([k,v])=>`  ${p.gray(k.padEnd(7))}${v}`);
+    const body=rows.map(([k,v])=>`  ${p.gray(k.padEnd(8))}${v}`);
     const width=Math.min(terminalWidth(stdout)-2,Math.max(displayWidth(title),...body.map(displayWidth))+3);
     const line=(text:string)=>p.gray('│ ')+truncate(text,width-3)+' '.repeat(Math.max(0,width-3-displayWidth(truncate(text,width-3))))+p.gray('│');
     return [p.gray('╭'+'─'.repeat(width-2)+'╮'),line(title),line(''),...body.map(line),p.gray('╰'+'─'.repeat(width-2)+'╯'),
@@ -361,11 +364,16 @@ export async function main(argv:string[]):Promise<number> {
     const terminal=readline.createInterface({
         input:stdin,output:output as unknown as NodeJS.WritableStream,terminal:!!stdin.isTTY&&interactive,
         history:interactive?loadHistory():[],historySize:500,removeHistoryDuplicates:true,
-        completer:interactive?((line:string)=>completer({
-            commands:[...CHAT_COMMANDS,...(project?.extensions.skills.map(s=>'/'+s.name)??[])],
-            agents:()=>project?.extensions.agents.map(a=>a.name)??[],
-            files:files.current!,
-        })(line)):undefined,
+        completer:interactive?((line:string)=>{
+            const result=completer({
+                commands:[...CHAT_COMMANDS,...(project?.extensions.skills.map(s=>'/'+s.name)??[])],
+                agents:()=>project?.extensions.agents.map(a=>a.name)??[],
+                files:files.current!,
+            })(line);
+            // Several matches: listed in the footer's status line until the next key.
+            completions=result[0].length>1?result[0]:[];
+            return result;
+        }):undefined,
     });
     const renderer=new TranscriptRenderer(stdout,stderr,pe,toolNames,opts.verbose);
     const sessionAllow=new Set<'write'|'command'>();
@@ -375,9 +383,19 @@ export async function main(argv:string[]):Promise<number> {
     let lastInterrupt=0;
     const clearLine=():void=>{terminal.write('',{ctrl:true,name:'e'});terminal.write('',{ctrl:true,name:'u'});};
 
+    // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
+    let approving=false;
+    /** Tab matches to show in the status line (readline's own list is not drawn while the footer is on). */
+    let completions:string[]=[];
+    const footer=new Footer(stdout,stderr,p,()=>({line:terminal.line,cursor:terminal.cursor}));
+
     const approve=async(kind:'write'|'command',description:string):Promise<boolean>=>{
         if(opts.yes||opts.auto||sessionAllow.has(kind)){return true;}
         if(!stdin.isTTY){return false;}
+        // An approval takes the keyboard: a message being typed is put aside and given back after.
+        const draft=terminal.line;
+        approving=true;
+        footer.render();
         const spinning=renderer.spinner.active;
         renderer.spinner.stop();
         const [head,...rest]=sanitize(description.slice(0,8000)).split('\n');
@@ -410,6 +428,9 @@ export async function main(argv:string[]):Promise<number> {
         });
         // readline saw the same key; drop it from the input line while output is still muted.
         clearLine();
+        if(draft){terminal.write(draft);}
+        approving=false;
+        footer.render();
         output.muted=wasMuted;
         const allowed=answer!=='n';
         if(answer==='a'){sessionAllow.add(kind);}
@@ -424,19 +445,23 @@ export async function main(argv:string[]):Promise<number> {
         modal=true;
         const wasMuted=output.muted;
         output.muted=true;
+        // The menu redraws itself with cursor movement, so the pinned input box steps aside.
+        footer.suspend();
         try{return await select(stdin,stdout,p,options);}
         // readline saw the same keys; clear its line while output is still muted, so nothing is redrawn.
-        finally{clearLine();output.muted=wasMuted;modal=false;}
+        finally{clearLine();output.muted=wasMuted;modal=false;footer.resume();}
     };
 
     terminal.on('SIGINT',()=>{
         if(modal){return;}
+        // First Ctrl+C clears what is typed in the box; then a command you started stops before the agent does.
+        if(terminal.line){clearLine();lastInterrupt=0;footer.render();return;}
+        if(shell){shell.kill();return;}
         if(running){
             renderer.spinner.stop();
             running.abort();
             return;
         }
-        if(shell){shell.kill();return;}
         const now=Date.now();
         if(terminal.line){clearLine();lastInterrupt=0;return;}
         if(now-lastInterrupt<1500){idlePrompt?.abort();return;}
@@ -494,6 +519,10 @@ export async function main(argv:string[]):Promise<number> {
         };
         agent=makeAgent(session?.history??[]);
         let shellContext='';
+        /** Lines typed during a turn that run after it: /commands, long messages, messages that came too late. */
+        const queuedInputs:string[]=[];
+        /** Command output sent to the agent mid-turn (handed back as context if the turn ended first). */
+        const shellSteers=new Set<string>();
 
         const applyMode=(next:ChatMode):void=>{
             if(next==='auto'&&!opts.auto&&interactive){
@@ -559,6 +588,11 @@ export async function main(argv:string[]):Promise<number> {
                 process.removeListener('SIGINT',stop);
                 running=undefined;
                 output.muted=false;
+                // Messages sent too late for this turn run next; command output becomes context for it.
+                for(const text of agent!.takePendingSteers()){
+                    if(shellSteers.delete(text)){shellContext=(shellContext?shellContext+'\n\n':'')+text;}
+                    else{queuedInputs.push(text);}
+                }
                 persist();
                 if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint);}
             }
@@ -574,7 +608,13 @@ export async function main(argv:string[]):Promise<number> {
 
         const ask=async(promptText:string):Promise<string|undefined>=>{
             idlePrompt=new AbortController();
-            try{return await terminal.question(promptText,{signal:idlePrompt.signal});}
+            footer.setPrompt(promptText);
+            try{
+                const answer=await terminal.question(promptText,{signal:idlePrompt.signal});
+                // The box is drawn by the footer, so the sent line is written into the transcript here.
+                if(footer.active){footer.above(promptText+answer+'\n');}
+                return answer;
+            }
             catch{return undefined;}
             finally{idlePrompt=undefined;}
         };
@@ -668,8 +708,7 @@ export async function main(argv:string[]):Promise<number> {
         stdin.on('keypress',(_text:string|undefined,key:{name?:string;shift?:boolean}|undefined)=>{
             if(!idlePrompt||running||modal||key?.name!=='tab'||!key.shift){return;}
             applyMode(MODE_ORDER[(MODE_ORDER.indexOf(modeOf(opts))+1)%MODE_ORDER.length]);
-            terminal.setPrompt(promptLabel());
-            terminal.prompt(true);
+            footer.setPrompt(promptLabel());
         });
 
         /** After a failed turn: offer another model when the model is the problem, more steps when they ran out. */
@@ -724,7 +763,7 @@ export async function main(argv:string[]):Promise<number> {
             stdout.write(p.gray('  Type what to change in the plan, or press shift+tab to switch mode.')+'\n');
         };
 
-        const runShell=(command:string):Promise<void>=>new Promise(resolve=>{
+        const runShell=(command:string,duringTurn=false):Promise<void>=>new Promise(resolve=>{
             let captured='';
             const child=spawn(command,{cwd:opts.cwd,shell:true,stdio:['ignore','pipe','pipe'],windowsHide:true});
             shell=child;
@@ -738,8 +777,16 @@ export async function main(argv:string[]):Promise<number> {
             const finish=(code:number|null,error?:Error)=>{
                 shell=undefined;
                 const status=error?`failed: ${error.message}`:`exit code ${code??'killed'}`;
-                stdout.write((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · output will be shared with your next message`)+'\n');
-                shellContext=`[The user ran a shell command in the workspace: ${command}]\n[${status}]\n${sanitize(captured).slice(-12000)}`;
+                const context=`[The user ran a shell command in the workspace: ${command}]\n[${status}]\n${sanitize(captured).slice(-12000)}`;
+                if(duringTurn&&running){
+                    // Codico is working: it reads the output at its next step.
+                    shellSteers.add(context);
+                    agent!.steer(context);
+                    stdout.write((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · Codico will see the output at its next step`)+'\n');
+                }else{
+                    shellContext=(shellContext?shellContext+'\n\n':'')+context;
+                    stdout.write((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · output will be shared with your next message`)+'\n');
+                }
                 resolve();
             };
             child.on('error',e=>finish(null,e));
@@ -759,8 +806,72 @@ export async function main(argv:string[]):Promise<number> {
             stdout.write(rows.map(([k,v])=>`  ${p.gray(k.padEnd(10))}${v}`).join('\n')+'\n');
         };
 
+        // CODICO_DEBUG_KEYS=1: record every key and the input state to ~/.codico/keys.log, to diagnose
+        // terminals where typing does not reach Codico. Printable keys are logged as "char", never their text.
+        if(process.env.CODICO_DEBUG_KEYS){
+            const log=path.join(os.homedir(),'.codico','keys.log');
+            const record=(event:string,extra:Record<string,unknown>={}):void=>{
+                try{fs.appendFileSync(log,JSON.stringify({t:new Date().toISOString(),event,running:!!running,footer:footer.active,modal,approving,
+                    muted:output.muted,raw:stdin.isRaw,paused:stdin.isPaused(),...extra})+'\n');}catch{/* diagnostics only */}
+            };
+            record('start',{tty:stdin.isTTY,platform:process.platform,term:process.env.TERM_PROGRAM||(process.env.WT_SESSION?'windows-terminal':'unknown')});
+            stdin.on('keypress',(text:string|undefined,key:{name?:string;ctrl?:boolean;shift?:boolean}|undefined)=>{
+                const printable=!!text&&text.length===1&&text>=' '&&!key?.ctrl;
+                record('key',{name:printable?null:(key?.name??null),ctrl:!!key?.ctrl,shift:!!key?.shift,char:printable?'char':null});
+            });
+            terminal.on('line',()=>record('line'));
+            setInterval(()=>{if(running){record('tick');}},5000).unref();
+            stderr.write(pe.gray(`  key log on: ${log}`)+'\n');
+        }
+
+        // The pinned input box: the spinner draws above it, the status line below it says the mode and keys.
+        renderer.spinner.hint='ctrl+c to stop';
+        renderer.spinner.sink=line=>footer.setActivity(line);
+        footer.status=():string=>{
+            const mode=modeOf(opts);
+            const tag=mode==='auto'?p.yellow('⏵⏵ auto mode'):mode==='plan'?p.cyan('⏸ plan mode'):p.gray(MODE_TAG[mode]+' mode');
+            if(completions.length){return `  ${p.gray(completions.slice(0,12).join('  '))}`;}
+            const keys=approving?'enter approve · esc deny · a approve for the session'
+                :running?'enter sends a message to Codico · !cmd runs now · esc stops'
+                :'shift+tab to switch mode · / commands · @ files';
+            return `  ${tag} ${p.gray('· '+keys)}`;
+        };
+        stdin.on('keypress',(_text:string|undefined,key:{name?:string;ctrl?:boolean;meta?:boolean}|undefined)=>{
+            // readline has already applied the key to its line: redraw the box from it.
+            if(key?.name!=='tab'){completions=[];}
+            if(running&&!modal&&!approving&&key?.name==='escape'&&!terminal.line){renderer.spinner.stop();running.abort();}
+            if(!modal){footer.render();}
+        });
+        // Enter while Codico works: a message joins the running turn, !command runs now, /command runs after.
+        terminal.on('line',(line:string)=>{
+            if(!running||approving){return;}   // otherwise the prompt (or an approval) handles it
+            const text=line.trim();
+            if(!text){return;}
+            appendHistory(text);
+            footer.above(`${p.accent('↳')} ${text}\n`);
+            if(text.startsWith('!')){
+                const cmd=text.slice(1).trim();
+                if(cmd){void runShell(cmd,true);}
+                return;
+            }
+            if(text.startsWith('/')||text.length>MAX_STEER_CHARS){
+                queuedInputs.push(text);
+                stderr.write(pe.gray(`  ${SYMBOLS.arrow} queued: runs when Codico finishes this turn`)+'\n');
+                return;
+            }
+            agent!.steer(text);
+            stderr.write(pe.gray(`  ${SYMBOLS.arrow} sent: Codico will read it at its next step`)+'\n');
+        });
+        if(stdout.isTTY){
+            output.forceMute=true;
+            footer.attach();
+        }
+
         for(;;){
-            let prompt=await ask(promptLabel());
+            // Lines typed during the last turn run first, shown as if typed at the prompt.
+            const queued=queuedInputs.shift();
+            if(queued!==undefined){stdout.write(promptLabel()+queued+'\n');}
+            let prompt=queued??await ask(promptLabel());
             if(prompt===undefined){break;}
             while(prompt.endsWith('\\')){
                 const more=await ask(p.gray('… '));
@@ -897,16 +1008,19 @@ export async function main(argv:string[]):Promise<number> {
             if(opts.plan){await planFlow(prompt);continue;}
             await recover(await run(prompt));
         }
+        footer.detach();
         stdout.write(p.gray(session?`\n  Session saved · resume with: codico --continue\n`:'\n'));
         return 0;
     }catch(error){
         renderer.spinner.stop();
+        footer.detach();
         const message=error instanceof Error?error.message:String(error);
         if(opts.json){stdout.write(JSON.stringify({type:'error',message})+'\n');}
         else if(!(error as {reported?:boolean}).reported){stderr.write('codico: '+message+'\n');}
         return 1;
     }finally{
         renderer.spinner.stop();
+        footer.detach();
         await mcp?.close();
         await browser?.close();
         terminal.close();

@@ -21,3 +21,4 @@ export { friendlyError, modelProblem, modelChoices } from './models';
 export { workspaceMode, rememberWorkspaceMode } from './config';
 export { environmentSection } from './agent';
 export type { CheckReport } from './turnChecks';
+export { Footer } from './tui/footer';

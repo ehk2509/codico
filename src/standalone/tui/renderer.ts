@@ -14,45 +14,89 @@ import { MarkdownStream } from './markdown';
 
 interface Out { write(text: string): unknown; isTTY?: boolean; columns?: number }
 
+/**
+ * Holds output back while the user types a message mid-turn, so streamed text and tool lines
+ * never land in the middle of what they are typing; released in order afterwards.
+ */
+class OutputGate {
+    held = false;
+    private readonly queue: { target: Out; text: string }[] = [];
+
+    wrap(target: Out): Out {
+        return {
+            write: (text: string) => {
+                if (this.held) { this.queue.push({ target, text: String(text) }); return true; }
+                return target.write(text);
+            },
+            get isTTY() { return target.isTTY; },
+            get columns() { return target.columns; },
+        };
+    }
+
+    flush(): void {
+        for (const { target, text } of this.queue.splice(0)) { target.write(text); }
+    }
+}
+
 export class Spinner {
     private timer: NodeJS.Timeout | undefined;
     private frame = 0;
     private started = 0;
     private label = '';
     detail = '';
+    /** Shown after the timer, e.g. what the user can do while waiting. */
+    hint = 'ctrl+c to interrupt';
+    /** Asked to run while output was held: started when it is released. */
+    deferred = false;
+    /** When set, the spinner line is handed here (e.g. the pinned input footer) instead of written. */
+    sink: ((line: string | undefined) => void) | undefined;
 
-    constructor(private readonly out: Out, private readonly paint: Paint) { }
+    constructor(private readonly out: Out, private readonly paint: Paint, private readonly held: () => boolean = () => false) { }
 
     get active(): boolean { return !!this.timer; }
 
     start(label: string): void {
         this.label = label;
         if (!this.out.isTTY) { return; }
+        if (this.held()) { this.deferred = true; return; }
         if (!this.timer) {
             this.started = Date.now();
-            this.out.write('\x1b[?25l');
+            if (!this.sink) { this.out.write('\x1b[?25l'); }
             this.timer = setInterval(() => this.draw(), 80);
             this.timer.unref?.();
         }
         this.draw();
     }
 
+    /** Start again if a start was asked for while output was held. */
+    resume(): void {
+        if (!this.deferred) { return; }
+        this.deferred = false;
+        this.start(this.label);
+    }
+
     setLabel(label: string): void { this.label = label; }
 
     private draw(): void {
+        if (this.held()) { return; }
         const p = this.paint;
         const frames = SYMBOLS.spinner;
         const glyph = p.accent(frames[this.frame++ % frames.length]);
         const seconds = ((Date.now() - this.started) / 1000).toFixed(1) + 's';
-        const meta = p.gray(`(${seconds}${this.detail ? ' · ' + this.detail : ''} · ctrl+c to interrupt)`);
+        const meta = p.gray(`(${seconds}${this.detail ? ' · ' + this.detail : ''} · ${this.hint})`);
+        const line = `${glyph} ${p.bold(this.label)}… ${meta}`;
+        // With the pinned input box, the spinner line is drawn there instead.
+        if (this.sink) { this.sink(line); return; }
         // One line that fits: a wrapped line would not be cleared by the next frame (widths ignore colour codes)
-        this.out.write('\r\x1b[2K' + truncate(`${glyph} ${p.bold(this.label)}… ${meta}`, terminalWidth(this.out) - 1));
+        this.out.write('\r\x1b[2K' + truncate(line, terminalWidth(this.out) - 1));
     }
 
     stop(): void {
+        this.deferred = false;
         if (!this.timer) { return; }
         clearInterval(this.timer);
         this.timer = undefined;
+        if (this.sink) { this.sink(undefined); return; }
         this.out.write('\r\x1b[2K\x1b[?25h');
     }
 }
@@ -138,10 +182,35 @@ export class TranscriptRenderer {
     turn: TurnStats = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
     readonly totals = { promptTokens: 0, completionTokens: 0, turns: 0 };
 
-    constructor(private readonly out: Out, private readonly err: Out, private readonly paint: Paint,
+    private readonly gate = new OutputGate();
+    private readonly out: Out;
+    private readonly err: Out;
+
+    constructor(out: Out, err: Out, private readonly paint: Paint,
         private readonly toolNames: ReadonlySet<string>, public verbose = false) {
-        this.spinner = new Spinner(err, paint);
+        this.out = this.gate.wrap(out);
+        this.err = this.gate.wrap(err);
+        this.spinner = new Spinner(this.err, paint, () => this.gate.held);
     }
+
+    /** Pause all output (the user is typing a message); it is kept and printed on release. */
+    hold(): void {
+        if (this.gate.held) { return; }
+        const spinning = this.spinner.active;
+        this.spinner.stop();
+        this.gate.held = true;
+        if (spinning) { this.spinner.deferred = true; }
+    }
+
+    /** Print what was held back, in order, and carry on. */
+    release(): void {
+        if (!this.gate.held) { return; }
+        this.gate.held = false;
+        this.gate.flush();
+        this.spinner.resume();
+    }
+
+    get holding(): boolean { return this.gate.held; }
 
     beginTurn(): void {
         this.verification = undefined;
@@ -186,6 +255,19 @@ export class TranscriptRenderer {
                 this.spinner.stop();
                 this.err.write('  ' + p.gray(sanitize(event.text ?? '')) + '\n');
                 break;
+            case 'steered': {
+                const active = this.spinner.active;
+                this.spinner.stop();
+                this.closeStream();
+                const raw = sanitize(event.text ?? '');
+                const command = /^\[The user ran a shell command in the workspace: (.*)\]/.exec(raw)?.[1];
+                const text = raw.replace(/\s+/g, ' ').trim();
+                this.err.write(command
+                    ? `  ${p.accent('↳')} ${p.gray('Codico read the output of')} ${truncate(command, terminalWidth(this.err) - 32)}\n`
+                    : `  ${p.accent('↳')} ${p.gray('Codico read your message:')} ${truncate(text, terminalWidth(this.err) - 32)}\n`);
+                if (active) { this.spinner.start('Thinking'); }
+                break;
+            }
             case 'compacted': {
                 const active = this.spinner.active;
                 this.spinner.stop();
