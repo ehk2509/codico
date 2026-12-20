@@ -2,6 +2,12 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- The README and the CLI guide gave the npm package as `codico`, a name npm refuses because it is too close to `codecov`. The package is `codico_cli`; the command it installs is still `codico`.
+
 ## 0.11.0 - 2026-12-20
 
 ### Changed
@@ -13,7 +19,7 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
-- The standalone CLI and Node.js SDK are on npm: `npm install -g codico` (Node.js 20 or later). The package carries the release's version, which `codico --version` reports.
+- The standalone CLI and Node.js SDK are on npm as `codico_cli`: `npm install -g codico_cli` (Node.js 20 or later) installs the `codico` command. The package carries the release's version, which `codico --version` reports.
 - Standalone CLI: `--effort low|medium|high` and `codico config set effort` choose how hard reasoning models think (it was always medium).
 - Standalone CLI: the spinner shows the last words of the model's thinking while it works (Claude 5, DeepSeek, local thinking models).
 - `codico doctor` reports whether ripgrep was found. `npm run eval:runtime` reports `cachePrefixPct`, the share of each request that repeats the one before (v0.10.0: 66.8%, now 95.8%).

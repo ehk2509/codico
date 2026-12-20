@@ -1,9 +1,9 @@
-# codico
+# codico_cli
 
 Standalone, cross-platform Codico coding agent for Node.js 20+. Works on Windows, Linux, and macOS without VS Code.
 
 ```sh
-npm install -g codico
+npm install -g codico_cli   # installs the `codico` command
 codico                                   # interactive terminal in the current folder
 codico agent "Review this project"       # one-shot task
 codico doctor                            # check your setup
@@ -47,7 +47,7 @@ Project instructions: `AGENTS.md`, `.codico/instructions.md`. Custom agents and 
 ## Node.js API
 
 ```js
-const { createCodicoAgent } = require('codico');
+const { createCodicoAgent } = require('codico_cli');
 const agent = createCodicoAgent({ cwd: process.cwd(), model: 'ollama/qwen2.5-coder:7b' });
 const answer = await agent.run('Review the current project');
 console.log(answer);
