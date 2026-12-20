@@ -23,6 +23,7 @@ import { buildCompactedHistory, messageText, planCompaction, summarizerPrompt, s
 import { StableHistoryProjector, stableSlackBudget, toolResultBudget } from '../contextProjection';
 import { ToolBatch } from './toolBatch';
 import type { CheckReport } from './turnChecks';
+import { computeLineDiff } from '../lineDiff';
 
 /** Characters per token when sizing text for a window (the editor agent's estimate). */
 const CHARS_PER_TOKEN = 3;
@@ -37,6 +38,11 @@ const MAX_CUT_OFFS = 2;
 const CUT_OFF_NOTE = '[Your last reply was cut off at the output limit, so none of its tool calls ran.] Continue from where it stopped. ' +
     'Keep each reply smaller: write a large file in parts (create it with the first part, then add the rest with edit_file).';
 const formatK = (n: number): string => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
+/** Files up to this size get a diff in the transcript when changed. */
+const DIFF_LIMIT = 1024 * 1024;
+
+/** What a file change did, for the transcript: unified-style diff lines and their counts. */
+export interface FileDiff { text: string; added: number; removed: number; created: boolean }
 
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
@@ -107,6 +113,8 @@ export interface StandaloneEvent {
     callId?: string;
     argument?: string;
     report?: CheckReport;
+    /** A write or edit: what changed in the file. */
+    diff?: FileDiff;
     text?: string;
     tool?: string;
     ok?: boolean;
@@ -483,11 +491,39 @@ export class StandaloneAgent {
         throw new Error(note);
     }
 
+    /** A file's text before a change, for the diff shown afterwards (nothing for large or unreadable files). */
+    private readForDiff(filepath: string): { text: string; existed: boolean } | undefined {
+        try {
+            const absolute = this.workspace.resolve(filepath);
+            if (!fs.existsSync(absolute)) { return { text: '', existed: false }; }
+            if (fs.statSync(absolute).size > DIFF_LIMIT) { return undefined; }
+            return { text: fs.readFileSync(absolute, 'utf8'), existed: true };
+        } catch { return undefined; }
+    }
+
+    /** What changed in the file: the line diff and its counts. */
+    private diffAfter(filepath: string, before: { text: string; existed: boolean }): FileDiff | undefined {
+        try {
+            const absolute = this.workspace.resolve(filepath);
+            if (fs.statSync(absolute).size > DIFF_LIMIT) { return undefined; }
+            const after = fs.readFileSync(absolute, 'utf8');
+            const text = before.existed ? computeLineDiff(before.text, after, 100_000) : after.replace(/\n$/, '').split('\n').map(line => '+' + line).join('\n');
+            const lines = text ? text.split('\n') : [];
+            return {
+                text: lines.slice(0, 400).join('\n'),
+                added: lines.filter(line => line.startsWith('+')).length,
+                removed: lines.filter(line => line.startsWith('-')).length,
+                created: !before.existed,
+            };
+        } catch { return undefined; }
+    }
+
     private async executeTool(tool: ToolCall, signal: AbortSignal): Promise<string> {
         const argument = toolArgument(tool);
         const callId = randomUUID();
         this.emit({ type: 'toolStart', callId, tool: tool.type, text: argument });
         let result: string;
+        let before: { text: string; existed: boolean } | undefined;
         try {
             if (tool.type === 'update_todo') {
                 const items = tool.items.slice(0, 20).map(item => ({ status: item.status, text: item.text.slice(0, 200) }));
@@ -512,6 +548,7 @@ export class StandaloneAgent {
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
                 result = (await helper.run(tool.task, signal)).slice(0, 12000);
             } else {
+                before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
                 result = await this.workspace.execute(tool, signal);
             }
         } catch (error) { result = `Tool error: ${error instanceof Error ? error.message : String(error)}`; }
@@ -519,7 +556,9 @@ export class StandaloneAgent {
         const commandFailed = (tool.type === 'run_terminal' || tool.type === 'get_diagnostics') &&
             (!/^Exit code: 0(?:\s|$)/.test(result) || /\((?:timed out|stopped)\)/.test(result));
         const ok = !failed && !commandFailed;
-        this.emit({ type: 'toolResult', callId, argument, tool: tool.type, text: result.slice(0, 12000), ok });
+        // A file change carries its diff, so the transcript can show what changed, not only that it did.
+        const diff = ok && before && (tool.type === 'write_file' || tool.type === 'edit_file') ? this.diffAfter(tool.filepath, before) : undefined;
+        this.emit({ type: 'toolResult', callId, argument, tool: tool.type, text: result.slice(0, 12000), ok, diff });
         return result;
     }
 }

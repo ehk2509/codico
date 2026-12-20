@@ -13,6 +13,7 @@ export interface UserConfig {
     maxSteps?: number;
     effort?: 'low' | 'medium' | 'high';
     verbose?: boolean;
+    notify?: boolean;
 }
 
 export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
@@ -21,6 +22,7 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     maxSteps: 'Default max model requests per turn (1-100, default 50)',
     effort: 'How hard the model thinks: low, medium or high (default medium)',
     verbose: 'Show full tool output in the transcript (true/false)',
+    notify: 'Ring the terminal bell when a long task finishes or an approval is waiting (true/false)',
 };
 
 export function configFile(home = os.homedir()): string {
@@ -41,10 +43,10 @@ function validate(key: string, value: unknown): unknown {
         case 'effort':
             if (value === 'low' || value === 'medium' || value === 'high') { return value; }
             throw new Error('effort must be low, medium or high');
-        case 'verbose':
+        case 'verbose': case 'notify':
             if (typeof value === 'boolean') { return value; }
             if (value === 'true' || value === 'false') { return value === 'true'; }
-            throw new Error('verbose must be true or false');
+            throw new Error(`${key} must be true or false`);
         default:
             throw new Error(`Unknown config key "${key}". Keys: ${Object.keys(CONFIG_KEYS).join(', ')}`);
     }

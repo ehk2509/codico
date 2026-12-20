@@ -3,7 +3,7 @@
  * completed line is rendered immediately so answers appear live. Tool calls the model writes as text
  * (fenced ```tool blocks or Qwen-style XML) are hidden, since Codico shows them as tool events instead.
  */
-import { Paint, displayWidth, sanitize, SYMBOLS } from './ansi';
+import { Paint, displayWidth, sanitize, truncate, SYMBOLS } from './ansi';
 
 const KEYWORDS = new Set(('abstract as async await break case catch class const continue def default del do elif else enum ' +
     'export extends false finally fn for from func function go if impl implements import in instanceof interface let ' +
@@ -38,6 +38,19 @@ export function renderInline(text: string, paint: Paint): string {
     return out.replace(/\u0000(\d+)\u0000/g, (_, i: string) => codeSpans[Number(i)]);
 }
 
+/** Cut a line into pieces of at most `width` columns (code, where words must not be rejoined). */
+export function hardWrap(line: string, width: number): string[] {
+    if (displayWidth(line) <= width) { return [line]; }
+    const parts: string[] = [];
+    let current = '';
+    for (const char of line) {
+        if (displayWidth(current + char) > width) { parts.push(current); current = ''; }
+        current += char;
+    }
+    if (current) { parts.push(current); }
+    return parts;
+}
+
 /** Wrap plain words to a width, keeping a hanging indent for continuation lines. */
 export function wrap(text: string, width: number, indent = ''): string[] {
     if (width < 20 || displayWidth(text) <= width) { return [text]; }
@@ -59,6 +72,8 @@ export class MarkdownStream {
     private code: { lang: string } | undefined;
     private hidden: { close: RegExp } | undefined;
     private blankRun = 0;
+    /** Table rows waiting for the end of their table. */
+    private readonly table: string[] = [];
     /** Rendered something visible since construction (or the last reset). */
     wrote = false;
     /** The last line written was blank. */
@@ -80,6 +95,7 @@ export class MarkdownStream {
     /** Render a trailing partial line and close any open block. */
     end(): void {
         if (this.pending) { this.line(this.pending); this.pending = ''; }
+        if (this.table.length) { this.flushTable(); }
         if (this.code) { this.emit(this.paint.gray('  ╰─')); this.code = undefined; }
         this.hidden = undefined;
     }
@@ -103,9 +119,13 @@ export class MarkdownStream {
         const fence = /^\s*(```+|~~~+)\s*([\w.+#-]*)\s*$/.exec(line);
         if (this.code) {
             if (fence) { this.emit(p.gray('  ╰─')); this.code = undefined; return; }
-            this.emit(p.gray('  ' + SYMBOLS.bar + ' ') + highlightCode(line, p));
+            const room = Math.max(20, this.width() - 6);
+            for (const part of hardWrap(line, room)) { this.emit(p.gray('  ' + SYMBOLS.bar + ' ') + highlightCode(part, p)); }
             return;
         }
+        // Table rows are collected and drawn as one aligned grid when the table ends.
+        if (/^\s*\|.*\|\s*$/.test(line)) { this.table.push(line); return; }
+        if (this.table.length) { this.flushTable(); }
         if (fence) {
             const lang = fence[2];
             if (lang && this.toolNames.has(lang)) { this.hidden = { close: /^\s*(```+|~~~+)\s*$/ }; return; }
@@ -149,11 +169,40 @@ export class MarkdownStream {
             wrap(renderInline(item[4], p), width - displayWidth(lead), '').forEach((part, i) => this.emit((i ? hang : lead) + part));
             return;
         }
-        if (/^\s*\|.*\|\s*$/.test(line)) {
-            if (/^\s*\|[\s:|-]+\|\s*$/.test(line)) { this.emit(p.gray(line.replace(/[^|]/g, '─').replace(/\|/g, '┼'))); return; }
-            this.emit(line.split('|').map(cell => renderInline(cell, p)).join(p.gray('│')));
-            return;
-        }
         for (const part of wrap(renderInline(line, p), width)) { this.emit(part); }
+    }
+
+    /** Draw the collected table rows as a grid: columns sized to their content, shrunk to fit the width. */
+    private flushTable(): void {
+        const p = this.paint;
+        const rows = this.table.splice(0);
+        const separator = /^\s*\|[\s:|-]+\|\s*$/;
+        const header = rows.length > 1 && separator.test(rows[1]);
+        const cells = rows.filter(row => !separator.test(row))
+            .map(row => row.trim().replace(/^\||\|$/g, '').split('|').map(cell => renderInline(cell.trim(), p)));
+        if (!cells.length) { return; }
+        const columns = Math.max(...cells.map(row => row.length));
+        for (const row of cells) { while (row.length < columns) { row.push(''); } }
+        const widths = Array.from({ length: columns }, (_, c) => Math.max(1, ...cells.map(row => displayWidth(row[c]))));
+        // Shrink the widest columns until the grid fits: borders take 3 columns per cell plus one.
+        const room = Math.max(columns * 4 + 1, this.width() - 2);
+        while (widths.reduce((sum, w) => sum + w + 3, 1) > room) {
+            const widest = widths.indexOf(Math.max(...widths));
+            if (widths[widest] <= 3) { break; }
+            widths[widest]--;
+        }
+        const fit = (cell: string, w: number): string => {
+            const shown = displayWidth(cell) > w ? truncate(cell, w) : cell;
+            return shown + ' '.repeat(Math.max(0, w - displayWidth(shown)));
+        };
+        const border = (left: string, middle: string, right: string): string =>
+            p.gray(left + widths.map(w => '─'.repeat(w + 2)).join(middle) + right);
+        this.emit(border('┌', '┬', '┐'));
+        cells.forEach((row, r) => {
+            const body = row.map((cell, c) => ' ' + (header && r === 0 ? p.bold(fit(cell, widths[c])) : fit(cell, widths[c])) + ' ');
+            this.emit(p.gray('│') + body.join(p.gray('│')) + p.gray('│'));
+            if (header && r === 0 && cells.length > 1) { this.emit(border('├', '┼', '┤')); }
+        });
+        this.emit(border('└', '┴', '┘'));
     }
 }

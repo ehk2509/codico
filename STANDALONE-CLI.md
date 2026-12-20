@@ -85,6 +85,17 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 
 When a reply reaches the model's output limit, Codico runs none of its tool calls (one may be unfinished) and asks the model to continue in smaller steps; after three cut-offs in a row it stops and says so. While the model thinks, the spinner shows the last words of its thinking when the model shares them.
 
+**Typing.** Ctrl+J (or Alt+Enter, or `\` then Enter) starts a new line in the message, and the box grows to show it; ↑↓
+move between its lines, then through history. Pasted text stays one message. Typing `/` lists the matching commands
+under the box and `@` the matching files and agents: ↑↓ to choose, Tab or Enter to take one, Esc to hide the list. `?` in
+the empty box lists every shortcut. Ctrl+O shows full tool output, Ctrl+L clears the screen, Ctrl+D quits.
+
+**The status line** under the box shows the mode and the keys that apply now; on the right, how full the model's context
+window is (`context 34%`), the model and the git branch. File changes appear in the transcript as diffs (`Updated app.js
+· +1 −1` and the changed lines), tables as aligned grids. The terminal tab's title says what Codico is doing, Windows
+Terminal shows progress on the tab, and `codico config set notify true` rings the bell when a long task ends or an
+approval waits.
+
 **The input box** stays pinned to the bottom of the terminal, as in Claude Code: the spinner above it, the mode and the keys you can press below it, and everything Codico prints scrolling above. You can type at any time, including while Codico works. Enter sends the message, and Codico reads it at its next step (if the turn ends first, it runs as the next request). `!command` runs at once and Codico sees its output; `/commands` run when the turn ends. Esc, or Ctrl+C on an empty box, stops the turn (Ctrl+C first clears what you typed). If an approval comes up, it takes the keyboard and your draft comes back afterwards.
 
 When a task needs more than its step budget (50 model requests per turn by default; `--max-steps`, or `codico config set maxSteps`), Codico asks **"Keep going?"**: Enter continues where it stopped, Esc stops.

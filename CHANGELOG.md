@@ -6,10 +6,21 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
+- Standalone CLI, a complete terminal experience:
+  - **Multi-line messages.** The input box grows as you type (long lines wrap instead of scrolling sideways). Ctrl+J, Alt+Enter or a backslash before Enter adds a new line; ↑↓ move between lines before they browse history. Pasted text stays one message, with bracketed paste where the terminal supports it and burst detection where it does not.
+  - **Live suggestions.** Typing `/` lists the matching commands and project skills under the box, `@` the matching agents and files; ↑↓ choose, Tab or Enter take one, Esc hides them.
+  - **A status line** with the mode and the keys that apply on the left; context-window use (from the model's real prompt size), the model and the git branch on the right, dropping the least useful parts when the line is short.
+  - **File changes as diffs** in the transcript (`Updated app.js · +1 −1` and the changed lines); not repeated when an approval card has just shown them.
+  - **Tables** in answers are drawn as aligned grids that fit the terminal; long lines in code blocks wrap inside the block.
+  - **The terminal itself:** the tab title says what Codico is doing, Windows Terminal shows progress on the tab, and `codico config set notify true` rings the bell when a long task ends or an approval waits.
+  - **Shortcuts:** `?` lists them; Ctrl+O shows full tool output, Ctrl+L clears the screen, Ctrl+D quits, Esc stops a turn. `/resume` with no argument offers the earlier conversations of the folder by what was asked in them.
+
 - Standalone CLI: an input box pinned to the bottom of the terminal, as in Claude Code, with the spinner above it and the mode and keys below. You can type at any time, including while Codico works: Enter sends the message, which Codico reads at its next step (if the turn ends first, it runs next); `!command` runs at once and Codico sees its output; `/commands` run when the turn ends; Esc (or Ctrl+C on an empty box) stops the turn. It uses a terminal scroll region, so output scrolls above the box without redrawing it. `CODICO_DEBUG_KEYS=1` logs key events (never typed text) to `~/.codico/keys.log` for terminals where input misbehaves.
 
 ### Fixed
 
+- Standalone CLI: a key typed soon after Esc was read as Alt+key (Node waits 500ms for an escape sequence); Esc now settles after 50ms, which also makes Esc-to-stop prompt.
+- Standalone CLI: results of tools run together appeared under the wrong tool line; a result that arrives out of order now names its tool. A file search that found nothing said "1 match".
 - Standalone CLI: the TypeScript check (`get_diagnostics`) was offered in projects without TypeScript and showed a red "Project-local TypeScript compiler not found"; it is only offered where the project has its own compiler.
 
 - The README and the CLI guide gave the npm package as `codico`, a name npm refuses because it is too close to `codecov`. The package is `codico_cli`; the command it installs is still `codico`.
