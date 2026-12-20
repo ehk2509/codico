@@ -1,9 +1,9 @@
-# @codico/cli
+# codico
 
 Standalone, cross-platform Codico coding agent for Node.js 20+. Works on Windows, Linux, and macOS without VS Code.
 
 ```sh
-npm install -g @codico/cli
+npm install -g codico
 codico                                   # interactive terminal in the current folder
 codico agent "Review this project"       # one-shot task
 codico doctor                            # check your setup
@@ -13,7 +13,7 @@ codico doctor                            # check your setup
 
 ```
 ╭───────────────────────────────────────────────────────────────────────╮
-│ ✻ Codico v0.9.2                                                       │
+│ ✻ Codico v0.11.0                                                      │
 │                                                                       │
 │   model  qwen3:14b  (on this computer)                                │
 │   mode   Agent — edits files and runs commands, asks before each one  │
@@ -38,9 +38,7 @@ The module exports `add` and `subtract` …
 - `codico config set model ollama/qwen3:14b` stores defaults in `~/.codico/config.json` (user-level only, so a cloned repository cannot redirect your model or endpoint).
 - Colors follow `NO_COLOR` / `FORCE_COLOR`; piped output stays plain.
 
-See the [standalone CLI guide](../../STANDALONE-CLI.md) for models, modes, commands and security.
-
-**Note:** This repository version is not published automatically. Verify the npm package name and availability before publishing.
+See the [standalone CLI guide](https://github.com/ehk2509/codico/blob/main/STANDALONE-CLI.md) for models, modes, commands and security.
 
 Run `codico --help` for all flags. In Ask and Plan, Codico cannot change files or run commands; in Agent every change needs approval; Auto and `--yes` skip approvals, so use them only in folders and environments you trust. MCP subprocesses and browser automation are separately opt-in.
 
@@ -49,7 +47,7 @@ Project instructions: `AGENTS.md`, `.codico/instructions.md`. Custom agents and 
 ## Node.js API
 
 ```js
-const { createCodicoAgent } = require('@codico/cli');
+const { createCodicoAgent } = require('codico');
 const agent = createCodicoAgent({ cwd: process.cwd(), model: 'ollama/qwen2.5-coder:7b' });
 const answer = await agent.run('Review the current project');
 console.log(answer);

@@ -5,10 +5,16 @@ Codico's native CLI runs directly in **Node.js 20+**; it does **not** start VS C
 ## Install and start
 
 ```sh
+npm install -g codico   # Node.js 20 or later
+codico                  # opens the interactive terminal in the current folder
+```
+
+To run it from a clone of this repository instead:
+
+```sh
 npm ci
 npm run compile
 npm link          # makes the `codico` command available
-codico            # opens the interactive terminal in the current folder
 ```
 
 On Windows PowerShell with script execution disabled (the default), `codico` may fail with "running scripts is disabled": delete `%APPDATA%\npm\codico.ps1` so PowerShell uses `codico.cmd` instead, or run `node bin/codico.js` directly.
@@ -154,7 +160,7 @@ approval-gated MCP servers (`--allow-mcp`), approval-gated external web fetch an
 Playwright browser tools (`--allow-browser`), project memory (`remember`), read-only delegated subagents,
 lexical symbol search, local TypeScript diagnostics, and authenticated Claude Code / Codex provider modes.
 
-The npm-packaged `@codico/cli` under `packages/cli` provides an independent `codico` executable and Node.js SDK.
+The npm package `codico` (source in `packages/cli`) provides an independent `codico` executable and Node.js SDK.
 Build a local tarball with `npm run package:cli`; publishing to the npm registry requires a separate release.
 The packaged CLI also accepts `codico run` as a standalone one-shot alias; the repository's original
 `codico run` and `codico automate` remain editor-backed for backward compatibility.

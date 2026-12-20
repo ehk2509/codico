@@ -8,6 +8,6 @@ try {
     process.exitCode = 1;
   });
 } catch (error) {
-  process.stderr.write('codico: missing standalone bundle. Reinstall @codico/cli.\n' + error + '\n');
+  process.stderr.write('codico: missing standalone bundle. Reinstall it: npm install -g codico.\n' + error + '\n');
   process.exitCode = 1;
 }
