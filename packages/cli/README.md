@@ -33,6 +33,8 @@ The module exports `add` and `subtract` …
 - Answers stream with Markdown rendering; each tool call is one line (`--verbose` or `/verbose` for full output).
 - `@path` attaches a file (`@path:10-40` for a range); Tab completes paths, `/commands` and `@agents`; `/` opens the command menu.
 - `!command` runs a shell command yourself; its output is shared with Codico.
+- Multi-line messages (Ctrl+J, or paste: pasted text stays one message); live `/` command and `@` file suggestions under the box; `?` lists every shortcut.
+- A status line with the mode, context-window use, the model and the git branch; file changes shown as diffs; tables as aligned grids.
 - An input box pinned to the bottom, as in Claude Code: type at any time, even while Codico works (Enter sends the message, read at its next step; `!command` runs at once; Esc stops the turn).
 - Ctrl+C interrupts the turn; twice at the prompt (or `exit`) quits. Prompt history persists across sessions.
 - `/status`, `/cost`, `/diff`, `/compact`, `/init`, `/sessions`, `/resume`; `codico -c` continues the last session.

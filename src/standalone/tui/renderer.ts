@@ -1,5 +1,5 @@
 /** Renders standalone agent events as a modern terminal transcript. */
-import type { StandaloneEvent } from '../agent';
+import type { FileDiff, StandaloneEvent } from '../agent';
 import { Paint, SYMBOLS, sanitize, truncate, terminalWidth } from './ansi';
 
 /** Spinner labels for the agent's own steps, sent as thinking events. */
@@ -135,6 +135,8 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
             return { summary: m ? `Read ${Number(m[2]) - Number(m[1]) + 1} lines` + (m[3] !== m[2] || m[1] !== '1' ? ` (${m[1]}-${m[2]} of ${m[3]})` : '') : 'Read file', preview: [] };
         }
         case 'list_directory': case 'find_files': {
+            // "No files found" is a sentence, not a match.
+            if (/^(No files found|No matches|Empty directory)/i.test(lines[0].trim())) { return { summary: tool === 'find_files' ? 'No matches' : 'Empty', preview: [] }; }
             const n = lines.filter(l => l.trim()).length;
             return { summary: `${n} ${tool === 'find_files' ? 'match' + (n === 1 ? '' : 'es') : 'entr' + (n === 1 ? 'y' : 'ies')}`, preview: [] };
         }
@@ -178,7 +180,11 @@ export class TranscriptRenderer {
     private thought = '';
     /** Argument of the running tool call, to name the file in a short result. */
     private toolArg = '';
+    /** The last tool call started: a result for another one (tools run together) names its tool. */
+    private lastStarted: string | undefined;
     private verification?: 'passed' | 'failed' | 'unverified';
+    /** The next file change was just shown on an approval card: its result line skips the diff. */
+    diffShown = false;
     turn: TurnStats = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
     readonly totals = { promptTokens: 0, completionTokens: 0, turns: 0 };
 
@@ -304,6 +310,7 @@ export class TranscriptRenderer {
                 this.turn.tools++;
                 const arg = sanitize(event.text ?? '').replace(/\s+/g, ' ').trim();
                 this.toolArg = arg;
+                this.lastStarted = event.callId;
                 const label = p.bold(toolLabel(event.tool ?? 'tool'));
                 const width = terminalWidth(this.err);
                 this.err.write(`${p.accent(SYMBOLS.dot)} ${label}${arg ? p.gray('(') + truncate(arg, width - 20) + p.gray(')') : ''}\n`);
@@ -322,13 +329,20 @@ export class TranscriptRenderer {
                     break;
                 }
                 const ok = event.ok !== false;
+                if (ok && event.diff) {
+                    this.showDiff(event.diff, event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg);
+                    this.spinner.start('Thinking');
+                    break;
+                }
                 const { summary, preview, quiet } = summarizeResult(event.tool ?? '', event.text ?? '', ok);
                 // A missing or skipped file is part of exploring: shown calmly and not counted as a failure.
                 if (!ok && !quiet) { this.turn.failed++; }
                 const denied = /^Denied:/.test(event.text ?? '');
                 const color = ok || quiet ? p.gray : denied ? p.yellow : p.red;
                 const argument = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
-                const shown = summary === 'Not found' && argument ? `Not found: ${argument}` : summary;
+                const notFound = summary === 'Not found' && argument ? `Not found: ${argument}` : summary;
+                const shown = event.callId && this.lastStarted && event.callId !== this.lastStarted
+                    ? `${toolLabel(event.tool ?? 'tool')}${argument ? `(${truncate(argument, 40)})` : ''}: ${notFound}` : notFound;
                 this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 8))}\n`);
                 const extra = this.verbose ? sanitize(event.text ?? '').split('\n').slice(0, 40) : preview;
                 for (const line of extra) { this.err.write('     ' + p.gray(truncate(line, terminalWidth(this.err) - 8)) + '\n'); }
@@ -341,6 +355,26 @@ export class TranscriptRenderer {
                 this.spinner.detail = `${SYMBOLS.arrow} ${formatTokens(this.turn.promptTokens + this.turn.completionTokens)} tokens`;
                 break;
         }
+    }
+
+    /** A file change: counts on the result line, then the first changed lines (all of them in verbose mode). */
+    private showDiff(diff: FileDiff, file: string): void {
+        const p = this.paint;
+        const width = terminalWidth(this.err);
+        const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
+        const summary = diff.created ? `Created ${file} ${p.gray('·')} ${p.green(plural(diff.added, 'line'))}`
+            : !diff.added && !diff.removed ? `No changes to ${file}`
+            : `Updated ${file} ${p.gray('·')} ${p.green('+' + diff.added)} ${p.red('−' + diff.removed)}`;
+        this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray(summary)}\n`);
+        // The approval card has just shown this diff in full.
+        if (this.diffShown) { this.diffShown = false; return; }
+        const lines = diff.text ? sanitize(diff.text).split('\n') : [];
+        const limit = this.verbose ? 80 : diff.created ? 6 : 10;
+        for (const line of lines.slice(0, limit)) {
+            const color = line.startsWith('@@') ? p.cyan : line.startsWith('+') ? p.green : line.startsWith('-') ? p.red : p.gray;
+            this.err.write('     ' + color(truncate(line, width - 8)) + '\n');
+        }
+        if (lines.length > limit) { this.err.write('     ' + p.gray(`… ${plural(lines.length - limit, 'more line')} · ctrl+o for full output`) + '\n'); }
     }
 
     endTurn(outcome: 'done' | 'stopped' | 'failed', message?: string, hint?: string): void {

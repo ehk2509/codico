@@ -19,12 +19,14 @@ import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, 
 import { CUSTOM_MODEL, friendlyError, modelChoices, modelProblem } from './models';
 import { select, SelectOptions } from './tui/select';
 import { Footer } from './tui/footer';
+import { KeyRouter, EditableLine, moveVertical } from './tui/keys';
+import { suggest, applySuggestion, Suggestions, SuggestionSources } from './tui/suggest';
 import { isUserRequest, userRequestText } from '../historyCompaction';
 import { MAX_STEER_CHARS } from '../steering';
 import { cliVersion, formatDoctor, runDoctor } from './doctor';
 import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, terminalWidth, truncate } from './tui/ansi';
 import { TranscriptRenderer, colorDiff, formatTokens } from './tui/renderer';
-import { MutableOutput, FileIndex, appendHistory, attachMentions, completer, loadHistory } from './tui/input';
+import { MutableOutput, FileIndex, appendHistory, attachMentions, loadHistory } from './tui/input';
 
 export const HELP = [
 'Codico CLI — Windows, macOS, Linux (Node.js 20+, no VS Code required)',
@@ -253,12 +255,22 @@ function chatHelp(p:Paint):string{
         p.bold('Just type what you want done, in plain words:'),
         p.gray('  "add tests for utils.ts"   "why does the build fail?"   "explain src/app.ts"'),
         '',
-        p.bold('Shortcuts'),
-        `  ${p.accent('@file'.padEnd(12))}attach a file (Tab completes the path)`,
+        p.bold('Typing'),
+        `  ${p.accent('/'.padEnd(12))}commands, suggested as you type (↑↓ choose, tab or enter take one)`,
+        `  ${p.accent('@file'.padEnd(12))}attach a file, suggested as you type`,
         `  ${p.accent('!command'.padEnd(12))}run a command yourself; Codico sees the output`,
+        `  ${p.accent('ctrl+j'.padEnd(12))}new line in the message (also \\ then enter); pasted text stays one message`,
+        `  ${p.accent('?'.padEnd(12))}shortcuts, in the empty box`,
+        '',
+        p.bold('While Codico works'),
+        `  ${p.accent('enter'.padEnd(12))}send a message: Codico reads it at its next step`,
+        `  ${p.accent('esc'.padEnd(12))}stop it (ctrl+c too, once the box is empty)`,
+        `  ${p.accent('ctrl+o'.padEnd(12))}full tool output on or off`,
+        '',
+        p.bold('Anywhere'),
         `  ${p.accent('shift+tab'.padEnd(12))}switch mode: Ask → Plan → Agent → Auto`,
-        `  ${p.accent('ctrl+c'.padEnd(12))}stop Codico · press twice at the prompt to quit`,
-        `  ${p.accent('/'.padEnd(12))}open the command menu`,
+        `  ${p.accent('ctrl+l'.padEnd(12))}clear the screen`,
+        `  ${p.accent('ctrl+d'.padEnd(12))}quit (or ctrl+c twice in the empty box)`,
         '',
         p.bold('Commands'),
         ...COMMAND_INFO.map(c=>`  ${p.accent(c.name.padEnd(width))}${c.description}`),
@@ -272,6 +284,43 @@ const INIT_PROMPT=`Analyze this repository and create (or improve, if it exists)
 Inspect the real files first: package manifests, build/test scripts, folder layout, lint/format config and existing docs.
 AGENTS.md should be concise (under ~80 lines) and cover: what the project is, how to build, test and lint (exact commands),
 the code layout, conventions that are not obvious from the code, and pitfalls. Do not invent commands you have not seen.`;
+
+/** The checked-out branch of the git repository holding cwd ('' outside one); read from .git/HEAD. */
+export function gitBranch(cwd:string):string{
+    try{
+        let dir=path.resolve(cwd);
+        for(let depth=0;depth<40;depth++){
+            const dotGit=path.join(dir,'.git');
+            if(fs.existsSync(dotGit)){
+                let gitDir=dotGit;
+                if(fs.statSync(dotGit).isFile()){
+                    const pointer=/^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit,'utf8'));
+                    if(!pointer){return '';}
+                    gitDir=path.resolve(dir,pointer[1].trim());
+                }
+                const head=fs.readFileSync(path.join(gitDir,'HEAD'),'utf8').trim();
+                const ref=/^ref:\s*refs\/heads\/(.+)$/.exec(head);
+                return ref?ref[1]:head.slice(0,7);
+            }
+            const parent=path.dirname(dir);
+            if(parent===dir){break;}
+            dir=parent;
+        }
+    }catch{/* not a repository, or unreadable */}
+    return '';
+}
+
+/** A model ID short enough for the status line. */
+export function shortModel(model:string):string{
+    const name=model.replace(/^ollama\//,'').replace(/^direct:[^/]+\//,'').replace(/^claude-code\//,'claude ').replace(/^chatgpt\//,'chatgpt ');
+    return name.length>28?name.slice(0,27)+'…':name;
+}
+
+/** "5 min ago", "3 h ago", "2 d ago". */
+function timeAgo(iso:string):string{
+    const age=Date.now()-Date.parse(iso);
+    return age<3600_000?`${Math.max(1,Math.round(age/60_000))} min ago`:age<86400_000?`${Math.round(age/3600_000)} h ago`:`${Math.round(age/86400_000)} d ago`;
+}
 
 function tildify(dir:string):string{
     const home=os.homedir();
@@ -290,7 +339,7 @@ function banner(p:Paint, version:string, model:string, permissions:ChatMode, cwd
     const width=Math.min(terminalWidth(stdout)-2,Math.max(displayWidth(title),...body.map(displayWidth))+3);
     const line=(text:string)=>p.gray('│ ')+truncate(text,width-3)+' '.repeat(Math.max(0,width-3-displayWidth(truncate(text,width-3))))+p.gray('│');
     return [p.gray('╭'+'─'.repeat(width-2)+'╮'),line(title),line(''),...body.map(line),p.gray('╰'+'─'.repeat(width-2)+'╯'),
-        `  Type what you want done. ${p.accent('/')} ${p.gray('commands ·')} ${p.accent('@')} ${p.gray('attach a file ·')} ${p.accent('shift+tab')} ${p.gray('switch mode ·')} ${p.accent('/help')}`,''].join('\n')+'\n';
+        `  Type what you want done. ${p.accent('/')} ${p.gray('commands ·')} ${p.accent('@')} ${p.gray('files ·')} ${p.accent('shift+tab')} ${p.gray('mode ·')} ${p.accent('?')} ${p.gray('shortcuts')}`,''].join('\n')+'\n';
 }
 
 function configCommand(opts:CliOptions,p:Paint):number{
@@ -364,20 +413,19 @@ export async function main(argv:string[]):Promise<number> {
     const terminal=readline.createInterface({
         input:stdin,output:output as unknown as NodeJS.WritableStream,terminal:!!stdin.isTTY&&interactive,
         history:interactive?loadHistory():[],historySize:500,removeHistoryDuplicates:true,
-        completer:interactive?((line:string)=>{
-            const result=completer({
-                commands:[...CHAT_COMMANDS,...(project?.extensions.skills.map(s=>'/'+s.name)??[])],
-                agents:()=>project?.extensions.agents.map(a=>a.name)??[],
-                files:files.current!,
-            })(line);
-            // Several matches: listed in the footer's status line until the next key.
-            completions=result[0].length>1?result[0]:[];
-            return result;
-        }):undefined,
+        // An Esc is taken as Esc after 50ms, not readline's 500ms: otherwise a key typed soon after it
+        // reads as Alt+key, and Esc-to-stop feels slow. Arrow keys arrive in one piece, well within that.
+        escapeCodeTimeout:50,
     });
+    // Keys reach the CLI first (new lines, pasted text, suggestions, shortcuts); readline does the rest.
+    // Created before any other key listener, so it is the only path keys take to readline.
+    const editable=terminal as unknown as EditableLine;
+    const keys=interactive&&stdin.isTTY?new KeyRouter(stdin,editable,()=>footer.render()):undefined;
     const renderer=new TranscriptRenderer(stdout,stderr,pe,toolNames,opts.verbose);
     const sessionAllow=new Set<'write'|'command'>();
     let running:AbortController|undefined;
+    /** Prompt size of the last model request, for the context-use figure in the status line. */
+    let lastPromptTokens=0;
     let shell:ChildProcess|undefined;
     let idlePrompt:AbortController|undefined;
     let lastInterrupt=0;
@@ -385,17 +433,32 @@ export async function main(argv:string[]):Promise<number> {
 
     // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
     let approving=false;
-    /** Tab matches to show in the status line (readline's own list is not drawn while the footer is on). */
-    let completions:string[]=[];
     const footer=new Footer(stdout,stderr,p,()=>({line:terminal.line,cursor:terminal.cursor}));
+    // The terminal's own surfaces: the tab title, and the progress indicator Windows Terminal shows on the tab.
+    const supportsProgress=!!(process.env.WT_SESSION||process.env.ConEmuANSI||process.env.TERM_PROGRAM==='ghostty');
+    const terminalTitle=(title:string):void=>{if(interactive&&stdout.isTTY){footer.control(`\x1b]0;${title.replace(/[\x00-\x1f\x7f]/g,'')}\x07`);}};
+    const terminalProgress=(state:'off'|'busy'|'error'|'waiting'):void=>{
+        if(!interactive||!stdout.isTTY||!supportsProgress){return;}
+        footer.control(`\x1b]9;4;${{off:0,busy:3,error:2,waiting:4}[state]};0\x07`);
+    };
+    /** The terminal bell, when the user asked for it (codico config set notify true). */
+    const notifyEnabled=!!config.notify;
+    /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
+    const releaseTerminal=():void=>{
+        if(interactive&&stdout.isTTY){footer.control('\x1b[?2004l');terminalProgress('off');}
+        footer.detach();
+    };
+    const notify=():void=>{if(interactive&&stdout.isTTY&&notifyEnabled){footer.control('\x07');}};
 
     const approve=async(kind:'write'|'command',description:string):Promise<boolean>=>{
         if(opts.yes||opts.auto||sessionAllow.has(kind)){return true;}
         if(!stdin.isTTY){return false;}
-        // An approval takes the keyboard: a message being typed is put aside and given back after.
-        const draft=terminal.line;
+        // An approval takes the keyboard (the key router keeps its keys out of the box; a draft stays put).
         approving=true;
         footer.render();
+        terminalProgress('waiting');
+        terminalTitle(`Codico · approval needed · ${path.basename(opts.cwd)}`);
+        notify();
         const spinning=renderer.spinner.active;
         renderer.spinner.stop();
         const [head,...rest]=sanitize(description.slice(0,8000)).split('\n');
@@ -426,15 +489,16 @@ export async function main(argv:string[]):Promise<number> {
             stdin.on('keypress',onKey);
             signal?.addEventListener('abort',onAbort,{once:true});
         });
-        // readline saw the same key; drop it from the input line while output is still muted.
-        clearLine();
-        if(draft){terminal.write(draft);}
         approving=false;
         footer.render();
         output.muted=wasMuted;
+        if(running){terminalProgress('busy');terminalTitle(`Codico · working · ${path.basename(opts.cwd)}`);}
         const allowed=answer!=='n';
         if(answer==='a'){sessionAllow.add(kind);}
-        stderr.write(allowed?e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${kind==='write'?'edits':'commands'} auto-approved for this session`:''}\n`):e.yellow('  denied\n'));
+        // The card has just shown this change: its result line need not show the diff again.
+        if(allowed&&kind==='write'&&rest.length){renderer.diffShown=true;}
+        stderr.write(allowed?e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${kind==='write'?'edits':'commands'} auto-approved for this session`:''}\n`)
+            :e.yellow('  denied')+e.gray(' · to tell Codico what to do instead, type it in the box and press enter')+'\n');
         if(spinning&&running&&!running.signal.aborted){renderer.spinner.start('Running');}
         return allowed;
     };
@@ -448,8 +512,8 @@ export async function main(argv:string[]):Promise<number> {
         // The menu redraws itself with cursor movement, so the pinned input box steps aside.
         footer.suspend();
         try{return await select(stdin,stdout,p,options);}
-        // readline saw the same keys; clear its line while output is still muted, so nothing is redrawn.
-        finally{clearLine();output.muted=wasMuted;modal=false;footer.resume();}
+        // Without the key router (no TTY input) readline saw the same keys: clear its line.
+        finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
     };
 
     terminal.on('SIGINT',()=>{
@@ -475,6 +539,10 @@ export async function main(argv:string[]):Promise<number> {
     let mcp:StdioMcp|undefined;
     let session:SavedSession|undefined;
     let agent:StandaloneAgent|undefined;
+    // Shown in the status line: the model's context window, and the git branch of the folder.
+    let contextWindowTokens:number|undefined;
+    const refreshContextWindow=():void=>{void agent?.contextWindow().then(w=>{contextWindowTokens=w;footer.render();},()=>undefined);};
+    let branch=interactive?gitBranch(opts.cwd):'';
     const plainEvent=(e:StandaloneEvent):void=>{
         if(opts.json){if(e.type!=='delta'){stdout.write(JSON.stringify(e)+'\n');}return;}
         if(e.type==='text'){stdout.write('\n'+(e.text??'')+'\n');}
@@ -483,7 +551,12 @@ export async function main(argv:string[]):Promise<number> {
         else if(e.type==='toolResult'&&!e.ok){stderr.write('  ! '+e.tool+': '+(e.text??'').slice(0,300)+'\n');}
     };
     // The agent's own step-limit note is replaced by the friendly failure line.
-    const event=rich?(e:StandaloneEvent)=>{if(e.type==='text'&&/^Stopped after \d+ model requests/.test(e.text??'')){return;}renderer.handle(e);}:plainEvent;
+    const event=rich?(e:StandaloneEvent)=>{
+        if(e.type==='usage'&&e.promptTokens){lastPromptTokens=e.promptTokens;}
+        if(e.type==='compacted'&&e.ok&&e.completionTokens){lastPromptTokens=e.completionTokens;}
+        if(e.type==='text'&&/^Stopped after \d+ model requests/.test(e.text??'')){return;}
+        renderer.handle(e);
+    }:plainEvent;
     try{
         const store=opts.noSession?undefined:new SessionStore(opts.cwd);
         let resumed=false;
@@ -550,6 +623,8 @@ export async function main(argv:string[]):Promise<number> {
             process.on('SIGINT',stop);
             if(interactive){output.muted=true;}
             if(rich){renderer.beginTurn();}
+            const started=Date.now();
+            if(interactive){terminalProgress('busy');terminalTitle(`Codico · working · ${path.basename(opts.cwd)}`);refreshContextWindow();}
             let outcome:'done'|'stopped'|'failed'='done';
             let message:string|undefined;
             let hint:string|undefined;
@@ -595,6 +670,14 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 persist();
                 if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint);}
+                if(interactive){
+                    terminalProgress('off');
+                    terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
+                    branch=gitBranch(opts.cwd);
+                    // Long tasks ring the bell when they end (codico config set notify true).
+                    if(Date.now()-started>15_000){notify();}
+                    footer.render();
+                }
             }
             return outcome==='done';
         };
@@ -610,9 +693,14 @@ export async function main(argv:string[]):Promise<number> {
             idlePrompt=new AbortController();
             footer.setPrompt(promptText);
             try{
-                const answer=await terminal.question(promptText,{signal:idlePrompt.signal});
-                // The box is drawn by the footer, so the sent line is written into the transcript here.
-                if(footer.active){footer.above(promptText+answer+'\n');}
+                const pending=terminal.question(promptText,{signal:idlePrompt.signal});
+                // readline starts the cursor at the beginning of text typed ahead; it belongs at the end.
+                editable.cursor=terminal.line.length;
+                footer.render();
+                // readline hands line breaks back as \r.
+                const answer=(await pending).replace(/\r/g,'\n');
+                // The box is drawn by the footer, so the sent message is written into the transcript here.
+                if(footer.active){footer.above(promptText+answer.split('\n').join('\n'+' '.repeat(displayWidth(promptText)))+'\n');}
                 return answer;
             }
             catch{return undefined;}
@@ -704,12 +792,6 @@ export async function main(argv:string[]):Promise<number> {
         stdout.write(banner(p,version,opts.model,modeOf(opts),opts.cwd,session?.id,resumed));
         if(resumed&&session){stdout.write(p.gray(`  ${session.history.filter(m=>m.role==='user').length} earlier messages restored`)+'\n\n');}
 
-        // Shift+Tab cycles what Codico may do, while the prompt is waiting.
-        stdin.on('keypress',(_text:string|undefined,key:{name?:string;shift?:boolean}|undefined)=>{
-            if(!idlePrompt||running||modal||key?.name!=='tab'||!key.shift){return;}
-            applyMode(MODE_ORDER[(MODE_ORDER.indexOf(modeOf(opts))+1)%MODE_ORDER.length]);
-            footer.setPrompt(promptLabel());
-        });
 
         /** After a failed turn: offer another model when the model is the problem, more steps when they ran out. */
         const recover=async(ok:boolean):Promise<boolean>=>{
@@ -824,31 +906,167 @@ export async function main(argv:string[]):Promise<number> {
             stderr.write(pe.gray(`  key log on: ${log}`)+'\n');
         }
 
-        // The pinned input box: the spinner draws above it, the status line below it says the mode and keys.
-        renderer.spinner.hint='ctrl+c to stop';
+        // ── The pinned input box ───────────────────────────────────────────────────────────────────────
+        // The spinner draws above it. Below it: the status line (mode and keys on the left; model, context
+        // use and git branch on the right), or a panel of suggestions or shortcuts in its place.
+        renderer.spinner.hint='esc to interrupt';
         renderer.spinner.sink=line=>footer.setActivity(line);
+        let shortcutsOpen=false;
+        let flash='';
+        let flashTimer:NodeJS.Timeout|undefined;
+        /** A short notice in the status line (e.g. "full tool output on"). */
+        const showFlash=(text:string):void=>{
+            flash=text;footer.render();
+            if(flashTimer){clearTimeout(flashTimer);}
+            flashTimer=setTimeout(()=>{flash='';footer.render();},2500);
+            flashTimer.unref?.();
+        };
+        const contextUse=():string=>{
+            if(!lastPromptTokens){return '';}
+            if(!contextWindowTokens){return p.gray(`${formatTokens(lastPromptTokens)} context`);}
+            const percent=Math.min(100,Math.round(100*lastPromptTokens/contextWindowTokens));
+            return (percent>=80?p.red:percent>=60?p.yellow:p.gray)(`context ${percent}%`);
+        };
+
+        // Suggestions for the token at the cursor: slash commands, project skills, @agents and @files.
+        const suggestionSources=():SuggestionSources=>({
+            commands:[...COMMAND_INFO,...(project?.extensions.skills??[]).map(s=>({name:'/'+s.name,description:'project skill'}))],
+            agents:(project?.extensions.agents??[]).map(a=>a.name),
+            files:(fragment,limit)=>files.current?.match(fragment,limit)??[],
+        });
+        let suggestionIndex=0;
+        let suggestionKey='';
+        /** Esc hides the suggestions until the line changes. */
+        let dismissedFor:string|undefined;
+        const currentSuggestions=():Suggestions|undefined=>{
+            if(!footer.active||modal||approving||shortcutsOpen){return undefined;}
+            const line=terminal.line;
+            if(dismissedFor!==undefined){
+                if(dismissedFor===line){return undefined;}
+                dismissedFor=undefined;
+            }
+            const found=suggest(line,terminal.cursor,suggestionSources());
+            if(!found){return undefined;}
+            const key=`${found.kind}:${line.slice(found.start,terminal.cursor)}`;
+            if(key!==suggestionKey){suggestionKey=key;suggestionIndex=0;}
+            suggestionIndex=Math.min(suggestionIndex,found.items.length-1);
+            return found;
+        };
+        const SHORTCUTS:[string,string][]=[
+            ['enter','send'],['ctrl+j','new line (or \\ then enter)'],
+            ['/','commands'],['@','attach a file'],
+            ['!','run a shell command'],['shift+tab','switch mode'],
+            ['esc','stop Codico'],['ctrl+c','clear the box, stop, quit'],
+            ['ctrl+o','full tool output on/off'],['ctrl+l','clear the screen'],
+            ['↑ ↓','history, lines of a message'],['ctrl+d','quit'],
+        ];
+        const padTo=(text:string,width:number):string=>text+' '.repeat(Math.max(0,width-displayWidth(text)));
+        footer.panel=():string[]=>{
+            if(shortcutsOpen){
+                const half=Math.ceil(SHORTCUTS.length/2);
+                const cell=([key,what]:[string,string]):string=>p.accent(padTo(key,11))+p.gray(padTo(what,30));
+                return Array.from({length:half},(_,i)=>'  '+cell(SHORTCUTS[i])+(SHORTCUTS[i+half]?cell(SHORTCUTS[i+half]):''));
+            }
+            const found=currentSuggestions();
+            if(!found){return [];}
+            const labelWidth=Math.min(32,Math.max(...found.items.map(item=>displayWidth(item.label))));
+            return found.items.map((item,i)=>{
+                const selected=i===suggestionIndex;
+                const label=padTo(truncate(item.label,labelWidth),labelWidth);
+                return `${selected?p.accent(SYMBOLS.prompt):' '} ${selected?p.bold(p.accent(label)):label}  ${p.gray(item.hint??'')}`;
+            });
+        };
         footer.status=():string=>{
             const mode=modeOf(opts);
             const tag=mode==='auto'?p.yellow('⏵⏵ auto mode'):mode==='plan'?p.cyan('⏸ plan mode'):p.gray(MODE_TAG[mode]+' mode');
-            if(completions.length){return `  ${p.gray(completions.slice(0,12).join('  '))}`;}
-            const keys=approving?'enter approve · esc deny · a approve for the session'
-                :running?'enter sends a message to Codico · !cmd runs now · esc stops'
-                :'shift+tab to switch mode · / commands · @ files';
-            return `  ${tag} ${p.gray('· '+keys)}`;
+            if(flash){return `  ${tag} ${p.gray('·')} ${flash}`;}
+            const hint=approving?'enter approve · esc deny · a approve for the session'
+                :running?'enter sends a message · esc stops'
+                :'? for shortcuts · shift+tab to switch mode';
+            return `  ${tag} ${p.gray('· '+hint)}`;
         };
-        stdin.on('keypress',(_text:string|undefined,key:{name?:string;ctrl?:boolean;meta?:boolean}|undefined)=>{
-            // readline has already applied the key to its line: redraw the box from it.
-            if(key?.name!=='tab'){completions=[];}
-            if(running&&!modal&&!approving&&key?.name==='escape'&&!terminal.line){renderer.spinner.stop();running.abort();}
+        footer.statusRight=(room:number):string=>{
+            // Most useful first; the least useful parts go when the line is short of room.
+            const parts:{text:string;keep:number}[]=[];
+            if(queuedInputs.length){parts.push({text:p.yellow(`${queuedInputs.length} queued`),keep:0});}
+            const context=contextUse();
+            if(context){parts.push({text:context,keep:1});}
+            parts.push({text:p.gray(shortModel(opts.model)),keep:2});
+            if(branch){parts.push({text:p.gray('git:'+branch),keep:3});}
+            for(;;){
+                const text=parts.map(part=>part.text).join(p.gray(' · '))+' ';
+                if(displayWidth(text)<=room||parts.length<=1){return displayWidth(text)<=room?text:'';}
+                parts.splice(parts.reduce((worst,part,i)=>part.keep>parts[worst].keep?i:worst,0),1);
+            }
+        };
+        footer.placeholder=():string=>running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
+
+        const cycleMode=():void=>{
+            applyMode(MODE_ORDER[(MODE_ORDER.indexOf(modeOf(opts))+1)%MODE_ORDER.length]);
+            footer.setPrompt(promptLabel());
+        };
+        keys?.use((text,key)=>{
+            // The menu or the approval card reads its own keys; none of them land in the box.
+            if(modal||approving){return true;}
+            // The shortcuts list closes on any key (Esc and ? only close it).
+            if(shortcutsOpen){
+                shortcutsOpen=false;footer.render();
+                if(key.name==='escape'||(text==='?'&&!terminal.line)){return true;}
+            }
+            // Suggestions take ↑↓ to choose, Tab or Enter to take one, Esc to hide them.
+            const found=currentSuggestions();
+            if(found&&!key.ctrl&&!key.meta){
+                const count=found.items.length;
+                if(key.name==='up'||key.name==='down'){
+                    suggestionIndex=(suggestionIndex+(key.name==='up'?-1:1)+count)%count;
+                    footer.render();return true;
+                }
+                if((key.name==='tab'&&!key.shift)||key.name==='return'){
+                    const choice=found.items[suggestionIndex];
+                    const next=applySuggestion(terminal.line,choice,found);
+                    editable.line=next.line;editable.cursor=next.cursor;
+                    // Enter on a command that needs nothing more sends it at once.
+                    if(key.name==='return'&&found.kind==='command'&&choice.submit){return false;}
+                    footer.render();return true;
+                }
+                if(key.name==='escape'){dismissedFor=terminal.line;footer.render();return true;}
+            }
+            if(key.name==='tab'){
+                if(key.shift&&idlePrompt&&!running){cycleMode();}
+                return true;   // completion is the live suggestion list
+            }
+            // A new line inside the message: Ctrl+J, Alt+Enter, or a backslash before Enter.
+            if(key.name==='enter'||(key.name==='return'&&key.meta)){keys!.insert('\n');return true;}
+            if(key.name==='return'&&terminal.cursor>0&&terminal.line[terminal.cursor-1]==='\\'){
+                editable.line=terminal.line.slice(0,terminal.cursor-1)+'\n'+terminal.line.slice(terminal.cursor);
+                footer.render();return true;
+            }
+            // ↑↓ move between the lines of a multi-line message before they browse history.
+            if((key.name==='up'||key.name==='down')&&!key.ctrl&&!key.meta&&moveVertical(editable,key.name==='up'?-1:1)){footer.render();return true;}
+            if(text==='?'&&!terminal.line&&!key.ctrl&&!key.meta){shortcutsOpen=true;footer.render();return true;}
+            if(key.ctrl&&key.name==='l'){footer.clearScreen();return true;}
+            if(key.ctrl&&key.name==='o'){
+                opts.verbose=!opts.verbose;renderer.verbose=opts.verbose;
+                showFlash(opts.verbose?'full tool output on (ctrl+o)':'full tool output off (ctrl+o)');
+                return true;
+            }
+            if(key.ctrl&&key.name==='d'){if(!terminal.line&&!running){idlePrompt?.abort();}return true;}
+            if(key.name==='escape'&&running&&!terminal.line){renderer.spinner.stop();running.abort();return true;}
+            return false;
+        });
+        stdin.on('keypress',()=>{
+            // History gives line breaks back as \r (readline stores them that way): show them as line breaks.
+            if(terminal.line.includes('\r')){editable.line=terminal.line.replace(/\r/g,'\n');}
+            // The key has been applied to the line: redraw the box from it.
             if(!modal){footer.render();}
         });
         // Enter while Codico works: a message joins the running turn, !command runs now, /command runs after.
-        terminal.on('line',(line:string)=>{
+        terminal.on('line',(raw:string)=>{
             if(!running||approving){return;}   // otherwise the prompt (or an approval) handles it
-            const text=line.trim();
+            const text=raw.replace(/\r/g,'\n').trim();
             if(!text){return;}
             appendHistory(text);
-            footer.above(`${p.accent('↳')} ${text}\n`);
+            footer.above(`${p.accent('↳')} ${text.split('\n').join('\n  ')}\n`);
             if(text.startsWith('!')){
                 const cmd=text.slice(1).trim();
                 if(cmd){void runShell(cmd,true);}
@@ -865,6 +1083,10 @@ export async function main(argv:string[]):Promise<number> {
         if(stdout.isTTY){
             output.forceMute=true;
             footer.attach();
+            // Bracketed paste: terminals that support it mark pasted text, so it stays one message.
+            footer.control('\x1b[?2004h');
+            terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
+            refreshContextWindow();
         }
 
         for(;;){
@@ -945,7 +1167,24 @@ export async function main(argv:string[]):Promise<number> {
             }
             if(command==='/resume'){
                 if(!store){stdout.write('  Sessions disabled\n');continue;}
-                const id=rest||'last';
+                let id=rest||'last';
+                if(!rest){
+                    // Choose from this folder's earlier conversations, by what was last asked in each.
+                    const recent=store.list().filter(s=>s.id!==session?.id).slice(0,12);
+                    if(!recent.length){stdout.write(p.gray('  No earlier conversations in this folder.')+'\n');continue;}
+                    const choices=recent.map(s=>{
+                        let label=s.id.slice(0,8);
+                        try{
+                            const asked=store.load(s.id).history.filter(m=>isUserRequest(m)&&
+                                !/^(\[|You are a task planner|The user approved the plan|Continue the task from where)/.test(userRequestText(m,200).trimStart()));
+                            if(asked.length){label=userRequestText(asked[asked.length-1],60).replace(/\s+/g,' ').trim();}
+                        }catch{/* an unreadable session keeps its id as label */}
+                        return {value:s.id,label,hint:`${timeAgo(s.updatedAt)} · ${shortModel(s.model)}`};
+                    });
+                    const chosen=await pick({title:'Which conversation?',choices,maxVisible:12});
+                    if(!chosen){continue;}
+                    id=chosen;
+                }
                 try{
                     persist();
                     const found=id==='last'?undefined:store.list().find(s=>s.id.startsWith(id));
@@ -1008,19 +1247,20 @@ export async function main(argv:string[]):Promise<number> {
             if(opts.plan){await planFlow(prompt);continue;}
             await recover(await run(prompt));
         }
-        footer.detach();
+        releaseTerminal();
         stdout.write(p.gray(session?`\n  Session saved · resume with: codico --continue\n`:'\n'));
         return 0;
     }catch(error){
         renderer.spinner.stop();
-        footer.detach();
+        releaseTerminal();
         const message=error instanceof Error?error.message:String(error);
         if(opts.json){stdout.write(JSON.stringify({type:'error',message})+'\n');}
         else if(!(error as {reported?:boolean}).reported){stderr.write('codico: '+message+'\n');}
         return 1;
     }finally{
         renderer.spinner.stop();
-        footer.detach();
+        releaseTerminal();
+        keys?.dispose();
         await mcp?.close();
         await browser?.close();
         terminal.close();
