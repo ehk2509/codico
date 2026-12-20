@@ -4,7 +4,9 @@
   var FINISH_REASON_LABELS = {
     length: '⚠ Response cut off — model reached its output token limit.',
     content_filter: '⚠ Response stopped by content filter.',
+    refusal: '⚠ The model declined this request. Rephrase it, or choose another model.',
     error: '⚠ Model returned an error and stopped early.',
+    model_context_window_exceeded: '⚠ Response cut off — the conversation filled the model\'s context window.',
   };
 
   function create(options) {

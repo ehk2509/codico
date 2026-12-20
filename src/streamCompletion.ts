@@ -50,6 +50,14 @@ export function normalizeFinishReason(reason: string): string {
 }
 
 /**
+ * True for a finish reason that ends a reply before the model finished it: the output limit, a filter,
+ * a refusal, a provider error or a full context window. A tool call it cut off is unfinished, not malformed.
+ */
+export function stoppedEarly(reason: string): boolean {
+    return ['length', 'content_filter', 'refusal', 'error', 'model_context_window_exceeded'].includes(normalizeFinishReason(reason));
+}
+
+/**
  * A closing offer ("If you meant X, let me know and I'll adjust it") or a statement that the work
  * is done: what it says the agent would do depends on the user, so it is not an unfinished step.
  */

@@ -389,3 +389,40 @@ test('each model request starts with the previous one, so the provider can serve
   assert.ok(reads[0].content.includes('value0 = 0'), 'the first read is sent as it was read');
   assert.match(reads[1].content, /^\[Same result as an earlier read_file call/, 'the unchanged re-read points to it');
 });
+
+test('a reply cut off at the output limit is continued, and none of its tool calls run', async t => {
+  const cwd = fixture(t);
+  const cut = { type: 'finish', reason: 'max_tokens' };
+  const { agent, seen, events } = scripted(cwd, [
+    [say('Writing it.'), write('half.js', 'module.exports = {'), cut],
+    [write('whole.js', 'module.exports = 1;'), say('')],
+    [say('Done.')],
+  ], { permissions: 'edits' }); // no commands: the turn ends without a verification step
+  assert.match(await agent.run('write the module', signal), /^Done\./);
+  assert.equal(fs.existsSync(path.join(cwd, 'half.js')), false, 'the cut reply\'s write did not run');
+  assert.equal(fs.readFileSync(path.join(cwd, 'whole.js'), 'utf8'), 'module.exports = 1;');
+  const note = seen[1].at(-1);
+  assert.equal(note.role, 'user');
+  assert.match(note.content, /cut off at the output limit, so none of its tool calls ran/);
+  assert.equal(seen[1].at(-2).content, 'Writing it.', 'what was said is kept');
+  assert.ok(events.some(e => e.type === 'thinking' && e.text === 'Continuing'));
+});
+
+test('three cut-off replies in a row stop the turn with a plain explanation', async t => {
+  const cwd = fixture(t);
+  const cut = [say('…'), { type: 'finish', reason: 'length' }];
+  const { agent } = scripted(cwd, [cut, cut, cut]);
+  await assert.rejects(agent.run('write a novel', signal), /output limit three times in a row/);
+});
+
+test('a reply the provider stopped with an error is not taken as the answer', async t => {
+  const cwd = fixture(t);
+  const { agent } = scripted(cwd, [[say('Half an answ'), { type: 'finish', reason: 'error' }]]);
+  await assert.rejects(agent.run('explain the parser', signal), /The provider stopped the reply with an error\. The task may be incomplete: try again\./);
+});
+
+test('a declined request says so, with its category', async t => {
+  const cwd = fixture(t);
+  const { agent } = scripted(cwd, [[{ type: 'finish', reason: 'refusal', detail: 'cyber' }]]);
+  await assert.rejects(agent.run('do something', signal), /The model declined this request \(cyber\)\. Rephrase it, or choose another model with \/model\./);
+});

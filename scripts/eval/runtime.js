@@ -62,11 +62,31 @@ async function measure() {
     try { return await execute(...args); } finally { active--; }
   };
   await agent.run('Read the requested source ranges.');
+  // How much of each model request repeats the previous one exactly: what a provider can serve from its
+  // prompt cache (or a local server from its KV cache). A session that reads, searches and re-reads files.
+  const sent = [];
+  let step = 0;
+  const session = new StandaloneAgent({ cwd: root, model: 'offline', maxSteps: 40, stream: async function* (history) {
+    sent.push(history.map(message => JSON.stringify(message)));
+    const n = step++;
+    if (n >= 30) { yield { type: 'content', text: 'Done.' }; return; }
+    const file = 'src/' + queries[n % queries.length][1];
+    yield { type: 'native_tool', call: n % 3 === 2
+      ? { id: `s${n}`, name: 'search_files', arguments: { pattern: 'export function', isRegex: false } }
+      : { id: `r${n}`, name: 'read_file', arguments: { filepath: file } } };
+  } });
+  await session.run('Study the code.');
+  let repeated = 0, sentChars = 0;
+  for (let i = 1; i < sent.length; i++) {
+    for (let j = 0; j < sent[i].length && sent[i][j] === sent[i - 1][j]; j++) { repeated += sent[i][j].length; }
+    sentChars += sent[i].reduce((sum, text) => sum + text.length, 0);
+  }
   console.log(JSON.stringify({
     queries: queries.length, top1, top3, misses, coldMs: round(times[0]), warmMedianMs: round(median(times.slice(1))),
     totalMs: round(times.reduce((a, b) => a + b, 0)), resultChars: chars,
     exactSearchMedianMs: round(median(scans)), exactMatches,
     requestedReads: queries.length, executedReads: reads, peakReads: peak,
+    sessionRequests: sent.length, sessionChars: sentChars, cachePrefixPct: round(100 * repeated / sentChars),
   }, null, 2));
 }
 measure().finally(() => fs.rmSync(root, { recursive: true, force: true })).catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,6 +1,15 @@
 /** Renders standalone agent events as a modern terminal transcript. */
 import type { StandaloneEvent } from '../agent';
 import { Paint, SYMBOLS, sanitize, truncate, terminalWidth } from './ansi';
+
+/** Spinner labels for the agent's own steps, sent as thinking events. */
+const STATUS_LABELS: Record<string, string> = {
+    Compacting: 'Compacting the conversation',
+    Verifying: 'Checking the changes',
+    Continuing: 'Continuing the cut-off reply',
+};
+/** Characters of the model's thinking shown on the spinner line: it stays within 80 columns. */
+const THOUGHT_CHARS = 40;
 import { MarkdownStream } from './markdown';
 
 interface Out { write(text: string): unknown; isTTY?: boolean; columns?: number }
@@ -36,7 +45,8 @@ export class Spinner {
         const glyph = p.accent(frames[this.frame++ % frames.length]);
         const seconds = ((Date.now() - this.started) / 1000).toFixed(1) + 's';
         const meta = p.gray(`(${seconds}${this.detail ? ' · ' + this.detail : ''} · ctrl+c to interrupt)`);
-        this.out.write('\r\x1b[2K' + truncate(`${glyph} ${p.bold(this.label)}… ${meta}`, terminalWidth(this.out) + 40));
+        // One line that fits: a wrapped line would not be cleared by the next frame (widths ignore colour codes)
+        this.out.write('\r\x1b[2K' + truncate(`${glyph} ${p.bold(this.label)}… ${meta}`, terminalWidth(this.out) - 1));
     }
 
     stop(): void {
@@ -120,6 +130,8 @@ export class TranscriptRenderer {
     readonly spinner: Spinner;
     private markdown: MarkdownStream | undefined;
     private streamed = false;
+    /** The end of what the model is thinking in the current request, for the spinner line. */
+    private thought = '';
     /** Argument of the running tool call, to name the file in a short result. */
     private toolArg = '';
     private verification?: 'passed' | 'failed' | 'unverified';
@@ -154,11 +166,19 @@ export class TranscriptRenderer {
         }
     }
 
+    /** "Thinking: <the last words of the model's thinking>", from the thinking text streamed so far. */
+    private thinkingLabel(text: string): string {
+        this.thought = (this.thought + text).slice(-400);
+        const line = sanitize(this.thought).split(/\n/).map(part => part.replace(/\s+/g, ' ').trim()).filter(Boolean).pop() ?? '';
+        if (!line) { return 'Thinking'; }
+        return 'Thinking: ' + (line.length > THOUGHT_CHARS ? '…' + line.slice(-(THOUGHT_CHARS - 1)).trimStart() : line);
+    }
+
     handle(event: StandaloneEvent): void {
         const p = this.paint;
         switch (event.type) {
             case 'thinking':
-                this.spinner.setLabel(event.text === 'Compacting' ? 'Compacting the conversation' : event.text === 'Verifying' ? 'Checking the changes' : 'Thinking');
+                this.spinner.setLabel(STATUS_LABELS[event.text ?? ''] ?? this.thinkingLabel(event.text ?? ''));
                 break;
             case 'verification':
                 this.verification = event.report?.status;
@@ -177,6 +197,7 @@ export class TranscriptRenderer {
             }
             case 'delta': {
                 if (!event.text) { break; }
+                this.thought = '';
                 this.spinner.stop();
                 if (!this.markdown) { this.out.write('\n'); }
                 this.stream().push(event.text);
@@ -194,6 +215,7 @@ export class TranscriptRenderer {
                 break;
             }
             case 'toolStart': {
+                this.thought = '';
                 this.spinner.stop();
                 this.closeStream();
                 this.streamed = false;

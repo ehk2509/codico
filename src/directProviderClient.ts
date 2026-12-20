@@ -5,7 +5,7 @@ import type { ProviderRequestOptimizer } from './accoProviderOptimizer';
 import { deepseekAdapter, OpenAICompatAdapter } from './deepseekAdapter';
 import { GEMINI_MODELS, geminiGenerationConfig, geminiQuickConfig, geminiUsage, SKIP_THOUGHT_SIGNATURE, usesThoughtSignatures } from './geminiAdapter';
 import { OPENAI_MODELS, openaiAdapter } from './openaiAdapter';
-import { StreamCompletionGuard, ThinkTagSplitter, watchStreamStall } from './streamCompletion';
+import { stoppedEarly, StreamCompletionGuard, ThinkTagSplitter, watchStreamStall } from './streamCompletion';
 import { NativeToolDefinition, NATIVE_TOOL_PROMPT, OpenAIToolCallAccumulator } from './nativeTools';
 import { toAnthropicMessages, toGeminiMessages, toOpenAIMessages } from './providerConversation';
 
@@ -244,9 +244,11 @@ function _streamOpenAICompat(
                 const finishReasoning = (): void => {
                     if (replayField && reasoningText && !reasoningSent) { reasoningSent = true; push({ type: 'reasoning', text: reasoningText }); }
                 };
+                // A reply stopped early (output limit, filter...): a call it cut off is not malformed, the finish reason says why
+                let cutOff = false;
                 const emitNativeCalls = (final = false): void => {
                     for (const call of nativeCalls.flushReady(final)) { push({ type: 'native_tool', call }); }
-                    if (final && nativeCalls.hasPending) {
+                    if (final && nativeCalls.hasPending && !cutOff) {
                         push({
                             type: 'stream_error',
                             message: `${apiBase} returned malformed native tool arguments for: ${nativeCalls.pendingNames().join(', ')}`,
@@ -296,6 +298,7 @@ function _streamOpenAICompat(
                             const finishReason = json.choices?.[0]?.finish_reason as string | null | undefined;
                             if (finishReason) {
                                 completion.markTerminal();
+                                cutOff = stoppedEarly(finishReason);
                                 emitNativeCalls(true);
                                 if (finishReason !== 'stop' && finishReason !== 'tool_calls') { push({ type: 'finish', reason: finishReason }); }
                             }
@@ -469,6 +472,8 @@ function _streamAnthropic(
                 let lastEvent = '';
                 const completion = new StreamCompletionGuard();
                 const toolBlocks = new Map<number, { id?: string; name: string; args: string }>();
+                // Tool calls whose arguments do not parse: an error, unless the reply stopped early (output limit, refusal...)
+                let unfinished: string[] = [];
                 let inputTokens = 0;
                 let cachedTokens = 0;
                 let outputTokens = 0;
@@ -523,7 +528,7 @@ function _streamAnthropic(
                                             push({ type: 'stream_error', message: `Anthropic returned non-object arguments for native tool ${block.name}` });
                                         }
                                     } catch {
-                                        push({ type: 'stream_error', message: `Anthropic returned malformed native tool arguments for ${block.name}` });
+                                        unfinished.push(block.name);
                                     }
                                     toolBlocks.delete(index);
                                 }
@@ -532,10 +537,17 @@ function _streamAnthropic(
                                 const stop = json.delta?.stop_reason;
                                 if (stop) {
                                     completion.markTerminal();
-                                    if (stop !== 'end_turn' && stop !== 'tool_use') { push({ type: 'finish', reason: stop }); }
+                                    if (unfinished.length && !stoppedEarly(stop)) {
+                                        push({ type: 'stream_error', message: `Anthropic returned malformed native tool arguments for ${unfinished.join(', ')}` });
+                                    }
+                                    unfinished = [];
+                                    // A refusal names its category (cyber, bio, ...) in stop_details
+                                    const category = (json.delta?.stop_details ?? json.stop_details)?.category;
+                                    if (stop !== 'end_turn' && stop !== 'tool_use') { push({ type: 'finish', reason: stop, ...(typeof category === 'string' ? { detail: category } : {}) }); }
                                 }
                             } else if (type === 'message_stop') {
                                 completion.markTerminal();
+                                if (unfinished.length) { push({ type: 'stream_error', message: `Anthropic returned malformed native tool arguments for ${unfinished.join(', ')}` }); }
                                 const total = inputTokens + outputTokens;
                                 if (total > 0) { push({ type: 'usage', promptTokens: inputTokens, completionTokens: outputTokens, totalTokens: total, ...(cachedTokens ? { cachedTokens } : {}) }); }
                                 push(null);
