@@ -49,7 +49,7 @@ import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAcce
 import { keyColumns, welcome, welcomeName } from './tui/welcome';
 import { PanelAgent, PanelFacts, Sidebar, agentLine, duration, overview, panelSections } from './tui/sidebar';
 import { AGENT_ROLES, Agent, AgentRole, TEAM_DEFINITION, Team, agentSeconds, isBusy, leadPrompt, whose } from './agents';
-import { MIN_COLUMNS_FOR_PANEL } from './tui/fullScreen';
+import { MIN_COLUMNS_FOR_PANEL, panelWidth } from './tui/fullScreen';
 import { readSecret } from './tui/secret';
 import { Question, lastQuestion, questionsAsText } from '../clarify';
 import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
@@ -781,6 +781,17 @@ export async function main(argv:string[]):Promise<number> {
 
     // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
     const footer=new Footer(stdout,stderr,p,()=>historySearch?{line:historySearch.query,cursor:historySearch.query.length}:{line:terminal.line,cursor:terminal.cursor});
+    /** The layout in use: the one chosen, or with "auto" the one that suits the terminal. */
+    const layoutNow=():'compact'|'standard'|'advanced'=>{
+        const chosen=config.layout??'compact';
+        if(!stdout.isTTY||process.env.TERM==='dumb'){return 'compact';}
+        return chosen!=='auto'?chosen:footer.screen.columns>=120&&footer.screen.rows>=30?'standard':'compact';
+    };
+    /** The width of the transcript: in the wide layouts, its column beside the panel. */
+    const transcriptWidth=():number=>{
+        const columns=footer.screen.columns;
+        return layoutNow()!=='compact'&&panelWidth(columns)?Math.max(40,columns-panelWidth(columns)-2):terminalWidth(stdout);
+    };
     /** Ctrl+R: what was typed before is searched. The box shows the search and the panel what matches; the draft waits. */
     let historySearch:{query:string;index:number;entries:string[]}|undefined;
     // The terminal's own surfaces: the tab title, and the progress indicator Windows Terminal shows on the tab.
@@ -1710,7 +1721,7 @@ export async function main(argv:string[]):Promise<number> {
             }
         }
         footer.print(welcome(p,{version,model:shortModel(opts.model),local:opts.model.startsWith('ollama/'),mode:[MODE_NAME[modeOf(opts)],MODE_MEANS[modeOf(opts)]],
-            auto:opts.auto,folder:tildify(opts.cwd),resumed},terminalWidth(stdout),!!problem||askMode));
+            auto:opts.auto,folder:tildify(opts.cwd),resumed},transcriptWidth(),!!problem||askMode));
         if(resumed&&session){showEarlier(session);}
 
         /** After a failed turn: offer another model when the model is the problem, more steps when they ran out. */
@@ -2281,11 +2292,6 @@ export async function main(argv:string[]):Promise<number> {
         });
         const sidebar=new Sidebar(p,()=>panelSections(p,panelFacts()));
         /** The layout in use: the one chosen, or with "auto" the one that suits the terminal. */
-        const layoutNow=():'compact'|'standard'|'advanced'=>{
-            const chosen=config.layout??'compact';
-            if(!stdout.isTTY||process.env.TERM==='dumb'){return 'compact';}
-            return chosen!=='auto'?chosen:footer.screen.columns>=120&&footer.screen.rows>=30?'standard':'compact';
-        };
         /** ctrl+b: the side panel gets the keyboard, then goes, then comes back. Without room for one: the same in full screen. */
         const usePanel=():void=>{
             if(footer.isWide&&footer.screen.columns>=MIN_COLUMNS_FOR_PANEL){
