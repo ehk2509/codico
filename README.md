@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ehk2509/codico/main/media/logo-128.png" width="128" alt="Codico logo" />
+  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/media/logo-128.png" width="128" alt="Codico logo" />
 </p>
 
 <h1 align="center">Codico</h1>
@@ -8,7 +8,7 @@
 
 An autonomous coding agent embedded directly in VS Code.
 
-**Standalone CLI and Node.js SDK (Windows, macOS, Linux):** Run `codico` without launching VS Code: install it with `npm install -g codico_cli` ([package](packages/cli/README.md)). It streams answers in the terminal and works in four modes: **Ask** (answers, changes nothing), **Plan** (a read-only plan you approve), **Agent** (edits and runs commands, asking first) and **Auto** (no approvals); `codico doctor` checks your setup. See [Standalone CLI guide](STANDALONE-CLI.md) for installation, models, modes and permissions. Connect directly to major providers with your own keys — Anthropic, OpenAI, Google, Groq, DeepSeek, Mistral, Grok, and Cerebras — access many additional providers through **OpenRouter**, or run fully offline with **Ollama**.
+**Standalone CLI and Node.js SDK (Windows, macOS, Linux):** Run `codico` without launching VS Code: install it with `npm install -g codico_cli` ([package](packages/cli/README.md)). It streams answers in the terminal and works in four modes: **Ask** (answers, changes nothing), **Plan** (a read-only plan you approve), **Agent** (edits and runs commands, asking first) and **Auto** (no approvals). On a first run it helps you get a model: paste an API key, download a free one, or use your Claude Code or Codex login. See [Standalone CLI guide](STANDALONE-CLI.md) for installation, models, modes and permissions. Connect directly to major providers with your own keys — Anthropic, OpenAI, Google, Groq, DeepSeek, Mistral, Grok, and Cerebras — access many additional providers through **OpenRouter**, or run fully offline with **Ollama**.
 
 The agent reasons through problems, reads and writes files, runs terminal commands, searches code, applies targeted edits, and iterates autonomously — all from a sidebar chat panel.
 

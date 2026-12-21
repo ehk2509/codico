@@ -2,7 +2,7 @@
   "name": "codico",
   "displayName": "Codico",
   "description": "Reliability-first autonomous VS Code coding agent with native tools, resilient streaming, multi-provider support, optional ACCO optimization, browser/MCP automation, and local Ollama.",
-  "version": "0.13.2",
+  "version": "0.14.0",
   "publisher": "codico",
   "license": "MIT",
   "engines": {
@@ -815,10 +815,10 @@
   "icon": "media/logo-128.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ehk2509/codico.git"
+    "url": "https://github.com/elyrix-dev/codico.git"
   },
-  "homepage": "https://github.com/ehk2509/codico#readme",
+  "homepage": "https://github.com/elyrix-dev/codico#readme",
   "bugs": {
-    "url": "https://github.com/ehk2509/codico/issues"
+    "url": "https://github.com/elyrix-dev/codico/issues"
   }
 }

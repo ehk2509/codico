@@ -28,7 +28,7 @@ On Windows PowerShell with script execution disabled (the default), `codico` may
 | `ollama/<name>` | Ollama at `http://localhost:11434` | the model pulled (`ollama pull <name>`) |
 | `ollama/<name>` + `--ollama-url <url>` | any local OpenAI-compatible server (llama.cpp, LM Studio, vLLM, Strata…) | the server running; Codico calls `<url>/v1/chat/completions` and lists models from `/v1/models` |
 | `direct:<provider>/<model>` | Anthropic, OpenAI, Google, Groq, DeepSeek, Mistral, xAI, Cerebras | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY` or `CEREBRAS_API_KEY` |
-| OpenRouter ID (e.g. `anthropic/claude-sonnet-4.5`) | OpenRouter | `OPENROUTER_API_KEY` |
+| OpenRouter ID (e.g. `anthropic/claude-sonnet-5.5`) | OpenRouter | `OPENROUTER_API_KEY` |
 | `claude-code/<sonnet\|opus\|haiku>`, `chatgpt/<model>` | your Claude Code or Codex login | the `claude` or `codex` command installed |
 
 Save a default so a plain `codico` uses it:
@@ -80,6 +80,7 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | --- | --- |
 | **Enter** (or `y`) | Approve |
 | **Esc** (or `n`) | Deny |
+| **Ctrl+C** | Deny and stop Codico |
 | **Tab** | Deny and say why: type what to do instead in the box; Codico reads it with the refusal and tries again |
 | `v` | See all of it, when a change or a command is too long for the screen (the card says how many lines are not shown) |
 | `e` | Change it before it happens. A file change opens in your editor (`$VISUAL`, `$EDITOR`, VS Code, else Notepad or vi): save and close it, and your version is written. A command is put in the box to edit: Enter runs your version. Codico is told what you changed |
@@ -90,7 +91,9 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | Input | Effect |
 | --- | --- |
 | plain text | Ask for what you want: "add tests for utils.ts", "why does the build fail?" |
-| `@path/file.ts`, `@path/file.ts:10-40` | Attach a file (read through the same workspace guard as the tools) |
+| `@path/file.ts`, `@path/file.ts:10-40`, `@src/components` | Attach a file, some of its lines, or the list of a folder's files (read through the same workspace guard as the tools) |
+| Ctrl+V, or a file dropped on the terminal | Attach a screenshot or an image (see [Attaching files and images](#attaching-files-and-images)) |
+| Ctrl+R | Search what you typed before |
 | `!git status` | Run a command yourself; its output is shared with your next message |
 | `/` | Open the command menu |
 | line ending in `\` | Continue the prompt on the next line |
@@ -99,6 +102,7 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | typing during a turn | Message Codico while it works (see below); `!command` runs at once |
 | Esc | Stop the turn (when the box is empty) |
 | Esc Esc | In the empty box: go back to before an earlier request (`/rewind`). With text in the box: clear it |
+| Ctrl+O | What commands printed, the files read and the diffs, in full |
 | Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
 
@@ -141,7 +145,7 @@ notification or `notify-send` on Linux.
 
 When a task needs more than its step budget (50 model requests per turn by default; `--max-steps`, or `codico config set maxSteps`), Codico asks **"Keep going?"**: Enter continues where it stopped, Esc stops.
 
-`/effort` (or `--effort low|medium|high`, or `codico config set effort high`) sets how hard models that reason think before they answer: Claude, OpenAI's reasoning models, Gemini, DeepSeek, local thinking models, and the models of a Claude Code or Codex login. The status line shows a level other than `medium`. `medium` is the default; `high` suits hard bugs and design work, `low` quick questions.
+`/effort` (or `--effort low|medium|high`, or `codico config set effort high`) sets how hard models that reason think before they answer: Claude, OpenAI's reasoning models, Gemini, DeepSeek, local thinking models, and the models of a Claude Code or Codex login. `medium` is the default; `high` suits hard bugs and design work, `low` quick questions. The status line shows the level when it is not `medium`.
 
 On Windows, commands run in `cmd.exe`; the model is told so, and output in the console's code page (accented messages from `cmd.exe` and `dir`) is decoded correctly.
 
@@ -151,6 +155,7 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 | --- | --- |
 | `/model [id]` | Choose the model from a list (or set it by ID); keeps the conversation and saves it as the default |
 | `/model plan [id\|off]` | The model that writes plans (see [Modes](#modes)) |
+| `/effort [low\|medium\|high]` | How hard the model thinks: chosen from the list it becomes the default, typed it is for this session |
 | `/mode [ask\|plan\|agent\|auto]` | Switch mode |
 | `/plan <task>` | Plan read-only, then approve the plan to carry it out |
 | `/plan run [file]` | Carry out a saved plan (without a file: choose one of `.codico/plans/`) |
@@ -158,18 +163,18 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 | `/diff [last\|git] [paths] [--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git; `--editor` opens them side by side in VS Code |
 | `/init` | Write an `AGENTS.md` that explains the project to agents (needs Agent) |
 | `/new`, `/clear` | Start a new conversation |
-| `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest); the `/resume` list shows favourites first and filters as you type |
-| `/undo` | Put files back as they were before the last request (again: the one before) |
+| `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest) and show their latest part again; the `/resume` list shows favourites first and filters as you type |
+| `/undo` | Put files back as they were before the last request that changed some (again: the one before) |
 | `/redo` | Take back the last `/undo` (or the files of a `/rewind`) |
 | `/rewind` | Go back to before an earlier request: files, conversation or both (Esc Esc; `/checkpoints` also works) |
-| `/permissions` | Choose what Codico may do without asking, for the session or as the folder's default |
+| `/permissions` | Choose what Codico may do without asking, for the session or as the folder's default, and the commands that are always allowed |
 | `/rules` | The instruction and rule files, which apply now, and turning one off for this folder |
 | `/newrule [what]` | Turn a correction or a preference into a rule file |
 | `/compact` | Summarise the conversation into a new session to free up context |
 | `/status`, `/cost` | Model, plan model, mode, what is approved without asking, changes, session, token use and cost (when the provider reports it) |
 | `/skills` | Project agents and skills |
 | `/mcp` | MCP servers: status, tools, log, restart, sign in or out, on or off for this folder |
-| `/verbose` | Show or hide full tool output (also `--verbose`) |
+| `/verbose` | Print tool output in full as it comes, or shortened (also `--verbose`); Ctrl+O opens it in full at any time |
 | `/help`, `/exit` | Short help; quit |
 
 ### Undo, rewind and diffs
@@ -177,8 +182,9 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 Before each request that may change files (Agent and Auto modes), Codico records the folder in a git repository of its
 own under `~/.codico/checkpoints` (your project's `.git` is never read or written; git must be installed). `/undo` lists
 the files that changed since, asks, and puts them back: files the request created are deleted, deleted files come back,
-changed files are reverted. Requests that changed no file are passed over. `/undo` again goes one request further back, and `/redo` takes the last undo back. Codico is
-told what was undone, so it does not rely on changes that are gone. Checkpoints older than a week are removed.
+changed files are reverted. Requests that changed no file are passed over. `/undo` again goes one request further back,
+and `/redo` takes the last undo back. Codico is told what was undone, so it does not rely on changes that are gone.
+Checkpoints older than a week are removed.
 
 **`/rewind`** (or Esc twice in the empty box) lists the requests of the conversation, newest first (type to filter),
 and goes back to before the one you choose:
@@ -198,12 +204,19 @@ last request's changes, `/diff git` everything uncommitted in git (with untracke
 ### Attaching files and images
 
 `@path/file.ts` (or `@path/file.ts:10-40`) attaches a file's text. `@src/components` attaches the list of a folder's files.
-`@screenshot.png` (png, jpg, gif, webp, up to 5 MB) attaches the image itself, for models that can see images. A name with
-spaces goes in quotes: `@"my file.ts"`. **Ctrl+V** attaches the image on the clipboard, such as a screenshot (Alt+V where
-the terminal keeps Ctrl+V for itself; on Linux it needs `wl-clipboard` or `xclip`). It appears as `[Image #1]` in the message;
-Backspace takes it out. An image file dropped on the terminal is attached too, also from outside the project. Images need a
-model that sees them, and cannot be sent through a Claude Code or Codex login. The list under the box finds files by any part of their name, also with letters left
-out (`@usercard` finds `UserProfileCard.tsx`). A file of the project dropped on the terminal becomes an `@` mention.
+A name with spaces goes in quotes: `@"my file.ts"`. The list under the box finds files by any part of their name, also with
+letters left out (`@usercard` finds `UserProfileCard.tsx`). A file of the project dropped on the terminal becomes an `@`
+mention.
+
+**Images** (png, jpg, gif, webp, up to 5 MB, five in one message) are for models that can see them:
+
+- `@screenshot.png` attaches an image of the project.
+- **Ctrl+V** attaches the image on the clipboard, such as a screenshot. Use Alt+V where the terminal keeps Ctrl+V for
+  itself. On Linux it needs `wl-clipboard` or `xclip`.
+- An image file dropped on the terminal is attached, also from outside the project.
+
+A pasted or dropped image appears as `[Image #1]` in the message; Backspace takes it out. Images cannot be sent through a
+Claude Code or Codex login: Codico says so and sends the text.
 
 ### One-shot runs and scripts
 
@@ -217,7 +230,8 @@ echo "Explain src/app.ts" | codico            # or the task itself
 git diff | codico "Explain" | codico "Write a commit message for this explanation"
 ```
 
-When stdout is not a terminal, `codico agent` prints plain text, and `--json` output has no streaming `delta` events.
+When stdout is not a terminal, `codico agent` prints plain text, and `--json` output has no streaming events (`delta`,
+`toolOutput`): what they carry comes whole in the events after them.
 With `--json` the last line is a `run_result`: `ok`, the final answer (`text`), `error`, `durationMs`, the model, the
 session, the verification status and the token use (and `costUsd` when the provider reports it). Colors follow
 `NO_COLOR`, `FORCE_COLOR` and `--no-color`. Piped input is read when standard input is a pipe or a file; `--no-stdin`
@@ -339,14 +353,15 @@ file the editor extension uses): `beforeEdit` and `beforeCommand` can refuse (a 
 hook runs only once you allowed it: asked once per hook in the terminal (remembered for the folder, even in Auto mode),
 or all of them with `--allow-hooks`. Without a terminal or that option, hooks do not run.
 
-`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `planModel`, `ollamaUrl`, `maxSteps`, `effort`, `verbose`, `notify`, `links`); `codico --version` prints the version.
+`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `planModel`, `ollamaUrl`, `maxSteps`, `commandTimeout`, `effort`, `verbose`, `notify`, `links`); `codico --version` prints the version.
 
 ### What Codico may do without asking
 
 In Agent mode every change and command asks first. `/permissions` lists the kinds of action that can be approved
 without asking: file edits, read-only commands, all commands, MCP tool calls, browser actions, and web pages and
 searches. Enter turns one on or off for the session; *Save as this folder's default* keeps the choice for each session in
-the folder (in `~/.codico/workspaces.json`). `a` on an approval does the same as turning that kind on for the session.
+the folder (in `~/.codico/workspaces.json`). `a` on the approval of a file edit, an MCP call, a browser
+action or a web page does the same as turning that kind on for the session.
 
 **Remembered commands.** `a` on a command can also allow just that one in this folder: exactly as written, or for
 well-known build and test tools with any arguments (`npm test *`). Such a rule covers more arguments to that program and
@@ -388,13 +403,13 @@ A zero exit code alone does not establish test coverage. For automation that req
 
 ## Permissions and security
 
-In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval, except the kinds you chose to approve without asking (`/permissions`, or `a` on an approval). Starting an MCP server and running a project hook always ask. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
+In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval, except the kinds of action and the commands you chose to approve without asking (`/permissions`, or `a` on an approval). Starting an MCP server and running a project hook always ask. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
 
 In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (reloaded before workspace tools run), rejects symlink traversal, and truncates tool output. Shell commands still have the operating-system rights of the user running Codico and are **not** fully sandboxed: use Auto and `--yes` only in folders and environments you trust.
 
 ## Cross-platform tests
 
-CI already runs the main Node.js suite on `ubuntu-latest`, `windows-latest` and `macos-latest`; the standalone tests are added to that suite. No platform-specific shell scripts are needed for installation or invocation. Terminal commands are launched with Codico's existing `terminalProcess` implementation, which uses the appropriate Windows or POSIX shell.
+CI already runs the main Node.js suite on `ubuntu-latest`, `windows-latest` and `macos-latest`; the standalone tests are added to that suite, the chat itself included (in a simulated terminal, with a fake local model). No platform-specific shell scripts are needed for installation or invocation. Terminal commands are launched with Codico's existing `terminalProcess` implementation, which uses the appropriate Windows or POSIX shell.
 
 ## Additional standalone capabilities
 
@@ -417,7 +432,7 @@ individual approvals for enabled tools; do not use it on untrusted workspaces or
 **Remaining gaps:** The standalone CLI does not replicate VS Code's interactive debugger, full LSP
 references/hover, teams of agents working in parallel worktrees (`--worktree` gives one run its own worktree),
 command sandboxing, chat-app connectors, or the editor-backed automation watcher (`codico schedule` covers
-timed tasks). Images attached with `@` reach only models that accept images. The CLI's `lsp_symbol` uses lexical fallback rather than a language
+timed tasks). The CLI's `lsp_symbol` uses lexical fallback rather than a language
 server. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.

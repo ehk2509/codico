@@ -1417,8 +1417,10 @@ export async function main(argv:string[]):Promise<number> {
                 try{setUserConfig('ollamaUrl',result.ollamaUrl);}catch{/* the session still uses it */}
             }
             const chosen=result.model;
-            // The same model, now with a key that works: the request can be tried again.
-            if(chosen===(target==='plan'?opts.planModel:opts.model)&&!result.ollamaUrl){return !!result.keyAdded;}
+            // The same model again: nothing changes, but with a new key the request can be tried again. A model that
+            // was only the built-in default so far is saved like any other choice.
+            const same=chosen===(target==='plan'?opts.planModel:opts.model)&&!result.ollamaUrl;
+            if(same&&(target==='plan'||config.model===chosen)){return !!result.keyAdded;}
             const problem=await modelProblem(chosen,opts.ollamaUrl);
             if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
             if(target==='plan'){

@@ -54,6 +54,13 @@ async function fakeModel(t, script, models = ['test-model']) {
         return;
       }
       const sent = JSON.parse(body || '{}');
+      if (request.url === '/api/pull') {
+        // Ollama downloading a model: its progress, a line at a time.
+        models.push(sent.name);
+        for (const step of [{ status: 'pulling manifest' }, { status: 'downloading', total: 100, completed: 40 }, { status: 'success' }]) { response.write(JSON.stringify(step) + '\n'); }
+        response.end();
+        return;
+      }
       if (!sent.messages) { response.statusCode = 404; response.end('{}'); return; }
       requests.push(sent);
       const last = sent.messages.map(m => m.role).lastIndexOf('user');
