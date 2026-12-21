@@ -406,7 +406,7 @@ test('clickable paths, request labels and the task list summary', () => {
   assert.equal(m.hyperlink('a.js', undefined), 'a.js');
   assert.equal(m.hyperlink('a.js', 'file:///x\x1b'), 'a.js', 'a URL with control characters is not linked');
   assert.equal(m.stripAnsi(m.hyperlink('a.js', 'file:///x/a.js')), 'a.js', 'links take no room');
-  assert.match(m.fileLink(cwd, 'src/a b#1.js', 'vscode'), /^vscode:\/\/file\/.*codico%20project\/src\/a%20b%231\.js$/);
+  assert.match(m.fileLink(cwd, 'src/a b#1.js', 'vscode'), /^vscode:\/\/file\/[^/].*codico%20project\/src\/a%20b%231\.js$/, 'one slash after file, on every system');
   assert.equal(m.fileLink(cwd, 'src/a.js', 'file'), require('node:url').pathToFileURL(path.join(cwd, 'src', 'a.js')).href);
   assert.equal(m.fileLink(cwd, '../outside.js', 'file'), undefined, 'only files in the folder');
   assert.equal(m.requestLabel('add   a\nlogin page'), 'add a login page');

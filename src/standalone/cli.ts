@@ -376,13 +376,18 @@ function onPath(name:string):string|undefined{
     return undefined;
 }
 
-/** Where a workspace path links to: VS Code (vscode://file/…) or the file itself (file://…). */
+/**
+ * Where a workspace path links to: VS Code (vscode://file/C:/… or vscode://file/home/…) or the file itself (file://…).
+ * A POSIX path already starts with its slash: a second one would make VS Code read a network (UNC) path.
+ */
 export function fileLink(cwd:string,file:string,kind:'vscode'|'file'):string|undefined{
     if(!file||/[\x00-\x1f]/.test(file)){return undefined;}
     const absolute=path.resolve(cwd,file);
     const inside=path.relative(cwd,absolute);
     if(inside.startsWith('..')||path.isAbsolute(inside)){return undefined;}
-    return kind==='vscode'?'vscode://file/'+encodeURI(absolute.replace(/\\/g,'/')).replace(/#/g,'%23').replace(/\?/g,'%3F'):pathToFileURL(absolute).href;
+    if(kind==='file'){return pathToFileURL(absolute).href;}
+    const forward=absolute.replace(/\\/g,'/');
+    return 'vscode://file'+(forward.startsWith('/')?'':'/')+encodeURI(forward).replace(/#/g,'%23').replace(/\?/g,'%3F');
 }
 
 const NEWRULE_SYSTEM='You write short rule files for a coding agent. You never call tools. You answer with the file only.';
