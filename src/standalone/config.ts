@@ -9,20 +9,26 @@ import * as path from 'node:path';
 
 export interface UserConfig {
     model?: string;
+    /** The model that writes plans (Plan mode and /plan); the default model does the rest. */
+    planModel?: string;
     ollamaUrl?: string;
     maxSteps?: number;
     effort?: 'low' | 'medium' | 'high';
     verbose?: boolean;
     notify?: boolean;
+    /** File paths in the transcript open in: VS Code, the system's default app, or are plain text. */
+    links?: 'vscode' | 'file' | 'off';
 }
 
 export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     model: 'Default model ID (e.g. ollama/qwen2.5-coder:7b, direct:anthropic/claude-sonnet-5-5)',
+    planModel: 'Model that writes plans (Plan mode and /plan); the default model carries them out',
     ollamaUrl: 'Base URL of a local Ollama / OpenAI-compatible server',
     maxSteps: 'Default max model requests per turn (1-100, default 50)',
     effort: 'How hard the model thinks: low, medium or high (default medium)',
     verbose: 'Show full tool output in the transcript (true/false)',
-    notify: 'Ring the terminal bell when a long task finishes or an approval is waiting (true/false)',
+    notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
+    links: 'Clickable file paths: vscode (open in VS Code), file (default app) or off (default: vscode when installed)',
 };
 
 export function configFile(home = os.homedir()): string {
@@ -31,7 +37,10 @@ export function configFile(home = os.homedir()): string {
 
 function validate(key: string, value: unknown): unknown {
     switch (key) {
-        case 'model': case 'ollamaUrl':
+        case 'links':
+            if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
+            throw new Error('links must be vscode, file or off');
+        case 'model': case 'ollamaUrl': case 'planModel':
             if (typeof value !== 'string' || !value.trim()) { throw new Error(`${key} must be a non-empty string`); }
             if (key === 'ollamaUrl' && !/^https?:\/\//i.test(value)) { throw new Error('ollamaUrl must start with http:// or https://'); }
             return value.trim();
@@ -70,6 +79,22 @@ export function loadUserConfig(file = configFile()): { config: UserConfig; warni
 
 type Mode = string;
 
+/**
+ * What the user chose for one folder, kept in ~/.codico/workspaces.json (never in the project, so a
+ * cloned repository cannot choose it for them).
+ */
+export interface WorkspaceSettings {
+    /** The chat mode chosen last. */
+    mode?: Mode;
+    /** Instruction and rule files turned off with /rules (their names as /rules lists them). */
+    disabledRules?: string[];
+    /** Kinds of action approved without asking (/permissions). */
+    approvals?: string[];
+    /** MCP servers turned off with /mcp. */
+    disabledMcp?: string[];
+    updatedAt?: string;
+}
+
 function workspacesFile(): string { return path.join(path.dirname(configFile()), 'workspaces.json'); }
 
 function workspaceKey(cwd: string): string {
@@ -78,27 +103,49 @@ function workspaceKey(cwd: string): string {
     return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
-/** The permission mode the user chose for this folder in an earlier chat, if any. */
-export function workspaceMode(cwd: string): Mode | undefined {
+const stringList = (value: unknown): string[] | undefined =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length <= 300).slice(0, 200) : undefined;
+
+/** The settings saved for this folder (empty when there are none or the file cannot be read). */
+export function workspaceSettings(cwd: string): WorkspaceSettings {
     try {
-        const all = JSON.parse(fs.readFileSync(workspacesFile(), 'utf8')) as Record<string, { mode?: string }>;
-        const mode = all[workspaceKey(cwd)]?.mode;
-        return typeof mode === 'string' && /^[a-z]{2,12}$/.test(mode) ? mode : undefined;
-    } catch { return undefined; }
+        const all = JSON.parse(fs.readFileSync(workspacesFile(), 'utf8')) as Record<string, Record<string, unknown>>;
+        const saved = all[workspaceKey(cwd)];
+        if (!saved || typeof saved !== 'object') { return {}; }
+        const mode = typeof saved.mode === 'string' && /^[a-z]{2,12}$/.test(saved.mode) ? saved.mode : undefined;
+        return { mode, disabledRules: stringList(saved.disabledRules), approvals: stringList(saved.approvals), disabledMcp: stringList(saved.disabledMcp) };
+    } catch { return {}; }
 }
 
-/** Remember the folder's mode (every action still asks for approval; this only sets what may be asked). */
-export function rememberWorkspaceMode(cwd: string, mode: Mode): void {
+/** Change some of this folder's settings; the others stay. A convenience: failures are ignored. */
+export function updateWorkspaceSettings(cwd: string, change: Partial<WorkspaceSettings>): void {
     const file = workspacesFile();
-    let all: Record<string, { mode: Mode; updatedAt: string }> = {};
+    let all: Record<string, WorkspaceSettings> = {};
     try { all = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* new file */ }
-    all[workspaceKey(cwd)] = { mode, updatedAt: new Date().toISOString() };
+    if (!all || typeof all !== 'object' || Array.isArray(all)) { all = {}; }
+    const key = workspaceKey(cwd);
+    const next: WorkspaceSettings = { ...(all[key] ?? {}), ...change, updatedAt: new Date().toISOString() };
+    for (const name of Object.keys(next) as (keyof WorkspaceSettings)[]) {
+        const value = next[name];
+        if (value === undefined || (Array.isArray(value) && !value.length)) { delete next[name]; }
+    }
+    all[key] = next;
     try {
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         const temp = file + '.' + process.pid + '.tmp';
         fs.writeFileSync(temp, JSON.stringify(all, null, 2) + '\n', { mode: 0o600 });
         fs.renameSync(temp, file);
     } catch { /* a convenience only */ }
+}
+
+/** The permission mode the user chose for this folder in an earlier chat, if any. */
+export function workspaceMode(cwd: string): Mode | undefined {
+    return workspaceSettings(cwd).mode;
+}
+
+/** Remember the folder's mode (every action still asks for approval; this only sets what may be asked). */
+export function rememberWorkspaceMode(cwd: string, mode: Mode): void {
+    updateWorkspaceSettings(cwd, { mode });
 }
 
 export function setUserConfig(key: string, value: string | undefined, file = configFile()): UserConfig {

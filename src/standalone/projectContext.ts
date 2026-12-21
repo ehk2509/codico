@@ -8,6 +8,7 @@ import {
     parseUserAgentMention, expandSkillCommand, userAgentPrefix, UserExtensions
 } from '../userExtensions';
 import { memoryPromptSection } from '../projectMemory';
+import { workspaceSettings } from './config';
 
 const MAX_SOURCE = 24_000;
 
@@ -34,7 +35,27 @@ export function codicoHome(): string {
 /** Instruction files other AI coding tools keep in a project; read as project instructions too. */
 const OTHER_RULE_FILES = ['.cursorrules', '.windsurfrules', '.github/copilot-instructions.md'];
 
-export interface Rule { name: string; text: string; /** Globs: the rule applies once the conversation touches a matching file. */ paths?: RegExp[] }
+export interface Rule {
+    name: string; text: string;
+    /** Globs: the rule applies once the conversation touches a matching file. */ paths?: RegExp[];
+    /** The globs as written, for display. */ globs?: string[];
+}
+
+/** An instruction or rule file the project context found, for /rules. */
+export interface RuleInfo {
+    /** How it is named in the list and in the disabled list: AGENTS.md, .codico/rules/api.md, ~/.codico/rules/x.md… */
+    name: string;
+    /** For every project (~/.codico) or this one. */
+    scope: 'global' | 'project';
+    /** Its globs when it applies only to some files. */
+    paths?: string[];
+    /** In the instructions now: always-on, or a conditional rule whose files the conversation touched. */
+    applies: boolean;
+    /** The touched file that made a conditional rule apply. */
+    matched?: string;
+    /** Turned off with /rules (kept out of the instructions). */
+    disabled: boolean;
+}
 
 /** A rule file: markdown, with optional front matter `paths:` (a list of globs) that makes it conditional. */
 export function parseRule(name: string, content: string): Rule {
@@ -46,7 +67,7 @@ export function parseRule(name: string, content: string): Rule {
     const globs = inline ? inline[1].split(',') : listed ? listed[1].split(/\r?\n/).map(line => line.replace(/^\s*-\s*/, '')) : undefined;
     if (!globs) { return { name, text }; }
     const cleaned = globs.map(g => g.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
-    return { name, text, paths: cleaned.map(glob => globToRegex(glob.includes('/') ? glob : '**/' + glob)) };
+    return { name, text, globs: cleaned, paths: cleaned.map(glob => globToRegex(glob.includes('/') ? glob : '**/' + glob)) };
 }
 
 function readRules(root: string, relativeDir: string, label: string): Rule[] {
@@ -69,9 +90,14 @@ export class ProjectContext {
     readonly preamble: string;
     /** Rules that apply only to some files; the preamble includes those whose files were touched. */
     readonly conditionalRules: number;
+    /** Every instruction and rule file found, in the order they are given to the model. */
+    readonly rules: RuleInfo[] = [];
 
-    /** `touched`: workspace-relative paths the conversation has read, written or mentioned. */
-    constructor(workspace: string, touched: readonly string[] = []) {
+    /**
+     * `touched`: workspace-relative paths the conversation has read, written or mentioned.
+     * `disabled`: names of rule files the user turned off (default: those saved for this folder with /rules).
+     */
+    constructor(workspace: string, touched: readonly string[] = [], disabled: ReadonlySet<string> = new Set(workspaceSettings(workspace).disabledRules ?? [])) {
         this.workspace = fs.realpathSync(workspace);
         const agents: ReturnType<typeof parseAgentFile>[] = [];
         const skills: ReturnType<typeof parseSkillFile>[] = [];
@@ -105,18 +131,28 @@ export class ProjectContext {
         this.extensions = collectUserExtensions(agents, skills);
         const sections: string[] = [];
         const globalAgents = regularFile(home, 'AGENTS.md');
-        if (globalAgents?.trim()) { sections.push('[Your instructions for every project: ~/.codico/AGENTS.md]\n' + globalAgents); }
+        if (globalAgents?.trim()) {
+            const off = disabled.has('~/.codico/AGENTS.md');
+            this.rules.push({ name: '~/.codico/AGENTS.md', scope: 'global', applies: !off, disabled: off });
+            if (!off) { sections.push('[Your instructions for every project: ~/.codico/AGENTS.md]\n' + globalAgents); }
+        }
         for (const name of ['AGENTS.md', '.codico/instructions.md', ...OTHER_RULE_FILES]) {
             const text = regularFile(this.workspace, name);
-            if (text?.trim()) { sections.push('[Project instructions: ' + name + ']\n' + text); }
+            if (!text?.trim()) { continue; }
+            const off = disabled.has(name);
+            this.rules.push({ name, scope: 'project', applies: !off, disabled: off });
+            if (!off) { sections.push('[Project instructions: ' + name + ']\n' + text); }
         }
         // Rule files: global ones first, so the project's own rules come later and win a conflict.
         const rules = [...readRules(home, 'rules', '~/.codico/rules'), ...readRules(this.workspace, '.codico/rules', '.codico/rules')];
         const files = touched.map(file => file.replace(/\\/g, '/').replace(/^\.\//, ''));
-        this.conditionalRules = rules.filter(rule => rule.paths).length;
+        this.conditionalRules = rules.filter(rule => rule.paths && !disabled.has(rule.name)).length;
         for (const rule of rules) {
-            const applies = !rule.paths || files.some(file => rule.paths!.some(glob => glob.test(file)));
-            if (applies && rule.text) {
+            const matched = rule.paths ? files.find(file => rule.paths!.some(glob => glob.test(file))) : undefined;
+            const off = disabled.has(rule.name);
+            const applies = !off && (!rule.paths || matched !== undefined) && !!rule.text;
+            this.rules.push({ name: rule.name, scope: rule.name.startsWith('~') ? 'global' : 'project', paths: rule.globs, applies, matched, disabled: off });
+            if (applies) {
                 sections.push(`[${rule.paths ? 'Rule for the files being worked on' : 'Rule'}: ${rule.name}]\n${rule.text}`);
             }
         }

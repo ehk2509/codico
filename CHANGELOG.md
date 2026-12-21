@@ -2,6 +2,28 @@
 
 All notable changes to Codico will be documented in this file.
 
+## 0.13.0 - 2026-12-21
+
+### Added
+
+- Standalone CLI, more control over what Codico does:
+  - **Approvals that say more than yes or no.** Tab denies a change or command and lets you type why (Codico reads the reason with the refusal and tries again); `e` changes it first: a file change opens in your editor and your version is written, a command goes into the box to edit and your version runs. Codico is told what you changed.
+  - **`/rewind`** (or Esc twice in the empty box) goes back to before any request of the conversation: the files and the conversation, the conversation only, or the files only. The request comes back in the box to change and send again. `/checkpoints` now opens it.
+  - **`/permissions`**: approve kinds of action without asking (file edits, read-only commands, all commands, MCP tools, browser actions, web pages), for the session or saved as the folder's default. Read-only commands (`git status`, `git diff`, `ls`, `grep`…) are recognised narrowly: anything that chains, redirects, expands, writes, runs another program, leaves the folder or names a secret still asks.
+  - **`/rules`** lists the instruction and rule files, which apply now and for which file, and turns one off or on for the folder; the transcript says when a rule for some files starts to apply. **`/newrule`** turns a correction or a preference into a rule file, written by the model, saved for the project or for every project.
+  - **A model for plans**: `/model plan`, `--plan-model` or `codico config set planModel` choose the model that writes plans; the main model carries them out. A plan can also be **saved as a file** (`.codico/plans/`) and carried out later with `/plan run`.
+  - **`/mcp`** lists every server with its state and, for one, its tools and log, restart, start, turning it off for the folder, and **signing in** to remote servers that need it (OAuth with dynamic registration and PKCE in the browser; tokens kept privately and refreshed). Servers can be started from `/mcp` without `--allow-mcp`. `codico mcp login|logout <name>` does the same outside the chat.
+- Standalone CLI, more visibility:
+  - **What changed**: the status line counts this conversation's changes (`+12 −3`), a request that changed files ends with `N files changed · +a −r · /diff last · /undo`, and `/diff` shows the conversation's changes (`/diff last`: the last request's, `/diff git`: everything uncommitted; `--editor` opens them side by side in VS Code).
+  - **The task list** stays pinned above the input box while Codico works (one line; Ctrl+T shows all of it); the transcript shows it in full once, then one line per update.
+  - **Notifications**: with `notify` on, a desktop notification (and the bell) when an approval waits, a long task ends or a command has run for 30 seconds: the terminal's own where it has them, else a Windows toast, a macOS notification or `notify-send`.
+  - **Clickable file paths** in the transcript open the file in VS Code (or the default app); `codico config set links vscode|file|off`.
+  - **History**: `codico history search <words>`, favourites (`codico history star|unstar <id>`, `--starred`, listed first), and `/resume` filters as you type.
+
+### Fixed
+
+- Standalone CLI: a sign-in stopped while Codico was still registering kept waiting for the browser.
+
 ## 0.12.0 - 2026-12-20
 
 ### Added

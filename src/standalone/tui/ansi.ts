@@ -69,6 +69,15 @@ export function truncate(text: string, width: number): string {
     return out + '…';
 }
 
+/**
+ * A clickable link (OSC 8) around text; terminals without links show the text alone. Ended with BEL,
+ * so stripAnsi (and the width count) see only the text.
+ */
+export function hyperlink(text: string, url: string | undefined): string {
+    if (!url || /[\x00-\x1f\x7f]/.test(url)) { return text; }
+    return `\x1b]8;;${url}\x07${text}\x1b]8;;\x07`;
+}
+
 /** Neutralize terminal control sequences in untrusted output (model text, tool results). */
 export function sanitize(text: string): string {
     // eslint-disable-next-line no-control-regex

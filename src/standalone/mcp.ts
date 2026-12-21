@@ -9,6 +9,22 @@ import * as readline from 'node:readline';
 import { buildMcpEnvironment } from '../mcpEnvironment';
 import { wrapUntrusted } from '../untrustedContent';
 import type { CliApproval } from './nodeWorkspace';
+import { McpAuthRequired, accessToken, refreshAccess, signIn, SignInOptions } from './mcpAuth';
+
+/** How a configured server is doing, for /mcp. */
+export type McpServerState = 'connected' | 'failed' | 'denied' | 'off' | 'sign-in';
+export interface McpServerStatus {
+    name: string;
+    /** What it is: the command it runs, or its URL. */
+    target: string;
+    remote: boolean;
+    state: McpServerState;
+    tools: number;
+    error?: string;
+}
+
+/** Lines kept of what a server said on stderr (and of its errors), for /mcp. */
+const LOG_LINES = 200;
 
 export interface StdioServerConfig {
     name: string; command: string; args: string[]; env: Record<string,string>;
@@ -71,7 +87,7 @@ class Connection {
     private readonly pending = new Map<number,Pending>();
     tools: StdioMcpTool[] = [];
 
-    constructor(readonly cfg: StdioServerConfig, private readonly cwd: string) {}
+    constructor(readonly cfg: StdioServerConfig, private readonly cwd: string, private readonly log: (line: string) => void = () => undefined) {}
 
     private clear(error: Error): void {
         for (const [id, p] of this.pending) {
@@ -97,19 +113,29 @@ class Connection {
     private session: string | undefined;
 
     /** One JSON-RPC exchange over HTTP: the answer comes as JSON or as an event stream. */
-    private async post(method: string, params: unknown, signal?: AbortSignal, notification = false): Promise<unknown> {
+    private async post(method: string, params: unknown, signal?: AbortSignal, notification = false, retried = false): Promise<unknown> {
         const id = notification ? undefined : ++this.id;
         const timeout = AbortSignal.timeout(method === 'tools/call' ? 120_000 : 15_000);
+        // A token from signing in (codico mcp login, or /mcp), unless the configuration sends its own.
+        const own = Object.keys(this.cfg.headers ?? {}).some(name => name.toLowerCase() === 'authorization');
+        const token = own ? undefined : await accessToken(this.cfg.url!);
         const response = await fetch(this.cfg.url!, {
             method: 'POST',
             headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
-                ...(this.session ? { 'mcp-session-id': this.session } : {}), ...(this.cfg.headers ?? {}) },
+                ...(this.session ? { 'mcp-session-id': this.session } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...(this.cfg.headers ?? {}) },
             body: JSON.stringify(notification ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id, method, params }),
             signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
         this.session = response.headers.get('mcp-session-id') ?? this.session;
+        if (response.status === 401 && !own) {
+            await response.body?.cancel().catch(() => undefined);
+            // An expired token is refreshed once; otherwise the server needs a sign-in.
+            if (!retried && token && await refreshAccess(this.cfg.url!)) { return this.post(method, params, signal, notification, true); }
+            this.log(`HTTP 401 for ${method}: sign-in needed`);
+            throw new McpAuthRequired(this.cfg.name, response.headers.get('www-authenticate') ?? '');
+        }
         if (notification) { await response.body?.cancel().catch(() => undefined); return undefined; }
-        if (!response.ok) { throw new Error(`MCP server answered HTTP ${response.status}`); }
+        if (!response.ok) { this.log(`HTTP ${response.status} for ${method}`); throw new Error(`MCP server answered HTTP ${response.status}`); }
         const text = (await response.text()).slice(0, 4_000_000);
         const messages = (response.headers.get('content-type') ?? '').includes('text/event-stream')
             ? text.split(/\r?\n\r?\n/).map(event => event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')).filter(Boolean)
@@ -174,10 +200,11 @@ class Connection {
             }
         }
         this.proc=cp.spawn(command,args,{cwd:this.cwd,env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
-        this.proc.on('error',err=>this.clear(err));
-        this.proc.on('exit',(code)=>this.clear(new Error('MCP exited with code '+code)));
+        this.proc.on('error',err=>{this.log('could not start: '+err.message);this.clear(err);});
+        this.proc.on('exit',(code)=>{this.log('exited with code '+code);this.clear(new Error('MCP exited with code '+code));});
         this.proc.stdin.on('error',()=>{});
-        this.proc.stderr.resume();
+        // What the server says on stderr is kept for /mcp (its log), not shown in the transcript.
+        readline.createInterface({input:this.proc.stderr}).on('line',line=>this.log(line.slice(0,500)));
         const rl=readline.createInterface({input:this.proc.stdout});
         rl.on('line',line=>this.line(line));
         const init=await this.request('initialize',{protocolVersion:'2024-11-05',capabilities:{},clientInfo:{name:'codico-cli',version:'1.0.0'}});
@@ -216,19 +243,88 @@ class Connection {
 export class StdioMcp {
     private readonly connections=new Map<string,Connection>();
     readonly tools:StdioMcpTool[]=[];
-    constructor(private readonly workspace:string,private readonly approve:CliApproval) {}
+    /** Every configured server, connected or not, with what happened to it. */
+    private readonly servers=new Map<string,{cfg:StdioServerConfig;status:McpServerStatus;log:string[];challenge?:string}>();
 
-    async connect(configs:StdioServerConfig[]):Promise<string[]> {
+    /** `disabled`: servers turned off for this folder (/mcp); they are listed but not started. */
+    constructor(private readonly workspace:string,private readonly approve:CliApproval,private readonly disabled:ReadonlySet<string>=new Set()) {}
+
+    private entry(cfg:StdioServerConfig){
+        let entry=this.servers.get(cfg.name);
+        if(!entry){
+            entry={cfg,log:[],status:{name:cfg.name,target:cfg.url??[cfg.command,...cfg.args].join(' '),remote:!!cfg.url,state:'off',tools:0}};
+            this.servers.set(cfg.name,entry);
+        }
+        entry.cfg=cfg;
+        return entry;
+    }
+
+    /** Start (or connect to) servers; `trusted`: the user just asked for it in /mcp, so it is not asked again. */
+    async connect(configs:StdioServerConfig[],trusted=false):Promise<string[]> {
         const issues:string[]=[];
         for(const cfg of configs){
             if (this.connections.has(cfg.name)) { continue; }
-            const accepted=await this.approve('command',cfg.url?'Connect to MCP server '+cfg.name+' at '+cfg.url:'Start MCP server '+cfg.name+': '+cfg.command+' '+cfg.args.join(' '));
-            if (!accepted){issues.push('MCP server '+cfg.name+' not approved');continue;}
-            const c=new Connection(cfg,this.workspace);
-            try {await c.connect();this.connections.set(cfg.name,c);this.tools.push(...c.tools);}
-            catch(error){await c.close();issues.push('MCP '+cfg.name+': '+String(error));}
+            const entry=this.entry(cfg);
+            if (this.disabled.has(cfg.name)&&!trusted){entry.status={...entry.status,state:'off',tools:0,error:undefined};continue;}
+            const accepted=trusted||await this.approve('command',cfg.url?'Connect to MCP server '+cfg.name+' at '+cfg.url:'Start MCP server '+cfg.name+': '+cfg.command+' '+cfg.args.join(' '));
+            if (!accepted){entry.status={...entry.status,state:'denied',tools:0,error:'not approved'};issues.push('MCP server '+cfg.name+' not approved');continue;}
+            const log=(line:string):void=>{entry.log.push(`${new Date().toISOString().slice(11,19)} ${line}`);if(entry.log.length>LOG_LINES){entry.log.shift();}};
+            const c=new Connection(cfg,this.workspace,log);
+            try {
+                await c.connect();
+                this.connections.set(cfg.name,c);this.tools.push(...c.tools);
+                entry.status={...entry.status,state:'connected',tools:c.tools.length,error:undefined};
+                entry.challenge=undefined;
+                log(`connected, ${c.tools.length} tool${c.tools.length===1?'':'s'}`);
+            }
+            catch(error){
+                await c.close();
+                if(error instanceof McpAuthRequired){
+                    entry.challenge=error.challenge;
+                    entry.status={...entry.status,state:'sign-in',tools:0,error:'sign-in needed'};
+                    issues.push(`MCP server ${cfg.name} needs you to sign in: type /mcp`);
+                }else{
+                    const message=error instanceof Error?error.message:String(error);
+                    log('failed: '+message);
+                    entry.status={...entry.status,state:'failed',tools:0,error:message.slice(0,300)};
+                    issues.push('MCP '+cfg.name+': '+message);
+                }
+            }
         }
         return issues;
+    }
+
+    /** The configured servers and how each is doing. */
+    get statuses():McpServerStatus[] { return [...this.servers.values()].map(entry=>({...entry.status})); }
+
+    /** What a server said lately (its stderr, connection errors). */
+    log(name:string):string[] { return [...(this.servers.get(name)?.log??[])]; }
+
+    /** Stop a server and take its tools away (it stays configured). */
+    async stop(name:string,state:McpServerState='off'):Promise<void> {
+        const conn=this.connections.get(name);
+        this.connections.delete(name);
+        for(let i=this.tools.length-1;i>=0;i--){if(this.tools[i].server===name){this.tools.splice(i,1);}}
+        await conn?.close();
+        const entry=this.servers.get(name);
+        if(entry){entry.status={...entry.status,state,tools:0,error:undefined};}
+    }
+
+    /** Stop and start a server again; returns what went wrong, if anything. */
+    async restart(name:string):Promise<string|undefined> {
+        const entry=this.servers.get(name);
+        if(!entry){return 'No MCP server named '+name;}
+        await this.stop(name);
+        const [issue]=await this.connect([entry.cfg],true);
+        return issue;
+    }
+
+    /** Sign in to a remote server in the browser, then connect to it again. */
+    async signIn(name:string,options:SignInOptions):Promise<string|undefined> {
+        const entry=this.servers.get(name);
+        if(!entry?.cfg.url){return 'Only remote (http) MCP servers have a sign-in';}
+        await signIn(entry.cfg.url,entry.challenge??'',options);
+        return this.restart(name);
     }
 
     get prompt():string {

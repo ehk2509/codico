@@ -49,11 +49,15 @@ Before each chat session Codico asks how it should work in the folder; the folde
 | Mode | What Codico does |
 | --- | --- |
 | **Ask** (`--ask`) | Reads and searches your code and answers questions. Cannot change files or run commands. |
-| **Plan** (`--plan`) | Read-only, enforced whatever mode you came from. Writes a numbered plan naming the files affected, then asks **"Carry out this plan?"**: *Yes, with Agent*, *Yes, with Auto*, or *keep planning*, in which case your next message revises the plan. `/plan <task>` does the same from any mode. |
+| **Plan** (`--plan`) | Read-only, enforced whatever mode you came from. Writes a numbered plan naming the files affected, then asks **"Carry out this plan?"**: *Yes, with Agent*, *Yes, with Auto*, *Save it as a file* (in `.codico/plans/`, to carry out later with `/plan run`), or *keep planning*, in which case your next message revises the plan. `/plan <task>` does the same from any mode. |
 | **Agent** | Edits files and runs commands, asking before each one. |
 | **Auto** (`--auto`) | Agent without approvals. A warning is shown when it is turned on; use it only in folders you trust. |
 
 Flags skip the startup question. `--allow-edits` (edit files, no commands) and `--allow-commands` remain available, mainly for scripts. Folder choices are kept in `~/.codico/workspaces.json`.
+
+**A model for plans.** Plans can be written by another model than the one that carries them out: a strong reasoning
+model plans, a fast one edits. Set it with `/model plan` (a list), `/model plan <id>`, `--plan-model <id>` or
+`codico config set planModel <id>`; `/model plan off` goes back to one model. The status line names the model at work.
 
 ## Using the terminal
 
@@ -68,7 +72,17 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 ✓ Done · 18.4s · 7 tools · 10.8k in · 1.3k out
 ```
 
-**Approvals** show the change as a colored diff and take one key: **Enter** (or `y`) approves, **Esc** (or `n`) denies, `a` approves that kind of action for the rest of the session. Only keys pressed after the approval appears count, so text typed while Codico works can never approve anything.
+**Approvals** show the change as a colored diff and take one key:
+
+| Key | Effect |
+| --- | --- |
+| **Enter** (or `y`) | Approve |
+| **Esc** (or `n`) | Deny |
+| **Tab** | Deny and say why: type what to do instead in the box; Codico reads it with the refusal and tries again |
+| `e` | Change it before it happens. A file change opens in your editor (`$VISUAL`, `$EDITOR`, VS Code, else Notepad or vi): save and close it, and your version is written. A command is put in the box to edit: Enter runs your version. Codico is told what you changed |
+| `a` | Approve, and stop asking for that kind of action this session (file edits, read-only commands, all commands, MCP tools, browser actions or web pages); `/permissions` shows and changes them |
+
+Only keys pressed after the approval appears count, so text typed while Codico works can never approve anything.
 
 | Input | Effect |
 | --- | --- |
@@ -81,6 +95,8 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | Shift+Tab | Switch mode |
 | typing during a turn | Message Codico while it works (see below); `!command` runs at once |
 | Esc | Stop the turn (when the box is empty) |
+| Esc Esc | In the empty box: go back to before an earlier request (`/rewind`). With text in the box: clear it |
+| Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
 
 When a reply reaches the model's output limit, Codico runs none of its tool calls (one may be unfinished) and asks the model to continue in smaller steps; after three cut-offs in a row it stops and says so. While the model thinks, the spinner shows the last words of its thinking when the model shares them.
@@ -90,11 +106,22 @@ move between its lines, then through history. Pasted text stays one message. Typ
 under the box and `@` the matching files and agents: ↑↓ to choose, Tab or Enter to take one, Esc to hide the list. `?` in
 the empty box lists every shortcut. Ctrl+O shows full tool output, Ctrl+L clears the screen, Ctrl+D quits.
 
-**The status line** under the box shows the mode and the keys that apply now; on the right, how full the model's context
-window is (`context 34%`), the model and the git branch. File changes appear in the transcript as diffs (`Updated app.js
-· +1 −1` and the changed lines), tables as aligned grids. The terminal tab's title says what Codico is doing, Windows
-Terminal shows progress on the tab, and `codico config set notify true` rings the bell when a long task ends or an
-approval waits.
+**The status line** under the box shows the mode and the keys that apply now; on the right, what this conversation
+changed in your files (`+12 −3`), how full the model's context window is (`context 34%`), the model and the git branch.
+File changes appear in the transcript as diffs (`Updated app.js · +1 −1` and the changed lines), tables as aligned
+grids. A request that changed files ends with a line saying so: `2 files changed · +12 −3 · /diff last to review ·
+/undo to put them back`. While Codico works through a task list, the list stays pinned above the box (one line;
+Ctrl+T shows all of it), and the transcript shows it in full once, then one line per update. When a rule file starts to
+apply, the transcript says so: `Rule applied: .codico/rules/api.md (for src/api/users.ts)`.
+
+File paths in the transcript are links: Ctrl+click (or click, depending on the terminal) opens the file in VS Code when
+it is installed, else with the file's default app. `codico config set links vscode|file|off` chooses.
+
+**Notifications.** The terminal tab's title says what Codico is doing, and Windows Terminal shows progress on the tab.
+With `codico config set notify true`, Codico also notifies you (the bell and a desktop notification) when an approval is
+waiting, when a long task ends (with its last words), and when a command has been running for 30 seconds. Terminals that
+show notifications themselves (iTerm2, WezTerm, ghostty, kitty) get theirs; elsewhere it is a Windows toast, a macOS
+notification or `notify-send` on Linux.
 
 **The input box** stays pinned to the bottom of the terminal, as in Claude Code: the spinner above it, the mode and the keys you can press below it, and everything Codico prints scrolling above. You can type at any time, including while Codico works. Enter sends the message, and Codico reads it at its next step (if the turn ends first, it runs as the next request). `!command` runs at once and Codico sees its output; `/commands` run when the turn ends. Esc, or Ctrl+C on an empty box, stops the turn (Ctrl+C first clears what you typed). If an approval comes up, it takes the keyboard and your draft comes back afterwards.
 
@@ -109,30 +136,50 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 | Command | Does |
 | --- | --- |
 | `/model [id]` | Choose the model from a list (or set it by ID); keeps the conversation and saves it as the default |
+| `/model plan [id\|off]` | The model that writes plans (see [Modes](#modes)) |
 | `/mode [ask\|plan\|agent\|auto]` | Switch mode |
 | `/plan <task>` | Plan read-only, then approve the plan to carry it out |
+| `/plan run [file]` | Carry out a saved plan (without a file: choose one of `.codico/plans/`) |
 | `/review <task>` | Review code for bugs and risks |
-| `/diff` | Show uncommitted changes and untracked files (git) |
+| `/diff [last\|git] [paths] [--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git; `--editor` opens them side by side in VS Code |
 | `/init` | Write an `AGENTS.md` that explains the project to agents (needs Agent) |
 | `/new`, `/clear` | Start a new conversation |
-| `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest) |
+| `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest); the `/resume` list shows favourites first and filters as you type |
 | `/undo` | Put files back as they were before the last request (again: the one before) |
-| `/redo` | Take back the last `/undo` |
-| `/checkpoints` | Go back to before any earlier request of the session |
+| `/redo` | Take back the last `/undo` (or the files of a `/rewind`) |
+| `/rewind` | Go back to before an earlier request: files, conversation or both (Esc Esc; `/checkpoints` also works) |
+| `/permissions` | Choose what Codico may do without asking, for the session or as the folder's default |
+| `/rules` | The instruction and rule files, which apply now, and turning one off for this folder |
+| `/newrule [what]` | Turn a correction or a preference into a rule file |
 | `/compact` | Summarise the conversation into a new session to free up context |
-| `/status`, `/cost` | Model, mode, session, token use and cost (when the provider reports it) |
-| `/skills`, `/mcp` | Project agents and skills; connected MCP tools |
+| `/status`, `/cost` | Model, plan model, mode, what is approved without asking, changes, session, token use and cost (when the provider reports it) |
+| `/skills` | Project agents and skills |
+| `/mcp` | MCP servers: status, tools, log, restart, sign in or out, on or off for this folder |
 | `/verbose` | Show or hide full tool output (also `--verbose`) |
 | `/help`, `/exit` | Short help; quit |
 
-### Undo and checkpoints
+### Undo, rewind and diffs
 
 Before each request that may change files (Agent and Auto modes), Codico records the folder in a git repository of its
 own under `~/.codico/checkpoints` (your project's `.git` is never read or written; git must be installed). `/undo` lists
 the files that changed since, asks, and puts them back: files the request created are deleted, deleted files come back,
-changed files are reverted. `/undo` again goes one request further back, `/checkpoints` picks any point of the session,
-and `/redo` takes the last undo back. Codico is told what was undone, so it does not rely on changes that are gone.
-Checkpoints older than a week are removed.
+changed files are reverted. `/undo` again goes one request further back, and `/redo` takes the last undo back. Codico is
+told what was undone, so it does not rely on changes that are gone. Checkpoints older than a week are removed.
+
+**`/rewind`** (or Esc twice in the empty box) lists the requests of the conversation, newest first (type to filter),
+and goes back to before the one you choose:
+
+- **Files and conversation**: the files as they were then, and the conversation as it was: the request and everything
+  after it are forgotten. The request comes back in the box, so you can change it and send it again.
+- **Conversation only**: the same, but the files stay as they are (Codico is told to read them again).
+- **Files only**: the files go back; the conversation stays, and Codico is told which files changed.
+
+`/redo` takes back the files of a rewind. After `/compact`, the conversation before the summary can no longer be gone
+back to; its files still can.
+
+**`/diff`** shows what this conversation changed in the files, as a diff, with a count per file. `/diff last` shows the
+last request's changes, `/diff git` everything uncommitted in git (with untracked files), and paths narrow any of them
+(`/diff src/api`). `--editor` opens each changed file side by side in VS Code (as it was, and as it is now) instead.
 
 ### Attaching files and images
 
@@ -188,7 +235,10 @@ ranges and steps) and run as jobs while `codico schedule run` is running.
 ### Saved conversations
 
 ```sh
-codico history                  # this folder's conversations, newest first (--json, --limit n)
+codico history                  # this folder's conversations: favourites (★) first, then the newest (--json, --limit n)
+codico history --starred        # favourites only
+codico history search oauth callback          # conversations that mention all of these words, with the line that does
+codico history star <id>        # mark a favourite (unstar takes it back)
 codico history show <id>
 codico history export <id> -o review.html     # or a .md name for Markdown
 codico history rename <id> "Login page"
@@ -196,7 +246,7 @@ codico history delete <id>
 codico --resume <id>            # continue one; codico -c continues the latest
 ```
 
-An id can be shortened to its first characters.
+An id can be shortened to its first characters. Starring or renaming a conversation does not make it the latest.
 
 ### API keys, local models, MCP servers and skills
 
@@ -211,6 +261,7 @@ codico local rm qwen2.5-coder:7b
 
 codico mcp add files -- npx -y @modelcontextprotocol/server-filesystem .
 codico mcp add docs https://example.com/mcp --header "Authorization: Bearer ${DOCS_TOKEN}"
+codico mcp login docs           # sign in to a remote server in the browser (OAuth); logout forgets the tokens
 codico mcp list  ·  codico mcp remove files
 
 codico skill add owner/repo     # every folder with a SKILL.md in that repository (--global: for every project)
@@ -220,9 +271,19 @@ codico update                   # the latest npm release, or pull and rebuild a 
 ```
 
 Saved keys are used when the environment has none (an environment variable wins). The key file is readable only by
-you. MCP servers can be local commands (stdio) or remote URLs (streamable HTTP; `${VARIABLE}` in a header is read from
-the environment); they start only with `--allow-mcp`, and each start and tool call asks first. Skills are instructions
-the agent reads: look through what you install.
+you. Skills are instructions the agent reads: look through what you install.
+
+**MCP servers** can be local commands (stdio) or remote URLs (streamable HTTP; `${VARIABLE}` in a header is read from
+the environment). They start with `--allow-mcp`, or from the chat: `/mcp` offers to start the folder's servers. Each
+start and each tool call asks first. `/mcp` lists every server with its state (connected, failed, not approved, needs
+sign-in, off) and, for one, shows its tools and its log (what it wrote to stderr, and its errors), restarts it, starts
+it, signs in or out, or turns it off for this folder (it then no longer starts here; `/mcp` turns it back on).
+
+A remote server that answers 401 needs a sign-in: `/mcp` (or `codico mcp login <name>`) opens its sign-in page in the
+browser. Codico follows the MCP authorization flow: it finds the server's authorization server, registers itself there,
+signs in with PKCE through a one-time address on `127.0.0.1`, and keeps the tokens in `~/.codico/mcp-auth.json`
+(readable only by you), refreshing them when they expire. A server that does not let applications register needs its
+token as a header instead (`--header "Authorization: Bearer …"`).
 
 ### Instructions, rules and hooks
 
@@ -237,8 +298,14 @@ paths: ["src/api/**", "*.sql"]
 Validate every request body before using it.
 ```
 
-Such a rule joins the instructions once the conversation reads, changes or mentions a matching file. Project rules come
-after global ones, so they win a conflict.
+Such a rule joins the instructions once the conversation reads, changes or mentions a matching file, and the transcript
+says so (`Rule applied: …`). Project rules come after global ones, so they win a conflict.
+
+`/rules` lists every instruction and rule file Codico found, whether it applies now (and for which file), and turns one
+off or on for this folder (saved in `~/.codico/workspaces.json`, not in the project). `/newrule` turns a correction or a
+preference into a rule file: say what Codico should always (or never) do (`/newrule use pnpm, never npm`), and the model
+writes the rule from that and the conversation; you read it, then save it for this project (`.codico/rules/`) or for
+every project (`~/.codico/rules/`), or not at all.
 
 Hooks are commands a project runs around the agent's edits and commands, declared in `.codico/hooks.json` (the same
 file the editor extension uses): `beforeEdit` and `beforeCommand` can refuse (a non-zero exit), `afterEdit` and
@@ -246,7 +313,22 @@ file the editor extension uses): `beforeEdit` and `beforeCommand` can refuse (a 
 hook runs only once you allowed it: asked once per hook in the terminal (remembered for the folder, even in Auto mode),
 or all of them with `--allow-hooks`. Without a terminal or that option, hooks do not run.
 
-`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `ollamaUrl`, `maxSteps`, `effort`, `verbose`); `codico --version` prints the version.
+`codico config list|get|set|unset` manages `~/.codico/config.json` (`model`, `planModel`, `ollamaUrl`, `maxSteps`, `effort`, `verbose`, `notify`, `links`); `codico --version` prints the version.
+
+### What Codico may do without asking
+
+In Agent mode every change and command asks first. `/permissions` lists the kinds of action that can be approved
+without asking: file edits, read-only commands, all commands, MCP tool calls, browser actions, and web pages and
+searches. Enter turns one on or off for the session; *Save as this folder's default* keeps the choice for each session in
+the folder (in `~/.codico/workspaces.json`). `a` on an approval does the same as turning that kind on for the session.
+
+**Read-only commands** are the ones that can only look: `git status`, `git diff`, `git log`, `git show`, listing branches
+and tags, `ls`, `dir`, `cat`, `head`, `grep`, `rg`, `find` and the like, and `--version` of the usual tools. The check is
+narrow on purpose: a command still asks when it chains or redirects (`;`, `&&`, `|`, `>`), expands variables or
+substitutes commands (`$`, `%`, backticks), names a file outside the folder (an absolute path, `..`, `~`) or a secret
+(`.env`, keys, `.ssh`, credentials), uses an option that writes or runs another program (`git diff --output`,
+`find -exec`, `rg --pre`) or searches files the project ignores (`grep -r`, `rg --hidden`), or is anything it does not
+recognise.
 
 ## How the agent works on a change
 
@@ -272,7 +354,7 @@ A zero exit code alone does not establish test coverage. For automation that req
 
 ## Permissions and security
 
-In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
+In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval, except the kinds you chose to approve without asking (`/permissions`, or `a` on an approval). Starting an MCP server and running a project hook always ask. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
 
 In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (reloaded before workspace tools run), rejects symlink traversal, and truncates tool output. Shell commands still have the operating-system rights of the user running Codico and are **not** fully sandboxed: use Auto and `--yes` only in folders and environments you trust.
 
@@ -284,7 +366,7 @@ CI already runs the main Node.js suite on `ubuntu-latest`, `windows-latest` and 
 
 The current implementation includes workspace-scoped persistent sessions (`--resume last`, `/sessions`, `/resume`, `/new`),
 project instructions (`AGENTS.md`, `.codico/instructions.md`), project agents and skills,
-approval-gated MCP servers (`--allow-mcp`), approval-gated external web fetch and search (`--allow-web`),
+approval-gated MCP servers (`--allow-mcp`, or started from `/mcp`), approval-gated external web fetch and search (`--allow-web`),
 Playwright browser tools (`--allow-browser`), project memory (`remember`), read-only delegated subagents,
 lexical symbol search, local TypeScript diagnostics, and authenticated Claude Code / Codex provider modes.
 

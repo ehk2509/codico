@@ -101,8 +101,11 @@ function excluded(name: string): boolean {
     return parts.some((_, i) => ignoredByRules(exclusions, parts.slice(0, i + 1).join('/')));
 }
 
-/** Records the folder as it is now. Returns the snapshot's id, or undefined when git is missing or failed. */
-export async function takeSnapshot(storageRoot: string, workTree: string, label: string): Promise<string | undefined> {
+/**
+ * Records the folder as it is now. Returns the snapshot's id, or undefined when git is missing or failed.
+ * `named: false` records it without a name: a state looked at once (to compare with), not one to go back to.
+ */
+export async function takeSnapshot(storageRoot: string, workTree: string, label: string, named = true): Promise<string | undefined> {
     const shadow = shadowDir(storageRoot, workTree);
     if (!await ensureRepository(shadow, workTree)) { return undefined; }
     // Drop newly ignored files even if they were tracked by an earlier checkpoint.
@@ -119,8 +122,37 @@ export async function takeSnapshot(storageRoot: string, workTree: string, label:
     if (!tree) { return undefined; }
     const commit = sha((await run(shadow, workTree, ['commit-tree', tree, '-m', label.slice(0, 200) || 'checkpoint'])).stdout);
     if (!commit) { return undefined; }
-    const named = await run(shadow, workTree, ['update-ref', `${SNAPSHOT_REFS}${Date.now()}-${commit.slice(0, 12)}`, commit]);
-    return named.ok ? commit : undefined;
+    if (!named) { return commit; }
+    const ref = await run(shadow, workTree, ['update-ref', `${SNAPSHOT_REFS}${Date.now()}-${commit.slice(0, 12)}`, commit]);
+    return ref.ok ? commit : undefined;
+}
+
+/** Lines added and removed per file between two snapshots (binary files count no lines). */
+export interface FileStat { path: string; added: number; removed: number }
+
+export async function statsBetween(storageRoot: string, workTree: string, older: string, newer: string, paths: string[] = []): Promise<FileStat[]> {
+    const diff = await run(shadowDir(storageRoot, workTree), workTree, ['diff', '--numstat', '--no-renames', '-z', older, newer, '--', ...paths]);
+    if (!diff.ok) { throw new Error('Cannot compare checkpoint trees'); }
+    const stats: FileStat[] = [];
+    for (const entry of diff.stdout.split('\0').filter(Boolean)) {
+        const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
+        if (match) { stats.push({ path: match[3], added: Number(match[1]) || 0, removed: Number(match[2]) || 0 }); }
+    }
+    return stats;
+}
+
+/** The unified diff between two snapshots, as plain text (no colour, no pager, no external diff tools). */
+export async function diffBetween(storageRoot: string, workTree: string, older: string, newer: string, paths: string[] = []): Promise<string> {
+    const diff = await run(shadowDir(storageRoot, workTree), workTree, ['diff', '--no-color', '--no-ext-diff', '--no-renames', older, newer, '--', ...paths]);
+    if (!diff.ok) { throw new Error('Cannot compare checkpoint trees'); }
+    return diff.stdout;
+}
+
+/** A file's content in a snapshot, or undefined when the snapshot does not have it. */
+export async function fileInSnapshot(storageRoot: string, workTree: string, snapshot: string, file: string): Promise<Buffer | undefined> {
+    if (!sha(snapshot) || file.startsWith('-') || file.includes('\0')) { return undefined; }
+    const shown = await run(shadowDir(storageRoot, workTree), workTree, ['show', `${snapshot}:${file}`]);
+    return shown.ok ? Buffer.from(shown.stdout, 'utf8') : undefined;
 }
 
 /**

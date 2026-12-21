@@ -101,6 +101,8 @@ export class Footer {
     panel: () => string[] = () => [];
     /** Gray text shown in the empty box. */
     placeholder: () => string = () => '';
+    /** Rows above the activity line: the agent's task list while it works. */
+    todo: () => string[] = () => [];
 
     constructor(
         private readonly out: NodeJS.WriteStream,
@@ -198,15 +200,17 @@ export class Footer {
         const panel = this.panel().slice(0, maxPanel).map(row => truncate(row, width));
         const rule = p.gray('─'.repeat(width));
         const bottom = panel.length ? panel : [this.statusLine(width)];
+        // The task list takes what room is left, at most a quarter of the screen.
+        const todo = this.todo().slice(0, Math.max(0, Math.min(8, Math.floor(total / 4) - 1))).map(row => truncate(row, width));
         // In a very short terminal the panel rows go first; the input box always stays.
-        const lines = [this.activity ? truncate(this.activity, width) : '', rule, ...layout.rows, rule, ...bottom];
+        const lines = [...todo, this.activity ? truncate(this.activity, width) : '', rule, ...layout.rows, rule, ...bottom];
         this.reserve(lines.length);
         lines.length = Math.min(lines.length, this.height);
         const top = total - this.height + 1;
         let frame = '\x1b[?25l';
         lines.forEach((text, i) => { frame += `\x1b[${top + i};1H\x1b[2K${text}`; });
         this.raw(frame);
-        this.cursorAt = { row: top + 2 + layout.cursorRow, column: layout.cursorColumn + 1 };
+        this.cursorAt = { row: top + todo.length + 2 + layout.cursorRow, column: layout.cursorColumn + 1 };
         this.placeCursor();
     }
 

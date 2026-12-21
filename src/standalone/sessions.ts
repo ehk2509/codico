@@ -50,10 +50,22 @@ export interface SavedSession {
     history: ChatMessage[];
     /** A name the user gave the conversation (codico history rename). */
     title?: string;
+    /** Marked as a favourite (codico history star): listed first. */
+    starred?: boolean;
 }
 
 /** What a session list shows: when, which model, and a name (its title, or what was last asked). */
-export interface SessionSummary { id: string; model: string; updatedAt: string; title: string; requests: number }
+export interface SessionSummary { id: string; model: string; updatedAt: string; title: string; requests: number; starred: boolean }
+
+/** A conversation that mentions what was searched for, with the line that does. */
+export interface SessionMatch extends SessionSummary { excerpt: string }
+
+/** The list entry of a conversation: its title (or what was last asked), how many requests, starred or not. */
+export function summarize(session: SavedSession): SessionSummary {
+    const asked = typedRequests(session.history, 120);
+    const title = session.title?.trim() || (asked.length ? asked[asked.length - 1].replace(/\s+/g, ' ').trim() : '(empty)');
+    return { id: session.id, model: session.model, updatedAt: session.updatedAt, title, requests: asked.length, starred: !!session.starred };
+}
 
 export class SessionStore {
     readonly root: string;
@@ -85,11 +97,12 @@ export class SessionStore {
         return { version: 1, id: randomUUID(), workspace: this.workspace, model, updatedAt: new Date().toISOString(), history: [] };
     }
 
-    save(session: SavedSession): void {
+    /** `touch: false` keeps the conversation's time (a rename or a star is not new activity). */
+    save(session: SavedSession, touch = true): void {
         if (session.workspace !== this.workspace || session.version !== 1) { throw new Error('Session workspace mismatch'); }
         const target = this.file(session.id);
         this.ensureDir();
-        const updated: SavedSession = { ...session, updatedAt: new Date().toISOString(),
+        const updated: SavedSession = { ...session, updatedAt: touch ? new Date().toISOString() : session.updatedAt,
             history: sessionTail(session.history) };
         const serialized = JSON.stringify(updated);
         if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) { throw new Error('Session too large to persist'); }
@@ -131,12 +144,31 @@ export class SessionStore {
         for (const name of fs.readdirSync(this.root).filter(x => SESSION_ID.test(x.replace(/\.json$/, '')) && x.endsWith('.json'))) {
             try {
                 const session = this.load(name.slice(0, -5));
-                const asked = typedRequests(session.history, 120);
-                const title = session.title?.trim() || (asked.length ? asked[asked.length - 1].replace(/\s+/g, ' ').trim() : '(empty)');
-                result.push({ id: session.id, model: session.model, updatedAt: session.updatedAt, title, requests: asked.length });
+                result.push(summarize(session));
             } catch { /* ignore corrupt sessions */ }
         }
         return result.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 300);
+    }
+
+    /**
+     * Conversations that mention every word searched for (in their title, what was asked or what was
+     * answered, case ignored), newest first, each with the line where it first appears.
+     */
+    search(query: string): SessionMatch[] {
+        const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+        if (!words.length) { return []; }
+        const found: SessionMatch[] = [];
+        for (const summary of this.list()) {
+            let session: SavedSession;
+            try { session = this.load(summary.id); } catch { continue; }
+            const texts = [session.title ?? '', ...typedRequests(session.history, 4000),
+                ...session.history.filter(m => m.role === 'assistant').map(m => messageText(m).slice(0, 8000))];
+            const all = texts.join('\n').toLowerCase();
+            if (!words.every(word => all.includes(word))) { continue; }
+            const line = texts.join('\n').split('\n').find(l => l.toLowerCase().includes(words[0])) ?? '';
+            found.push({ ...summary, excerpt: line.replace(/\s+/g, ' ').trim().slice(0, 160) });
+        }
+        return found;
     }
 
     latest(): SavedSession | undefined {
