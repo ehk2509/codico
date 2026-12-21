@@ -101,6 +101,46 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       assert.doesNotMatch(session.text(), /❯ \s*\n\s*agent ❯ \s*\n/, 'the Enter of the last question is not an empty message');
     }),
 
+    t.test('a first run downloads a free model, or connects to another local server', async t => {
+      const env = Object.fromEntries(Object.keys(process.env).filter(name => /_API_KEY$/.test(name)).map(name => [name, '']));
+      const nowhere = tempDir(t, 'codico-term-path-');
+      Object.assign(env, { PATH: nowhere, Path: nowhere });
+      const cwd = tempDir(t, 'codico-term-');
+      const settings = home => JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8'));
+
+      // Ollama runs, without a model yet.
+      const ollama = await fakeModel(t, script, []);
+      const first = tempDir(t, 'codico-term-home-');
+      const download = start(t, { url: ollama.url, cwd, home: first, env, args: ['--ollama-url', ollama.url] });
+      await download.until(/2\. With a free model on this computer/, 'the choices');
+      await download.send('2');
+      await download.until(/has no model yet\. Download qwen2\.5-coder:7b\?/, 'the offer');
+      await download.send(KEYS.enter);
+      await download.until(/40%[\s\S]*qwen2\.5-coder:7b is ready[\s\S]*How should Codico work/, 'the download');
+      assert.equal(settings(first).model, 'ollama/qwen2.5-coder:7b');
+      await download.send(KEYS.enter);
+      await download.until(READY, 'the prompt');
+      await download.type('hello', KEYS.enter);
+      await download.until(/A short answer\./, 'an answer from it');
+
+      // Another server, at an address of its own; nothing answers at the usual one.
+      const server = await fakeModel(t, script, ['local-model']);
+      const second = tempDir(t, 'codico-term-home-');
+      const connect = start(t, { url: server.url, cwd, home: second, env, args: ['--ollama-url', 'http://127.0.0.1:9'] });
+      await connect.until(/4\. With another local server/, 'the choices');
+      await connect.send('4');
+      await connect.until(/Address: /, 'the question for the address');
+      await connect.type(server.url.replace('http://', '') + '/v1', KEYS.enter);
+      await connect.until(/Which model on this server\?[\s\S]*local-model/, 'its models');
+      await connect.send(KEYS.enter);
+      await connect.until(/How should Codico work/, 'the mode question');
+      assert.deepEqual([settings(second).model, settings(second).ollamaUrl], ['ollama/local-model', server.url]);
+      await connect.send(KEYS.enter);
+      await connect.until(READY, 'the prompt');
+      await connect.type('hello', KEYS.enter);
+      await connect.until(/A short answer\./, 'an answer from it');
+    }),
+
     t.test('typing searches the model list; a digit does not choose', async t => {
       const models = Array.from({ length: 40 }, (_, i) => `model-${String(i + 1).padStart(2, '0')}`);
       const { home, session } = await setUp(t, { models: ['test-model', ...models] });

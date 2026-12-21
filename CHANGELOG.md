@@ -2,21 +2,26 @@
 
 All notable changes to Codico will be documented in this file.
 
-## Unreleased
+## 0.14.0 - 2026-12-21
 
 ### Added
 
 - Standalone CLI, **live output**: while a command runs, the last lines it prints are shown above the box. The two-minute limit can be changed (`codico config set commandTimeout`, `--command-timeout`), and a command that reached it, or that you stopped, says so instead of "Exited with code 1".
-- Standalone CLI, **always allow a command**: `a` on a command offers to stop asking about exactly this command, or about the same one with any arguments (`npm test *`), in this folder. Before, it allowed every command at once; that is still offered. A remembered command asks again when the request has read web, browser or MCP content. `/permissions` lists them, forgets them and adds new ones.
+- Standalone CLI, **always allow a command**: `a` on a command offers to stop asking about exactly this command, or about the same one with any arguments (`npm test *`), in this folder. A remembered command asks again when the request has read web, browser or MCP content. `/permissions` lists them, forgets them and adds new ones.
 - Standalone CLI, **questions with answers to choose from**: when Codico asks you something, the answers are a menu, for one or several. In `codico agent` runs, where nobody can answer, the model is told to decide and to say what it assumed.
-- Standalone CLI, **images from the clipboard**: Ctrl+V (or Alt+V) attaches a screenshot, and an image file can be dropped on the terminal from anywhere. A model that cannot see images is said so, with a choice of another.
+- Standalone CLI, **images from the clipboard**: Ctrl+V (or Alt+V) attaches a screenshot, and an image file can be dropped on the terminal from anywhere. When the model cannot see images, Codico says so and offers another.
 - Standalone CLI, **`/effort`**: how hard the model thinks, during a conversation. The level now also reaches Claude Code and Codex logins, which always ran at medium.
 - Standalone CLI, **Ctrl+R** searches what you typed before.
+- Standalone CLI, **first run**: when no model is set up yet, Codico offers the ways to get one and carries each through: paste an API key (hidden, saved for you), download a free local model with Ollama, use your Claude Code or Codex login, or connect to another local server. `/model` has "Add an API key" and "Use another local server" too.
+- Standalone CLI, **tool output in full**: Ctrl+O opens what commands printed, the files read and the diffs, in a view that scrolls.
+- Standalone CLI: a mistyped command suggests the one that was probably meant.
 - SDK: `toolOutput` events, `commandTimeoutSeconds` and `canAsk`.
 
-- Standalone CLI, first run: when no model is set up yet, Codico offers the ways to get one and carries each through: paste an API key (hidden, saved for you), download a free local model with Ollama, use your Claude Code or Codex login, or connect to another local server. `/model` has "Add an API key" and "Use another local server" too.
-- Standalone CLI: Ctrl+O opens what commands printed, the files read and the diffs in full, in a view that scrolls. Before, it only changed how later output was printed; `/verbose` still does that.
-- Standalone CLI: a mistyped command suggests the one that was probably meant.
+### Changed
+
+- Standalone CLI: `a` on a command used to allow every command for the session at once. It now opens a short menu, with that as the last choice.
+- Standalone CLI: Ctrl+O used to switch full output on for later steps. That is `/verbose` now.
+- The guide and the README of the npm package cover all of this, and link to the repository's new address.
 
 ### Fixed
 

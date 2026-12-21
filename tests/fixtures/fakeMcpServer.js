@@ -5,8 +5,15 @@
 const fs = require('node:fs');
 const [mode, statusFile] = process.argv.slice(2);
 const status = { pid: process.pid, pingAnswered: false, cancelled: null };
-// Written atomically: the test may read the file while it is being replaced
-const save = () => { if (statusFile) { fs.writeFileSync(statusFile + '.tmp', JSON.stringify(status)); fs.renameSync(statusFile + '.tmp', statusFile); } };
+// Written atomically: the test may read the file while it is being replaced. Windows refuses to replace a
+// file that is open (the test polls it), so that is tried again in a moment.
+const save = () => {
+  if (!statusFile) { return; }
+  for (let attempt = 0; ; attempt++) {
+    try { fs.writeFileSync(statusFile + '.tmp', JSON.stringify(status)); fs.renameSync(statusFile + '.tmp', statusFile); return; }
+    catch (error) { if (attempt === 100) { throw error; } Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); }
+  }
+};
 save();
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
 let buf = '';
