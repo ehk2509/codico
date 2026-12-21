@@ -52,12 +52,15 @@ test('read-only commands are recognised; anything that could write, run somethin
     'grep -d recurse key .', 'grep -nr key .', 'grep -e -- -r .', 'rg -nuu key', 'rg -g "*" x', 'rg --hostname-bin ./x key', 'tree -o x', 'tree -R',
     'file -C -m x', 'diff -rN . src',
     // Files a wildcard, a folder or git would reach
-    'cat .e\\nv', 'cat .en[v]', 'cat .envrc', 'grep key .en*', 'rg x .en*', 'rg x .git', 'git grep --no-index key', 'git grep --untracked x', 'git diff --no-index a b',
+    'cat .en[v]', 'cat .envrc', 'grep key .en*', 'rg x .en*', 'rg x .git', 'git grep --no-index key', 'git grep --untracked x', 'git diff --no-index a b',
     'git config --list --file x',
     // Programs or settings the project chooses
     'git -C src status', 'make version', 'node version', 'bun version', 'cargo --version', 'yarn --version', 'constructor x', 'cat\u00a0x y']) {
     assert.equal(m.isReadOnlyCommand(command), false, command);
   }
+  // .env to a POSIX shell; on Windows the file nv of a folder .e
+  assert.equal(m.isReadOnlyCommand('cat .e\\nv', undefined, false), false);
+  assert.equal(m.isReadOnlyCommand('cat .e\\nv', undefined, true), true);
 });
 
 test('read-only commands on Windows: cmd.exe quoting, its separators and short names', () => {
