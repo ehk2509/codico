@@ -24,15 +24,15 @@ export function locate(binary:string, envVar:string, packageName:string, script:
 }
 
 export function streamAuthenticatedCli(
-    model:string,history:ChatMessage[],prompt:string,signal:AbortSignal
+    model:string,history:ChatMessage[],prompt:string,signal:AbortSignal,effort:'low'|'medium'|'high'='medium'
 ):AsyncIterable<StreamChunk> {
     if (model.startsWith('claude-code/')) {
         const cli=locate('claude','CODICO_CLAUDE_PATH','@anthropic-ai/claude-code','cli.js');
-        return streamClaudeCode(cli,history,model.slice('claude-code/'.length),undefined,signal,'medium',prompt);
+        return streamClaudeCode(cli,history,model.slice('claude-code/'.length),undefined,signal,effort,prompt);
     }
     if (model.startsWith('chatgpt/')) {
         const cli=locate('codex','CODICO_CODEX_PATH','@openai/codex','bin/codex.js');
-        return streamChatGPT(cli,history,model.slice('chatgpt/'.length),undefined,signal,'medium',
+        return streamChatGPT(cli,history,model.slice('chatgpt/'.length),undefined,signal,effort,
             prompt + '\nNever call Codex built-in apply_patch or request_user_input; those tools are not provided by Codico.');
     }
     throw new Error('Unsupported CLI provider: '+model);

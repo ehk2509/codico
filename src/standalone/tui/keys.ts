@@ -67,6 +67,8 @@ export class KeyRouter {
     blocked: () => boolean = () => false;
     /** Text was pasted (marked as such by the terminal): it is in the line from `start` to `end`. */
     pasted: (start: number, end: number) => void = () => undefined;
+    /** A paste without text: some terminals send one when the clipboard holds an image. */
+    pastedNothing: () => void = () => undefined;
 
     constructor(private readonly input: KeySource, private readonly target: EditableLine, private readonly changed: () => void) {
         // Take readline's keypress listener off the input and call it ourselves, after the handlers.
@@ -93,8 +95,10 @@ export class KeyRouter {
         if (this.blocked()) { this.pasting = false; this.heldReturn = undefined; return; }
         if (key.name === 'paste-start') { this.pasting = true; this.lastWasReturn = false; this.pasteStart = this.target.cursor; return; }
         if (key.name === 'paste-end') {
-            if (this.pasting && this.target.cursor > this.pasteStart) { this.pasted(this.pasteStart, this.target.cursor); }
+            const wasPasting = this.pasting;
             this.pasting = false;
+            if (wasPasting && this.target.cursor > this.pasteStart) { this.pasted(this.pasteStart, this.target.cursor); }
+            else if (wasPasting) { this.pastedNothing(); }
             this.changed();
             return;
         }

@@ -71,16 +71,19 @@ Shift+Tab changes how much Codico may do:
 | **Agent** | Edits files and runs commands, asking before each one. |
 | **Auto** | Works without asking. Only for folders you trust. |
 
-In Agent mode, `/permissions` chooses what no longer needs asking, such as commands that only read. Commands you allow run with your account's rights and are not sandboxed.
+In Agent mode, press `a` on a command to always allow it in this folder, such as `npm test` with any arguments. `/permissions` shows and changes what no longer needs asking. Commands you allow run with your account's rights and are not sandboxed.
 
 ## Everyday use
 
 | Type | To |
 | --- | --- |
-| `@src/app.ts` or `@screenshot.png` | attach a file or an image |
+| `@src/app.ts` | attach a file, a folder or an image |
+| Ctrl+V | paste a screenshot |
 | `!npm test` | run a command yourself and share its output |
 | `/diff` | see what changed |
 | `/undo` or `/rewind` | go back |
+| `/effort` | set how hard the model thinks |
+| Ctrl+R | search what you typed before |
 | `/resume` | open an earlier conversation |
 | `/` or `?` | see every command or shortcut |
 
@@ -148,12 +151,14 @@ console.log(agent.lastVerification?.status);     // 'passed', 'failed' or 'unver
 | `review` | Like `approve`, but can also give a reason or a replacement: `{ approved, reason, content }` |
 | `ollamaUrl` | Address of a local OpenAI-compatible server |
 | `maxSteps`, `effort` | The most model requests per run, and how hard the model thinks: `'low'`, `'medium'` or `'high'` |
+| `commandTimeoutSeconds` | Seconds a command may run (120 unless set) |
 | `extraInstructions` | Text added to the system prompt |
 
 | Event | Carries |
 | --- | --- |
 | `delta`, `text` | `text`: a piece of the reply as it arrives, then the whole reply |
 | `toolStart`, `toolResult` | `tool`, and `text`: the file or command, then the result. Results also have `ok`. |
+| `toolOutput` | `text`: what a running command prints, as it prints it |
 | `usage` | `promptTokens` and `completionTokens` |
 | `verification` | `report`: whether checks passed after a change |
 

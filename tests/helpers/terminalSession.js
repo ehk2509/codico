@@ -105,7 +105,7 @@ function start(t, { url, cwd, home, args, env = {}, columns = 80, rows = 24 }) {
       if (last) { await session.send(last); }
     },
     /** Wait until something matches after the last match. */
-    async until(pattern, what = String(pattern), ms = 20_000) {
+    async until(pattern, what = String(pattern), ms = process.env.CI ? 20_000 : 8_000) {
       const deadline = Date.now() + ms;
       for (;;) {
         const match = pattern.exec(plain(output).slice(seen));

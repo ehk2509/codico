@@ -113,6 +113,9 @@ export async function modelProblem(model: string, ollamaUrl: string): Promise<st
     return undefined;
 }
 
+/** Providers' ways of saying that the model takes text only. */
+export const IMAGE_REFUSED = /(?:not|n't|cannot|no endpoints found that) support (?:image|vision|multimodal)|image[\w\s'"`.()]{0,60}(?:not (?:be )?support|unsupported|not available|is disabled)|unknown variant `?image_url|missing data required for image input/i;
+
 /** Turn a raw provider/agent error into a short explanation and a next step. */
 export function friendlyError(message: string, model: string, ollamaUrl: string): { title: string; hint?: string; modelIssue?: boolean; stepLimit?: boolean } {
     const raw = message.replace(/\s+/g, ' ').trim();
@@ -130,6 +133,9 @@ export function friendlyError(message: string, model: string, ollamaUrl: string)
     if (key) { return { title: `${key[1]} isn't set.`, hint: 'Add it with /model (Add an API key), set it in your environment, or choose another model', modelIssue: true }; }
     if (/\b401\b|invalid.{0,20}(api )?key|unauthori[sz]ed|authentication/i.test(raw)) {
         return { title: 'The provider rejected the API key.', hint: 'Enter it again with /model (Add an API key), or choose another model', modelIssue: true };
+    }
+    if (IMAGE_REFUSED.test(raw)) {
+        return { title: 'This model cannot see images.', hint: 'Choose one that can with /model, or send the message without the image', modelIssue: true };
     }
     if (/\b429\b|rate.?limit|quota|too many requests/i.test(raw)) {
         return { title: 'The provider is rate-limiting requests.', hint: 'Wait a moment and try again, or choose another model with /model' };

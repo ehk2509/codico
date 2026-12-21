@@ -141,8 +141,8 @@ const MENTION = /(^|\s)@(?:"([^"\n]+)"(:\d+(?:-\d+)?)?|([^\s"']+))/g;
 /** Written as a path: it has an extension, or goes through folders. */
 const LOOKS_LIKE_PATH = /[\\/]|\.[A-Za-z0-9_-]{1,12}$/;
 
-const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+export const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 interface Mention { name: string; start?: number; end?: number; folder: boolean }
 

@@ -27,6 +27,8 @@ export interface SelectOptions<T> {
     filter?: boolean;
     /** Told the one line the menu leaves on the screen when it closes. */
     onClose?: (line: string) => void;
+    /** Leave no line behind (a menu shown again after each choice). */
+    quiet?: boolean;
 }
 
 /** The choices whose label or hint contains every typed word (case ignored), in their order. */
@@ -41,6 +43,16 @@ export function filterChoices<T>(choices: Choice<T>[], query: string): Choice<T>
  * Keys: ↑/↓ (or k/j), 1-9 to jump, Enter to choose, Esc to cancel; with `filter`, typing narrows the list.
  */
 export function select<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions<T>): Promise<T | undefined> {
+    return menu(input, out, paint, options, false).then(chosen => chosen?.[0]);
+}
+
+/** The same list for several values: Space (or the number) marks one, Enter takes the marked ones, or the highlighted one when none is. */
+export function selectMany<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions<T>): Promise<T[] | undefined> {
+    return menu(input, out, paint, options, true);
+}
+
+function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions<T>, many: boolean): Promise<T[] | undefined> {
+    const marked = new Set<Choice<T>>();
     if (!options.choices.length) { return Promise.resolve(undefined); }
     let query = '';
     let shown = options.choices;
@@ -74,30 +86,37 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
             const active = i === index;
             const number = i < 9 && !options.filter ? `${i + 1}.` : '  ';
             const mark = c.current ? p.green(' ' + SYMBOLS.check) : '';
-            const label = active ? p.accent(p.bold(c.label)) : c.label;
+            const box = !many ? '' : marked.has(c) ? p.green('[✓] ') : '[ ] ';
+            const label = box + (active ? p.accent(p.bold(c.label)) : c.label);
             const hint = c.hint ? p.gray('  ' + c.hint) : '';
             lines.push(truncate(`${active ? p.accent(SYMBOLS.prompt) : ' '} ${p.gray(number)} ${label}${mark}${hint}`, width));
         }
         const more = shown.length > visible ? `${index + 1}/${shown.length} · ` : '';
-        lines.push(truncate(p.gray(`  ${more}${options.footer ?? '↑↓ to move · enter to choose · esc to cancel'}`), width));
+        lines.push(truncate(p.gray(`  ${more}${options.footer ?? (many ? '↑↓ to move · space to mark · enter when done · esc to cancel' : '↑↓ to move · enter to choose · esc to cancel')}`), width));
         out.write(lines.join('\n') + '\n');
         drawn = lines;
     };
 
     return new Promise(resolve => {
-        const finish = (value: T | undefined, label?: string): void => {
+        const finish = (chosen: Choice<T>[] | undefined): void => {
             input.off('keypress', onKey);
             out.off?.('resize', render);
             options.signal?.removeEventListener('abort', onAbort);
             // Collapse the menu to one summary line.
             erase();
-            const chosen = value === undefined ? p.gray('cancelled') : p.accent(label ?? '');
-            const line = truncate(`${p.accent('?')} ${p.bold(options.title)} ${chosen}`, (out.columns || 80) - 1) + '\n';
-            out.write(line);
-            options.onClose?.(line);
-            resolve(value);
+            if (!options.quiet) {
+                const said = chosen ? p.accent(chosen.map(c => c.label).join(', ')) : p.gray('cancelled');
+                const line = truncate(`${p.accent('?')} ${p.bold(options.title)} ${said}`, (out.columns || 80) - 1) + '\n';
+                out.write(line);
+                options.onClose?.(line);
+            }
+            resolve(chosen?.map(c => c.value));
         };
-        const choose = (): void => { const c = shown[index]; if (c) { finish(c.value, c.label); } };
+        const choose = (): void => {
+            const c = shown[index];
+            if (c) { finish(many && marked.size ? options.choices.filter(choice => marked.has(choice)) : [c]); }
+        };
+        const mark = (): void => { const c = shown[index]; if (c) { if (!marked.delete(c)) { marked.add(c); } render(); } };
         const refilter = (): void => { shown = filterChoices(options.choices, query); index = 0; top = 0; render(); };
         const onKey = (text: string | undefined, key: Key | undefined): void => {
             const name = key?.name;
@@ -109,11 +128,12 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
             else if (name === 'down' || (!options.filter && text === 'j') || (name === 'tab' && !key?.shift)) { index = (index + 1) % count; render(); }
             else if (name === 'pageup') { index = Math.max(0, index - visibleRows()); render(); }
             else if (name === 'pagedown') { index = Math.min(count - 1, index + visibleRows()); render(); }
+            else if (many && name === 'space') { mark(); }
             else if (name === 'return' || name === 'enter') { choose(); }
             else if (name === 'escape' || (key?.ctrl && name === 'c') || (!options.filter && text === 'q')) { finish(undefined); }
             else if (options.filter && name === 'backspace') { if (query) { query = query.slice(0, -1); refilter(); } }
             else if (options.filter && text && text.length === 1 && text >= ' ' && !key?.ctrl && !key?.meta) { query += text; refilter(); }
-            else if (!options.filter && text && /^[1-9]$/.test(text) && Number(text) <= shown.length) { index = Number(text) - 1; choose(); }
+            else if (!options.filter && text && /^[1-9]$/.test(text) && Number(text) <= shown.length) { index = Number(text) - 1; if (many) { mark(); } else { choose(); } }
         };
         const onAbort = (): void => finish(undefined);
         if (options.signal?.aborted) { resolve(undefined); return; }

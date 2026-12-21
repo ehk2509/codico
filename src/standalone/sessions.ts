@@ -157,8 +157,13 @@ export class SessionStore {
         const target = this.file(session.id);
         this.ensureDir();
         const updated: SavedSession = { ...trimmed(session), updatedAt: touch ? new Date().toISOString() : session.updatedAt };
-        const serialized = JSON.stringify(updated);
-        if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) { throw new Error('Session too large to persist'); }
+        let serialized = JSON.stringify(updated);
+        if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) {
+            // Images are what makes a conversation this large: it is kept without them.
+            serialized = JSON.stringify({ ...updated, history: updated.history.map(message => Array.isArray(message.content)
+                ? { ...message, content: message.content.map(part => part.type === 'text' ? part.text : '[an image was here]').join('\n') } : message) });
+        }
+        if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) { throw new Error('This conversation is too long to be saved'); }
         const temp = path.join(this.root, '.' + randomUUID() + '.tmp');
         try {
             fs.writeFileSync(temp, serialized, { mode: 0o600, flag: 'wx' });

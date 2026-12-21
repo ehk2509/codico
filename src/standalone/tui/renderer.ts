@@ -1,6 +1,6 @@
 /** Renders standalone agent events as a modern terminal transcript. */
 import type { FileDiff, StandaloneEvent } from '../agent';
-import { Paint, SYMBOLS, hyperlink, sanitize, truncate, terminalWidth } from './ansi';
+import { Paint, SYMBOLS, displayWidth, hyperlink, sanitize, stripAnsi, truncate, terminalWidth } from './ansi';
 
 /** Tools whose argument is a path in the workspace (shown as a link to the file). */
 export const PATH_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'list_directory']);
@@ -130,9 +130,11 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
     const lines = clean.split('\n');
     if (!ok) {
         if (tool === 'run_terminal' || tool === 'get_diagnostics') {
-            const code = /^Exit code: (\S+)/.exec(clean)?.[1];
+            const ended = /^Exit code: (\S+)(?: \((timed out|stopped)\))?/.exec(clean);
             const body = lines.filter(l => l.trim() && !/^Exit code:/.test(l));
-            return { summary: code ? `Exited with code ${code}` : lines[0], preview: body.slice(-6) };
+            // Stopped by the person: not a failure of the command.
+            if (ended?.[2] === 'stopped') { return { summary: 'Stopped', preview: body.slice(-6), quiet: true }; }
+            return { summary: ended?.[2] ? 'Stopped at the time limit (codico config set commandTimeout <seconds>)' : ended ? `Exited with code ${ended[1]}` : lines[0], preview: body.slice(-6) };
         }
         // Looking for a file that is not there is ordinary exploring, not a failure: say it plainly.
         if (/ENOENT|no such file or directory|cannot find the (?:file|path)/i.test(clean)) { return { summary: 'Not found', preview: [], quiet: true }; }
@@ -187,8 +189,17 @@ export function formatTokens(n: number): string {
     return n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
 }
 
+/** Characters of a running command's output kept to show its end. */
+const LIVE_CHARS = 6000;
+
 export class TranscriptRenderer {
     readonly spinner: Spinner;
+    /** What the running command has printed so far (its end). */
+    private live = '';
+    /** The live output is drawn above the input box (liveTail); otherwise the spinner line names its last line. */
+    liveRows = false;
+    /** A menu offers the answers of a question right after the turn: the transcript shows the question only. */
+    questionInMenu: () => boolean = () => false;
     private markdown: MarkdownStream | undefined;
     private streamed = false;
     /** The end of what the model is thinking in the current request, for the spinner line. */
@@ -253,7 +264,7 @@ export class TranscriptRenderer {
 
     private stream(): MarkdownStream {
         if (!this.markdown) {
-            this.markdown = new MarkdownStream(this.paint, () => terminalWidth(this.out), text => this.out.write(text), this.toolNames);
+            this.markdown = new MarkdownStream(this.paint, () => terminalWidth(this.out), text => this.out.write(text), this.toolNames, () => !this.questionInMenu());
         }
         return this.markdown;
     }
@@ -274,9 +285,23 @@ export class TranscriptRenderer {
         return 'Thinking: ' + (line.length > THOUGHT_CHARS ? '…' + line.slice(-(THOUGHT_CHARS - 1)).trimStart() : line);
     }
 
+    /** The last lines the running command printed, at most `rows` of them. */
+    liveTail(rows: number, width: number): string[] {
+        if (!this.live || rows < 1) { return []; }
+        // A line drawn over itself (a progress bar) counts as it is now.
+        const lines = this.live.split('\n').map(line => sanitize(line.replace(/\r+$/, '').replace(/^[^\n]*\r/, '')).trimEnd()).filter(Boolean);
+        return lines.slice(-rows).map(line => '     ' + this.paint.gray(truncate(line.replace(/\t/g, '  '), width - 6)));
+    }
+
     handle(event: StandaloneEvent): void {
         const p = this.paint;
         switch (event.type) {
+            case 'toolOutput': {
+                this.live = (this.live + (event.text ?? '')).slice(-LIVE_CHARS);
+                const last = this.liveRows ? undefined : this.liveTail(1, 60)[0];
+                if (last) { this.spinner.setLabel(`Running: ${stripAnsi(last).trim()}`); }
+                break;
+            }
             case 'thinking':
                 this.spinner.setLabel(STATUS_LABELS[event.text ?? ''] ?? this.thinkingLabel(event.text ?? ''));
                 break;
@@ -343,6 +368,7 @@ export class TranscriptRenderer {
                 this.closeStream();
                 this.streamed = false;
                 this.turn.tools++;
+                this.live = '';
                 const arg = sanitize(event.text ?? '').replace(/\s+/g, ' ').trim();
                 this.toolArg = arg;
                 this.lastStarted = event.callId;
@@ -356,6 +382,7 @@ export class TranscriptRenderer {
             }
             case 'toolResult': {
                 this.spinner.stop();
+                this.live = '';
                 if (event.items) {
                     // Pinned above the input box: after the first full list, one line per update.
                     if (this.compactTodos && this.todoShown) {
@@ -397,7 +424,7 @@ export class TranscriptRenderer {
                 const extra = this.verbose ? sanitize(event.text ?? '').split('\n').slice(0, 40) : preview;
                 const bodyLines = sanitize(event.text ?? '').split('\n').filter(line => line.trim() && !/^Exit code:/.test(line)).length;
                 const more = this.expandable && preview.length > 0 && bodyLines > extra.length ? p.gray(' · ctrl+o shows all') : '';
-                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 28))}${more}\n`);
+                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 8 - displayWidth(more)))}${more}\n`);
                 for (const line of extra) { this.err.write('     ' + p.gray(truncate(line, terminalWidth(this.err) - 8)) + '\n'); }
                 this.spinner.start('Thinking');
                 break;
@@ -433,7 +460,8 @@ export class TranscriptRenderer {
         if (hidden > 0) { this.err.write('     ' + p.gray(`… ${plural(hidden, 'more line')}${this.expandable ? ' · ctrl+o shows all' : ''}`) + '\n'); }
     }
 
-    endTurn(outcome: 'done' | 'stopped' | 'failed', message?: string, hint?: string): void {
+    /** `asks`: the reply ends with a question to the person. */
+    endTurn(outcome: 'done' | 'stopped' | 'failed', message?: string, hint?: string, asks = false): void {
         this.spinner.stop();
         this.closeStream();
         this.totals.promptTokens += this.turn.promptTokens;
@@ -453,7 +481,8 @@ export class TranscriptRenderer {
             if (this.turn.tools || this.turn.promptTokens) { this.err.write(p.gray(`  ${parts.join(' · ')}`) + '\n'); }
             return;
         }
-        const head = outcome === 'done' && this.verification === 'failed' ? p.red(SYMBOLS.cross + ' Checks failed')
+        const head = outcome === 'done' && asks ? p.accent('? Waiting for your answer')
+            : outcome === 'done' && this.verification === 'failed' ? p.red(SYMBOLS.cross + ' Checks failed')
             : outcome === 'done' && this.verification === 'unverified' ? p.yellow('Changes unverified')
             : outcome === 'done' ? p.green(SYMBOLS.check + ' Done') : outcome === 'stopped' ? p.yellow('■ Interrupted') : p.red(SYMBOLS.cross + ' Failed');
         this.err.write(`${head} ${p.gray('· ' + parts.join(' · '))}\n`);

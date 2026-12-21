@@ -443,3 +443,146 @@ test('the model list: what can run here, OpenRouter included, then ways to add m
   assert.ok(withKey.filter(c => /OpenRouter/.test(c.hint)).length > 50);
   assert.ok(m.providerModels('xai').every(c => c.value.startsWith('direct:grok/')));
 });
+
+test('a menu for several answers: space marks, enter takes the marked ones or the highlighted one', async () => {
+  const keys = new EventEmitter();
+  let screen = '';
+  const out = { write: t => { screen += t; }, columns: 60 };
+  const choices = ['Tests', 'Lint', 'Types'].map(label => ({ label, value: label.toLowerCase() }));
+  const several = m.selectMany(keys, out, m.painter(false), { title: 'Which?', choices });
+  keys.emit('keypress', '3', { name: '3' });
+  keys.emit('keypress', undefined, { name: 'up' });
+  keys.emit('keypress', undefined, { name: 'up' });
+  keys.emit('keypress', ' ', { name: 'space' });
+  keys.emit('keypress', '\r', { name: 'return' });
+  assert.deepEqual(await several, ['tests', 'types'], 'in the order of the list');
+  assert.match(screen, /\[✓\] Types/);
+  const one = m.selectMany(keys, out, m.painter(false), { title: 'Which?', choices, quiet: true });
+  keys.emit('keypress', undefined, { name: 'down' });
+  screen = '';
+  keys.emit('keypress', '\r', { name: 'return' });
+  assert.deepEqual(await one, ['lint']);
+  assert.doesNotMatch(screen, /Which/, 'a quiet menu leaves no line');
+});
+
+test('the image on the clipboard comes from the system\'s own tool, or it is said why not', async () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('rest')]);
+  const calls = [];
+  const tools = answers => async (file, args) => { calls.push([file, args]); return answers[file] ?? { stdout: Buffer.alloc(0), ok: false, missing: true }; };
+  const gives = stdout => ({ stdout: Buffer.from(stdout), ok: true, missing: false });
+  const ask = (platform, env, answers) => m.clipboardImage(platform, env, tools(answers));
+  assert.deepEqual(await ask('darwin', {}, { osascript: gives(`«data PNGf${png.toString('hex').toUpperCase()}»\n`) }), { png });
+  assert.deepEqual(await ask('win32', {}, { 'powershell.exe': gives(png.toString('base64')) }), { png });
+  assert.ok(calls.at(-1)[1].includes('-STA'), 'the clipboard needs a single-threaded process');
+  assert.deepEqual(await ask('linux', { WSL_DISTRO_NAME: 'Ubuntu' }, { 'powershell.exe': gives(png.toString('base64')) }), { png }, 'from WSL, the Windows clipboard');
+  const quiet = { WSL_DISTRO_NAME: 'x' };   // whatever this test runs on, powershell.exe is missing then
+  assert.deepEqual(await ask('linux', { ...quiet, WAYLAND_DISPLAY: 'wayland-0' }, { 'wl-paste': gives(png) }), { png });
+  assert.deepEqual(await ask('linux', { ...quiet, DISPLAY: ':0' }, { xclip: gives(png) }), { png });
+  assert.match((await ask('linux', { ...quiet, DISPLAY: ':0' }, {})).error, /Install xclip/);
+  assert.match((await ask('linux', { ...quiet, WAYLAND_DISPLAY: 'wayland-0' }, {})).error, /Install wl-clipboard/);
+  assert.match((await ask('linux', quiet, {})).error, /No clipboard here/);
+  for (const nothing of ['', 'some text']) { assert.match((await ask('linux', { ...quiet, DISPLAY: ':0' }, { xclip: gives(nothing) })).error, /no image/); }
+  assert.match((await ask('win32', {}, { 'powershell.exe': gives('') })).error, /no image/);
+});
+
+test('what a running command prints is kept to show its end; how it ended is said', () => {
+  let out = '';
+  const sink = { write: t => { out += t; }, isTTY: false, columns: 80 };
+  const r = new m.TranscriptRenderer(sink, sink, m.painter(false), new Set());
+  r.beginTurn();
+  r.handle({ type: 'toolStart', tool: 'run_terminal', text: 'npm test', callId: '1' });
+  assert.deepEqual(r.liveTail(3, 80), []);
+  for (const text of ['one\ntw', 'o\n\nthree\n10%\r', '55%\r100%', '\n\x1b[31mred\x1b[0m\n']) { r.handle({ type: 'toolOutput', callId: '1', tool: 'run_terminal', text }); }
+  assert.deepEqual(r.liveTail(3, 80).map(line => line.trim()), ['three', '100%', 'red'], 'the latest lines, without blanks, colours and overwritten progress');
+  assert.deepEqual(r.liveTail(0, 80), []);
+  r.handle({ type: 'toolResult', callId: '1', tool: 'run_terminal', text: 'Exit code: 1 (timed out)\none', ok: false });
+  assert.deepEqual(r.liveTail(3, 80), [], 'its result is in the transcript now');
+  assert.match(out, /Stopped at the time limit \(codico config set commandTimeout <seconds>\)/);
+  r.handle({ type: 'toolStart', tool: 'run_terminal', text: 'sleep 9', callId: '2' });
+  r.handle({ type: 'toolResult', callId: '2', tool: 'run_terminal', text: 'Exit code: 1 (stopped)\n', ok: false });
+  assert.match(out, /⎿|`-/);
+  assert.equal(r.turn.failed, 1, 'a command the person stopped is not a failure');
+  r.endTurn('done', undefined, undefined, true);
+  assert.match(out, /\? Waiting for your answer · /);
+});
+
+test('the agent streams what commands print, stops them at the limit set, and is told whether it can ask', async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-live-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  const node = `"${process.execPath}"`;
+  const run = async (command, extra = {}) => {
+    const events = [];
+    let step = 0;
+    const agent = m.createCodicoAgent({
+      cwd, model: 'test', permissions: 'all', approve: async () => true, onEvent: e => events.push(e), ...extra,
+      stream: async function* () { if (step++) { yield { type: 'content', text: 'Done.' }; return; } yield { type: 'native_tool', call: { id: 'a', name: 'run_terminal', arguments: { command } } }; },
+    });
+    await agent.run('go');
+    return events;
+  };
+  const events = await run(`${node} -e "console.log('first');setTimeout(()=>console.log('second'),300)"`);
+  const kinds = events.map(e => e.type);
+  assert.ok(kinds.indexOf('toolOutput') > kinds.indexOf('toolStart') && kinds.lastIndexOf('toolOutput') < kinds.indexOf('toolResult'));
+  assert.match(events.filter(e => e.type === 'toolOutput').map(e => e.text).join(''), /first\r?\nsecond/);
+  const limited = await run(`${node} -e "setTimeout(()=>{},20000)"`, { commandTimeoutSeconds: 1 });
+  assert.match(limited.find(e => e.type === 'toolResult').text, /^Exit code: \S+ \(timed out\)/);
+
+  const reply = calls => ({ stream: async function* () { for (const chunk of calls) { yield chunk; } } });
+  const asked = { type: 'native_tool', call: { id: 'q', name: 'clarify', arguments: { question: 'Which port?', options: ['80', '443'] } } };
+  const agent = m.createCodicoAgent({ cwd, model: 'test', canAsk: true, ...reply([{ type: 'content', text: 'One thing.' }, asked]) });
+  assert.match(await agent.run('serve it'), /^One thing\.\n\n<clarify>\nquestion: Which port\?[\s\S]*- 443/, 'a question asked as a tool call ends the reply');
+
+  let system = '';
+  const server = require('node:http').createServer((request, response) => {
+    let body = '';
+    request.on('data', c => { body += c; });
+    request.on('end', () => {
+      if (request.method === 'GET') { response.end('{"models":[]}'); return; }
+      system = JSON.parse(body).messages?.[0]?.content ?? '';
+      response.setHeader('content-type', 'text/event-stream');
+      response.end('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const ollamaUrl = `http://127.0.0.1:${server.address().port}`;
+  for (const [canAsk, expected] of [[true, /the user picks an option or types another answer/], [false, /Nobody can answer questions during this run/]]) {
+    await m.createCodicoAgent({ cwd, model: 'ollama/x', ollamaUrl, canAsk }).run('hi');
+    assert.match(system, expected);
+  }
+  await m.createCodicoAgent({ cwd, model: 'ollama/x', ollamaUrl }).run('hi');
+  assert.doesNotMatch(system, /picks an option|Nobody can answer/, 'SDK users are told neither unless they say');
+});
+
+test('settings for the new features are checked; a conversation with large images is still saved', t => {
+  assert.equal(m.parseCliArgs(['--command-timeout', '600']).commandTimeoutSeconds, 600);
+  assert.throws(() => m.parseCliArgs(['--command-timeout', '0']), /1 to 3600/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-settings-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  assert.equal(m.setUserConfig('commandTimeout', '300', file).commandTimeout, 300);
+  assert.throws(() => m.setUserConfig('commandTimeout', '9999', file), /1 to 3600/);
+  const refused = ['No endpoints found that support image input', 'unknown variant `image_url`, expected `text`', 'this model does not support images', 'Failed to process: this model is missing data required for image input'];
+  for (const message of refused) { assert.equal(m.friendlyError(message, 'x', '').title, 'This model cannot see images.', message); }
+  assert.notEqual(m.friendlyError('image build failed', 'x', '').title, 'This model cannot see images.');
+
+  const store = new m.SessionStore(dir, path.join(dir, '.sessions'));
+  const session = store.create('x');
+  const picture = { type: 'image_url', image_url: { url: 'data:image/png;base64,' + 'A'.repeat(5_000_000) } };
+  session.history = [{ role: 'user', content: [{ type: 'text', text: 'look at both' }, picture, picture] }, { role: 'assistant', content: 'Seen.' }];
+  store.save(session);
+  assert.equal(store.load(session.id).history[0].content, 'look at both\n[an image was here]\n[an image was here]');
+  assert.equal(session.history[0].content.length, 3, 'the running conversation keeps them');
+});
+
+test('the effort level reaches a Claude Code login', { skip: process.platform === 'win32' && 'needs an executable script' }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-effort-'));
+  const before = process.env.CODICO_CLAUDE_PATH;
+  t.after(() => { if (before === undefined) { delete process.env.CODICO_CLAUDE_PATH; } else { process.env.CODICO_CLAUDE_PATH = before; } fs.rmSync(dir, { recursive: true, force: true }); });
+  const claude = path.join(dir, 'claude');
+  fs.writeFileSync(claude, `#!${process.execPath}\nrequire('fs').writeFileSync(${JSON.stringify(path.join(dir, 'args.json'))}, JSON.stringify(process.argv.slice(2)));\nconsole.log(JSON.stringify({ type: 'result', subtype: 'success', result: 'Hello.' }));\n`, { mode: 0o755 });
+  process.env.CODICO_CLAUDE_PATH = claude;
+  await m.createCodicoAgent({ cwd: dir, model: 'claude-code/opus', effort: 'high' }).run('hi').catch(() => undefined);
+  const args = JSON.parse(fs.readFileSync(path.join(dir, 'args.json'), 'utf8'));
+  assert.equal(args[args.indexOf('--effort') + 1], 'high');
+});

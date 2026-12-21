@@ -226,7 +226,7 @@ test('rule files are listed with what applies, and one turned off for a folder s
   // Other settings of the folder stay.
   m.updateWorkspaceSettings(cwd, { mode: 'agent', approvals: ['edits'] });
   m.updateWorkspaceSettings(cwd, { disabledMcp: ['docs'] });
-  assert.deepEqual(m.workspaceSettings(cwd), { mode: 'agent', disabledRules: undefined, approvals: ['edits'], disabledMcp: ['docs'] });
+  assert.deepEqual(m.workspaceSettings(cwd), { mode: 'agent', disabledRules: undefined, approvals: ['edits'], commands: undefined, disabledMcp: ['docs'] });
 });
 
 test('a rule for some files is announced once, when a file it covers comes up', async t => {
