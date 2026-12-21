@@ -24,6 +24,7 @@ import { StableHistoryProjector, stableSlackBudget, toolResultBudget } from '../
 import { ToolBatch } from './toolBatch';
 import type { CheckReport } from './turnChecks';
 import { computeLineDiff } from '../lineDiff';
+import { findMentions } from './tui/input';
 
 /** Characters per token when sizing text for a window (the editor agent's estimate). */
 const CHARS_PER_TOKEN = 3;
@@ -41,8 +42,8 @@ const formatK = (n: number): string => n >= 1000 ? (n / 1000).toFixed(1) + 'k' :
 /** Files up to this size get a diff in the transcript when changed. */
 const DIFF_LIMIT = 1024 * 1024;
 
-/** What a file change did, for the transcript: unified-style diff lines and their counts. */
-export interface FileDiff { text: string; added: number; removed: number; created: boolean }
+/** What a file change did, for the transcript: unified-style diff lines (the first 400 of `lines`) and their counts. */
+export interface FileDiff { text: string; added: number; removed: number; created: boolean; lines?: number }
 
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
@@ -421,7 +422,7 @@ export class StandaloneAgent {
         this.lastVerification = undefined;
         this.activePlan = '';
         const prepared = this.config.project?.expand(prompt.trim()) ?? prompt.trim();
-        for (const mention of prompt.matchAll(/(?:^|\s)@((?:[\w.-]+\/)*[\w.-]+\.[\w-]+)/g)) { this.touched.add(mention[1]); }
+        for (const mention of findMentions(prompt, this.workspace).found) { if (!mention.folder) { this.touched.add(mention.name); } }
         // Attached images (data: URLs) go with the request as image parts, for models that see images.
         this.history.push(images.length
             ? { role: 'user', content: [{ type: 'text', text: prepared }, ...images.map(url => ({ type: 'image_url' as const, image_url: { url } }))] }
@@ -573,6 +574,7 @@ export class StandaloneAgent {
             const lines = text ? text.split('\n') : [];
             return {
                 text: lines.slice(0, 400).join('\n'),
+                lines: lines.length,
                 added: lines.filter(line => line.startsWith('+')).length,
                 removed: lines.filter(line => line.startsWith('-')).length,
                 created: !before.existed,

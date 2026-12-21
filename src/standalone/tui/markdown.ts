@@ -4,6 +4,7 @@
  * (fenced ```tool blocks or Qwen-style XML) are hidden, since Codico shows them as tool events instead.
  */
 import { Paint, displayWidth, sanitize, truncate, SYMBOLS } from './ansi';
+import { lastQuestion, questionsAsText } from '../../clarify';
 
 const KEYWORDS = new Set(('abstract as async await break case catch class const continue def default del do elif else enum ' +
     'export extends false finally fn for from func function go if impl implements import in instanceof interface let ' +
@@ -72,6 +73,8 @@ export class MarkdownStream {
     private code: { lang: string } | undefined;
     private hidden: { close: RegExp } | undefined;
     private blankRun = 0;
+    /** The lines of a question the model asks (a <clarify> block), until it ends. */
+    private question: string[] | undefined;
     /** Table rows waiting for the end of their table. */
     private readonly table: string[] = [];
     /** Rendered something visible since construction (or the last reset). */
@@ -97,7 +100,22 @@ export class MarkdownStream {
         if (this.pending) { this.line(this.pending); this.pending = ''; }
         if (this.table.length) { this.flushTable(); }
         if (this.code) { this.emit(this.paint.gray('  ╰─')); this.code = undefined; }
+        if (this.question) { this.flushQuestion(); }
         this.hidden = undefined;
+    }
+
+    /** A question as a person reads it: what is asked, and the answers to choose from. */
+    private flushQuestion(): void {
+        const p = this.paint;
+        const inside = (this.question ?? []).join('\n');
+        this.question = undefined;
+        const asked = lastQuestion(`<clarify>\n${inside}\n</clarify>`);
+        const width = this.width() - 4;
+        if (this.wrote) { this.emit(''); }
+        wrap(renderInline(asked?.question || questionsAsText(`<clarify>${inside}</clarify>`).replace(/\s+/g, ' '), p), width)
+            .forEach((part, i) => this.emit((i ? '  ' : p.accent('? ')) + p.bold(part)));
+        asked?.options.forEach((option, i) => wrap(renderInline(option, p), width - 4)
+            .forEach((part, j) => this.emit((j ? '     ' : `  ${p.accent(`${i + 1}.`)} `) + part)));
     }
 
     private emit(rendered: string): void {
@@ -114,6 +132,22 @@ export class MarkdownStream {
         const p = this.paint;
         if (this.hidden) {
             if (this.hidden.close.test(line)) { this.hidden = undefined; }
+            return;
+        }
+        if (this.question) {
+            const close = line.indexOf('</clarify>');
+            if (close < 0) { this.question.push(line); return; }
+            this.question.push(line.slice(0, close));
+            this.flushQuestion();
+            return;
+        }
+        // The block itself, not a mention of it in `code`.
+        const opens = this.code ? null : /^(|.*?[^`])<clarify>(?!`)(.*)$/.exec(line);
+        if (opens) {
+            if (opens[1].trim()) { this.line(opens[1]); }
+            if (this.table.length) { this.flushTable(); }
+            this.question = [];
+            if (opens[2]) { this.line(opens[2]); }
             return;
         }
         const fence = /^\s*(```+|~~~+)\s*([\w.+#-]*)\s*$/.exec(line);

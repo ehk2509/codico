@@ -40,6 +40,8 @@ codico config set ollamaUrl http://127.0.0.1:8092   # only for a non-default loc
 
 Precedence: `--model` / `--ollama-url` flags, then `CODICO_MODEL`, then `~/.codico/config.json`. The config file is user-level only on purpose: a file in a repository could otherwise send your code to a model or endpoint of the repository's choosing.
 
+On a first run with no model set up, Codico offers the ways to get one: paste an API key (hidden, saved in `~/.codico/credentials.json`), a free model through Ollama, your Claude Code or Codex login, or another local server. `/model` lists every model this computer can use, those of OpenRouter included when it has a key; type to search it. Its last entries add an API key or another server.
+
 If the selected model cannot be used when a chat starts (not pulled, server not running, key missing), Codico says why in plain words, lists the models this computer can use and saves your pick. If a turn later fails because of the model, it offers another model and retries the request.
 
 ## Modes
@@ -79,10 +81,11 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | **Enter** (or `y`) | Approve |
 | **Esc** (or `n`) | Deny |
 | **Tab** | Deny and say why: type what to do instead in the box; Codico reads it with the refusal and tries again |
+| `v` | See all of it, when a change or a command is too long for the screen (the card says how many lines are not shown) |
 | `e` | Change it before it happens. A file change opens in your editor (`$VISUAL`, `$EDITOR`, VS Code, else Notepad or vi): save and close it, and your version is written. A command is put in the box to edit: Enter runs your version. Codico is told what you changed |
 | `a` | Approve, and stop asking for that kind of action this session (file edits, read-only commands, all commands, MCP tools, browser actions or web pages); `/permissions` shows and changes them |
 
-Only keys pressed after the approval appears count, so text typed while Codico works can never approve anything.
+Only keys pressed after the approval appears count, one at a time, so text typed while Codico works or pasted can never approve anything.
 
 | Input | Effect |
 | --- | --- |
@@ -104,7 +107,9 @@ When a reply reaches the model's output limit, Codico runs none of its tool call
 **Typing.** Ctrl+J (or Alt+Enter, or `\` then Enter) starts a new line in the message, and the box grows to show it; ↑↓
 move between its lines, then through history. Pasted text stays one message. Typing `/` lists the matching commands
 under the box and `@` the matching files and agents: ↑↓ to choose, Tab or Enter to take one, Esc to hide the list. `?` in
-the empty box lists every shortcut. Ctrl+O shows full tool output, Ctrl+L clears the screen, Ctrl+D quits.
+the empty box lists every shortcut. Ctrl+O opens what commands printed, the files read and the diffs in full
+(↑↓ to scroll, Esc to close), Ctrl+L clears the screen, Ctrl+Z goes back to the shell for a moment (`fg` returns; not on
+Windows), Ctrl+D quits.
 
 **The status line** under the box shows the mode and the keys that apply now; on the right, what this conversation
 changed in your files (`+12 −3`), how full the model's context window is (`context 34%`), the model and the git branch.
@@ -163,7 +168,7 @@ On Windows, commands run in `cmd.exe`; the model is told so, and output in the c
 Before each request that may change files (Agent and Auto modes), Codico records the folder in a git repository of its
 own under `~/.codico/checkpoints` (your project's `.git` is never read or written; git must be installed). `/undo` lists
 the files that changed since, asks, and puts them back: files the request created are deleted, deleted files come back,
-changed files are reverted. `/undo` again goes one request further back, and `/redo` takes the last undo back. Codico is
+changed files are reverted. Requests that changed no file are passed over. `/undo` again goes one request further back, and `/redo` takes the last undo back. Codico is
 told what was undone, so it does not rely on changes that are gone. Checkpoints older than a week are removed.
 
 **`/rewind`** (or Esc twice in the empty box) lists the requests of the conversation, newest first (type to filter),
@@ -183,8 +188,10 @@ last request's changes, `/diff git` everything uncommitted in git (with untracke
 
 ### Attaching files and images
 
-`@path/file.ts` (or `@path/file.ts:10-40`) attaches a file's text. `@screenshot.png` (png, jpg, gif, webp, up to 5 MB)
-attaches the image itself, for models that can see images.
+`@path/file.ts` (or `@path/file.ts:10-40`) attaches a file's text. `@src/components` attaches the list of a folder's files.
+`@screenshot.png` (png, jpg, gif, webp, up to 5 MB) attaches the image itself, for models that can see images. A name with
+spaces goes in quotes: `@"my file.ts"`. The list under the box finds files by any part of their name, also with letters left
+out (`@usercard` finds `UserProfileCard.tsx`). A file of the project dropped on the terminal becomes an `@` mention.
 
 ### One-shot runs and scripts
 
@@ -250,6 +257,9 @@ codico --resume <id>            # continue one; codico -c continues the latest
 ```
 
 An id can be shortened to its first characters. Starring or renaming a conversation does not make it the latest.
+
+Continuing a conversation shows the latest part of it again, and `/rewind`, `/undo` and `/diff` know what it did before
+(the files for a week, as long as checkpoints are kept).
 
 ### API keys, local models, MCP servers and skills
 

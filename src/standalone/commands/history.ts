@@ -13,6 +13,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ChatMessage } from '../../openRouterClient';
 import { messageText } from '../../historyCompaction';
+import { questionsAsText } from '../../clarify';
 import { SavedSession, SessionStore, SessionSummary, typedRequests } from '../sessions';
 import { CommandContext, takeOption, timeAgo } from './context';
 
@@ -29,7 +30,7 @@ export function readableTurns(history: ChatMessage[]): { role: 'you' | 'codico' 
         }
         if (message.role === 'assistant') {
             const calls = (message as { nativeToolCalls?: { name: string }[] }).nativeToolCalls ?? [];
-            if (text) { turns.push({ role: 'codico', text }); }
+            if (text) { turns.push({ role: 'codico', text: questionsAsText(text) }); }
             if (calls.length) { turns.push({ role: 'tools', text: calls.map(c => c.name).join(', ') }); }
         }
     }

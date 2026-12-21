@@ -10,8 +10,12 @@
  * footer under scrolling text is mis-rendered by Windows' ConPTY, which batches screen updates.)
  * When the footer changes height, the region is moved and the transcript scrolled to make room.
  * Programs that draw with cursor movement of their own (the pickers) suspend the footer.
+ *
+ * When the terminal changes size it re-wraps everything on it, the old footer included. Nothing on it
+ * can then be found again, so the screen is drawn anew from a log of what was printed.
  */
 import { Paint, displayWidth, truncate } from './ansi';
+import { ScreenLog } from './screenLog';
 
 type Write = (chunk: string | Uint8Array, ...rest: unknown[]) => boolean;
 
@@ -23,6 +27,8 @@ export interface FooterInput {
 
 /** Rows around the input: activity, rule above, rule below, and one status (or panel) row at least. */
 const FIXED_ROWS = 4;
+/** Dragging a window edge gives many sizes in a row: the screen is drawn again once they stop. */
+const RESIZE_SETTLES_MS = 60;
 const SAVE = '\x1b7';
 const RESTORE = '\x1b8';
 
@@ -92,13 +98,18 @@ export class Footer {
     private ownOut: NodeJS.WriteStream['write'] | undefined;
     private ownErr: NodeJS.WriteStream['write'] | undefined;
     private activity: string | undefined;
+    private readonly log = new ScreenLog();
+    /** The terminal changed size and the screen is about to be drawn again: output only goes to the log. */
+    private repaintTimer: NodeJS.Timeout | undefined;
+    /** Output kept back while a full-screen view is open. */
+    private held: string[] | undefined;
     private prompt = '❯ ';
     private cursorAt = { row: 1, column: 1 };
     /** What the status line says on the left (mode, keys) and on the right (model, context…). */
     status: () => string = () => '';
     statusRight: (room: number) => string = () => '';
-    /** Rows shown under the input box instead of the status line: suggestions, shortcuts. */
-    panel: () => string[] = () => [];
+    /** Rows shown under the input box instead of the status line (at most `rows`): suggestions, shortcuts. */
+    panel: (rows: number) => string[] = () => [];
     /** Gray text shown in the empty box. */
     placeholder: () => string = () => '';
     /** Rows above the activity line: the agent's task list while it works. */
@@ -123,8 +134,9 @@ export class Footer {
         this.originalOut = this.out.write.bind(this.out) as Write;
         this.originalErr = this.err.write.bind(this.err) as Write;
         const intercept = (original: Write) => (chunk: string | Uint8Array, ...rest: unknown[]): boolean => {
-            if (!this.active) { return original(chunk, ...rest); }
-            this.above(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+            if (!this.active && !this.held) { return original(chunk, ...rest); }
+            const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+            if (this.held) { this.held.push(text); } else { this.above(text); }
             const done = rest.find(arg => typeof arg === 'function') as (() => void) | undefined;
             done?.();
             return true;
@@ -137,6 +149,7 @@ export class Footer {
 
     detach(): void {
         if (!this.attached) { return; }
+        this.settleResize();
         this.unplace();
         this.out.write = this.ownOut!;
         this.err.write = this.ownErr!;
@@ -145,16 +158,48 @@ export class Footer {
         this.raw('\x1b[?25h');
     }
 
-    /** Hand the screen back (a picker draws with its own cursor movement); nestable. */
-    suspend(): void {
+    /**
+     * Hand the screen back (a picker draws with its own cursor movement); nestable. `hold`: what the
+     * program prints meanwhile is kept, and printed on resume (a full-screen view covers the transcript).
+     */
+    suspend(hold = false): void {
         if (!this.attached) { return; }
-        if (this.suspended++ === 0) { this.unplace(); }
+        if (this.suspended++ === 0) { this.settleResize(); this.unplace(); }
+        if (hold) { this.held ??= []; }
     }
 
     resume(): void {
         if (!this.attached || this.suspended === 0) { return; }
-        if (--this.suspended === 0) { this.place(); }
+        if (--this.suspended > 0) { return; }
+        const held = this.held;
+        this.held = undefined;
+        this.place();
+        if (held?.length) { this.above(held.join('')); }
     }
+
+    /** The terminal itself, for what draws the whole screen while the footer is suspended. */
+    get screen(): { write(text: string): void; columns: number; rows: number; on(event: 'resize', listener: () => void): void; off(event: 'resize', listener: () => void): void } {
+        const out = this.out;
+        return {
+            write: text => this.raw(text),
+            get columns() { return out.columns; },
+            get rows() { return out.rows; },
+            on: (event, listener) => { out.on(event, listener); },
+            off: (event, listener) => { out.off(event, listener); },
+        };
+    }
+
+    /** Text already on the screen that belongs to the transcript (printed before the footer, or by a picker). */
+    remember(text: string): void { this.log.append(text); }
+
+    /** Print to the transcript, also before the footer is there. */
+    print(text: string): void {
+        this.out.write(text);
+        if (!this.attached) { this.log.append(text); }
+    }
+
+    /** Forget what was printed: other programs have written to the screen since (the shell, after Ctrl+Z). */
+    forget(): void { this.log.clear(); }
 
     setPrompt(prompt: string): void { this.prompt = prompt; this.render(); }
 
@@ -174,6 +219,9 @@ export class Footer {
     /** Clear the screen and scrollback, keep the footer at the bottom (Ctrl+L). */
     clearScreen(): void {
         if (!this.active) { return; }
+        this.log.clear();
+        clearTimeout(this.repaintTimer);
+        this.repaintTimer = undefined;
         this.raw('\x1b[r\x1b[2J\x1b[3J\x1b[H' + SAVE);
         this.placed = false;
         this.height = 0;
@@ -183,6 +231,8 @@ export class Footer {
     /** Print text in the scrolling area above the footer (partial lines are fine). */
     above(text: string): void {
         if (!this.active) { this.raw(text); return; }
+        this.log.append(text);
+        if (this.repaintTimer) { return; }   // drawn with the rest of the screen in a moment
         // Back to where output left off, write, remember the new position, return to the input box.
         this.raw('\x1b[?25l' + RESTORE + text + SAVE);
         this.placeCursor();
@@ -197,7 +247,7 @@ export class Footer {
         const maxInput = Math.max(1, Math.min(10, Math.floor((total - FIXED_ROWS) / 3)));
         const layout = layoutInput(line, cursor, this.prompt, width, maxInput, p, this.placeholder());
         const maxPanel = Math.max(1, Math.min(10, Math.floor(total / 3)));
-        const panel = this.panel().slice(0, maxPanel).map(row => truncate(row, width));
+        const panel = this.panel(maxPanel).slice(0, maxPanel).map(row => truncate(row, width));
         const rule = p.gray('─'.repeat(width));
         const bottom = panel.length ? panel : [this.statusLine(width)];
         // The task list takes what room is left, at most a quarter of the screen.
@@ -277,10 +327,30 @@ export class Footer {
 
     private readonly onResize = (): void => {
         if (!this.active) { return; }
-        // The old rows are meaningless at the new size: drop the region and place the footer again.
-        this.raw('\x1b[r' + RESTORE);
+        // Nothing is drawn at the old positions any more.
         this.placed = false;
         this.height = 0;
-        this.place();
+        clearTimeout(this.repaintTimer);
+        this.repaintTimer = setTimeout(() => this.repaint(), RESIZE_SETTLES_MS);
     };
+
+    /** Draw the screen again now if a change of size is waiting for it. */
+    private settleResize(): void { if (this.repaintTimer) { this.repaint(); } }
+
+    /** Draw the screen again at its size now: the end of the transcript, with the footer under it. */
+    private repaint(): void {
+        clearTimeout(this.repaintTimer);
+        this.repaintTimer = undefined;
+        const total = this.rows;
+        const height = FIXED_ROWS + 1;
+        const area = total - height;
+        const { text, rows } = this.log.tail(area, Math.max(20, this.out.columns || 80));
+        // A transcript shorter than the screen: what the terminal showed above it goes to the scrollback, not away.
+        let frame = `\x1b[?25l\x1b[r\x1b[${total};1H` + '\n'.repeat(Math.max(0, area - rows));
+        for (let row = 1; row <= total; row++) { frame += `\x1b[${row};1H\x1b[2K`; }
+        this.raw(frame + '\x1b[H' + text + '\x1b[0m' + SAVE + `\x1b[1;${area}r` + RESTORE + SAVE);
+        this.height = height;
+        this.placed = true;
+        this.render();
+    }
 }

@@ -9,6 +9,8 @@ import { isUserRequest, messageText, userRequestText } from '../historyCompactio
 const MAX_SESSION_BYTES = 8 * 1024 * 1024;
 const MAX_MESSAGES = 300;
 const SESSION_ID = /^[a-f0-9-]{36}$/i;
+/** Longest request kept to put back in the box (/rewind). */
+const MAX_TYPED = 20_000;
 
 /** Codico's own prompts and notes in a conversation, as opposed to what the user typed. */
 const OWN_PROMPT = /^(\[|You are a task planner|The user approved the plan|Continue the task from where)/;
@@ -20,14 +22,21 @@ export function typedRequests(history: ChatMessage[], maxChars = 2000): string[]
         .filter(text => !OWN_PROMPT.test(text.trimStart()));
 }
 
+/**
+ * A request of the conversation, for /rewind, /undo and /diff: what was typed, where the conversation
+ * stood before it (messages), and the checkpoint of the files taken before it.
+ */
+export interface RequestMark { label: string; typed?: string; history?: number; snapshot?: string; at: number }
+
 /** Keep the initiating request when cutting a long turn. Never resume
- * inside a native or text tool exchange, including in older saved files. */
-function sessionTail(history: ChatMessage[]): ChatMessage[] {
+ * inside a native or text tool exchange, including in older saved files.
+ * `place` gives the new position of a message (undefined: it was cut). */
+function sessionTail(history: ChatMessage[]): { history: ChatMessage[]; place: (index: number) => number | undefined } {
     let start = Math.max(0, history.length - MAX_MESSAGES);
-    let request: ChatMessage | undefined;
+    let request: number | undefined;
     if (start > 0 && !isUserRequest(history[start])) {
         for (let i = start - 1; i >= 0; i--) {
-            if (isUserRequest(history[i])) { request = history[i]; start++; break; }
+            if (isUserRequest(history[i])) { request = i; start++; break; }
         }
     }
     while (start < history.length) {
@@ -37,8 +46,51 @@ function sessionTail(history: ChatMessage[]): ChatMessage[] {
         } else { break; }
     }
     const tail = history.slice(start);
-    if (request && (!tail.length || tail[0].role === 'assistant')) { tail.unshift(request); }
-    return tail;
+    const kept = request !== undefined && (!tail.length || tail[0].role === 'assistant') ? request : undefined;
+    if (kept !== undefined) { tail.unshift(history[kept]); }
+    return { history: tail, place: index => index === kept ? 0 : index >= start ? index - start + (kept !== undefined ? 1 : 0) : undefined };
+}
+
+/** The part of a conversation that is kept, with its requests where they are in it now. */
+function trimmed(session: SavedSession): SavedSession {
+    const { history, place } = sessionTail(session.history);
+    // A very long request (pasted logs) is in the history already: not kept twice.
+    const marks = session.marks?.map(mark => ({ ...mark, typed: (mark.typed?.length ?? 0) > MAX_TYPED ? undefined : mark.typed, history: mark.history === undefined ? undefined : place(mark.history) }))
+        .filter(mark => mark.history !== undefined || mark.snapshot);
+    return { ...session, history, ...(marks ? { marks: marks.slice(-MAX_MESSAGES) } : {}) };
+}
+
+/** Marks read from a file: only what they may hold. */
+function validMarks(value: unknown): RequestMark[] | undefined {
+    if (!Array.isArray(value)) { return undefined; }
+    const text = (item: unknown, max: number): string | undefined => typeof item === 'string' ? item.slice(0, max) : undefined;
+    return (value as Partial<RequestMark>[]).filter(mark => mark && typeof mark === 'object' && typeof mark.label === 'string' && Number.isFinite(mark.at)).map(mark => ({
+        label: text(mark.label, 200)!, typed: text(mark.typed, MAX_TYPED), at: mark.at!,
+        history: Number.isInteger(mark.history) && mark.history! >= 0 ? mark.history : undefined,
+        snapshot: /^[0-9a-f]{40,64}$/.test(mark.snapshot ?? '') ? mark.snapshot : undefined,
+    }));
+}
+
+/** Checkpoints are kept for a week: an older one is no longer there to go back to. */
+const SNAPSHOT_AGE_MS = 7 * 86_400_000;
+
+/**
+ * The requests of a conversation that is continued: those of its history (also when it was saved before
+ * marks were kept), with the checkpoints that are still there.
+ */
+export function restoredMarks(session: SavedSession, label: (text: string) => string, now = Date.now()): RequestMark[] {
+    const at = Date.parse(session.updatedAt) || now;
+    const saved = (session.marks ?? []).map(mark => now - mark.at > SNAPSHOT_AGE_MS ? { ...mark, snapshot: undefined } : mark);
+    const byPlace = new Map(saved.filter(mark => mark.history !== undefined).map(mark => [mark.history!, mark]));
+    const fromHistory = session.history.flatMap((message, index): RequestMark[] => {
+        const mark = byPlace.get(index);
+        if (mark) { return [mark]; }
+        if (!isUserRequest(message)) { return []; }
+        const typed = typedRequests([message])[0];
+        return [{ label: label(typed ?? userRequestText(message, 200)), typed, history: index, at }];
+    });
+    // Requests that were summarised since: their files can still be put back.
+    return [...saved.filter(mark => mark.history === undefined && mark.snapshot), ...fromHistory];
 }
 
 export interface SavedSession {
@@ -52,6 +104,8 @@ export interface SavedSession {
     title?: string;
     /** Marked as a favourite (codico history star): listed first. */
     starred?: boolean;
+    /** Its requests, so it can still be gone back in when it is continued. */
+    marks?: RequestMark[];
 }
 
 /** What a session list shows: when, which model, and a name (its title, or what was last asked). */
@@ -102,8 +156,7 @@ export class SessionStore {
         if (session.workspace !== this.workspace || session.version !== 1) { throw new Error('Session workspace mismatch'); }
         const target = this.file(session.id);
         this.ensureDir();
-        const updated: SavedSession = { ...session, updatedAt: touch ? new Date().toISOString() : session.updatedAt,
-            history: sessionTail(session.history) };
+        const updated: SavedSession = { ...trimmed(session), updatedAt: touch ? new Date().toISOString() : session.updatedAt };
         const serialized = JSON.stringify(updated);
         if (Buffer.byteLength(serialized) > MAX_SESSION_BYTES) { throw new Error('Session too large to persist'); }
         const temp = path.join(this.root, '.' + randomUUID() + '.tmp');
@@ -131,8 +184,8 @@ export class SessionStore {
                 throw new Error('Malformed session message');
             }
         }
-        parsed.history = sessionTail(parsed.history);
-        return parsed as SavedSession;
+        parsed.marks = validMarks(parsed.marks);
+        return trimmed(parsed as SavedSession);
     }
 
     list(): SessionSummary[] {

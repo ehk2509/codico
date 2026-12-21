@@ -42,16 +42,46 @@ const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
 
 export function stripAnsi(text: string): string { return text.replace(ANSI_PATTERN, ''); }
 
+/** Columns one character takes: wide (CJK, emoji) ones two, combining and control ones none. */
+function charWidth(char: string): number {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 32 || (code >= 0x300 && code <= 0x36f) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) { return 0; }
+    return (code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
+        (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff00 && code <= 0xff60) || (code >= 0x1f300 && code <= 0x1faff))) ? 2 : 1;
+}
+
 /** Display width, counting common wide (CJK/emoji) code points as two columns. */
 export function displayWidth(text: string): number {
     let width = 0;
-    for (const char of stripAnsi(text)) {
-        const code = char.codePointAt(0) ?? 0;
-        if (code < 32 || (code >= 0x300 && code <= 0x36f) || code === 0x200d || (code >= 0xfe00 && code <= 0xfe0f)) { continue; }
-        width += (code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3) ||
-            (code >= 0xf900 && code <= 0xfaff) || (code >= 0xff00 && code <= 0xff60) || (code >= 0x1f300 && code <= 0x1faff))) ? 2 : 1;
-    }
+    for (const char of stripAnsi(text)) { width += charWidth(char); }
     return width;
+}
+
+/** Cut plain text (no styling) into pieces of at most `width` columns; an empty line gives one empty piece. */
+export function cutColumns(text: string, width: number): string[] {
+    const parts: string[] = [];
+    let current = '';
+    let used = 0;
+    for (const char of text) {
+        const columns = charWidth(char);
+        if (used + columns > width && current) { parts.push(current); current = ''; used = 0; }
+        current += char;
+        used += columns;
+    }
+    parts.push(current);
+    return parts;
+}
+
+/** Items on as few lines as fit the width, never cut inside an item (key hints, counts). */
+export function flowItems(items: string[], separator: string, width: number, indent = ''): string {
+    const lines: string[] = [];
+    let current = '';
+    for (const item of items) {
+        const next = current ? current + separator + item : indent + item;
+        if (current && displayWidth(next) > width) { lines.push(current); current = indent + item; } else { current = next; }
+    }
+    if (current) { lines.push(current); }
+    return lines.join('\n');
 }
 
 export function terminalWidth(stream: { columns?: number } = process.stdout): number {

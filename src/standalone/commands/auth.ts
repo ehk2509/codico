@@ -50,6 +50,14 @@ function envName(provider: string): string {
     return name;
 }
 
+/** Save one provider's key, and use it from now on. Returns the file it is in. */
+export function saveKey(provider: string, key: string): string {
+    const variable = envName(provider);
+    saveCredentials({ ...loadCredentials(), [variable]: key.trim() });
+    process.env[variable] = key.trim();
+    return credentialsFile();
+}
+
 const masked = (key: string): string => key.length > 8 ? `${key.slice(0, 3)}…${key.slice(-4)}` : '…';
 
 /** Read a line from the terminal without showing it. */

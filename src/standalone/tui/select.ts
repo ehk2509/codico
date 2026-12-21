@@ -1,5 +1,5 @@
 /** Arrow-key picker for the terminal. Works alongside an active readline interface. */
-import { Paint, SYMBOLS, truncate } from './ansi';
+import { Paint, SYMBOLS, displayWidth, truncate } from './ansi';
 
 export interface Choice<T> { label: string; value: T; hint?: string; current?: boolean }
 
@@ -8,7 +8,12 @@ interface KeyInput {
     off(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
 }
 interface Key { name?: string; ctrl?: boolean; shift?: boolean; meta?: boolean }
-interface Out { write(text: string): unknown; columns?: number }
+interface Out {
+    write(text: string): unknown;
+    columns?: number;
+    on?(event: 'resize', listener: () => void): unknown;
+    off?(event: 'resize', listener: () => void): unknown;
+}
 
 export interface SelectOptions<T> {
     title: string;
@@ -20,6 +25,8 @@ export interface SelectOptions<T> {
     maxVisible?: number;
     /** Typing filters the list (by label and hint); j, k, q and digits are then text, not shortcuts. */
     filter?: boolean;
+    /** Told the one line the menu leaves on the screen when it closes. */
+    onClose?: (line: string) => void;
 }
 
 /** The choices whose label or hint contains every typed word (case ignored), in their order. */
@@ -40,11 +47,19 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
     const visibleRows = (): number => Math.max(1, Math.min(shown.length, options.maxVisible ?? 10));
     let index = options.initial ?? Math.max(0, options.choices.findIndex(c => c.current));
     let top = Math.max(0, Math.min(index - visibleRows() + 1, shown.length - visibleRows()));
-    let drawn = 0;
+    /** The rows on the screen, to draw over them. */
+    let drawn: string[] = [];
+    let pasting = false;
     const p = paint;
+    /** Back to the first row of the menu; a terminal made narrower has wrapped rows onto more lines. */
+    const erase = (): void => {
+        if (!drawn.length) { return; }
+        const width = out.columns || 80;
+        out.write(`\x1b[${drawn.reduce((sum, row) => sum + Math.max(1, Math.ceil(displayWidth(row) / width)), 0)}A\r\x1b[J`);
+    };
 
     const render = (): void => {
-        if (drawn) { out.write(`\x1b[${drawn}A\r\x1b[J`); }
+        erase();
         const visible = visibleRows();
         if (index < top) { top = index; }
         if (index >= top + visible) { top = index - visible + 1; }
@@ -66,17 +81,20 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
         const more = shown.length > visible ? `${index + 1}/${shown.length} · ` : '';
         lines.push(truncate(p.gray(`  ${more}${options.footer ?? '↑↓ to move · enter to choose · esc to cancel'}`), width));
         out.write(lines.join('\n') + '\n');
-        drawn = lines.length;
+        drawn = lines;
     };
 
     return new Promise(resolve => {
         const finish = (value: T | undefined, label?: string): void => {
             input.off('keypress', onKey);
+            out.off?.('resize', render);
             options.signal?.removeEventListener('abort', onAbort);
             // Collapse the menu to one summary line.
-            if (drawn) { out.write(`\x1b[${drawn}A\r\x1b[J`); }
+            erase();
             const chosen = value === undefined ? p.gray('cancelled') : p.accent(label ?? '');
-            out.write(`${p.accent('?')} ${p.bold(options.title)} ${chosen}\n`);
+            const line = truncate(`${p.accent('?')} ${p.bold(options.title)} ${chosen}`, (out.columns || 80) - 1) + '\n';
+            out.write(line);
+            options.onClose?.(line);
             resolve(value);
         };
         const choose = (): void => { const c = shown[index]; if (c) { finish(c.value, c.label); } };
@@ -84,6 +102,9 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
         const onKey = (text: string | undefined, key: Key | undefined): void => {
             const name = key?.name;
             const count = Math.max(1, shown.length);
+            // Pasted text can filter the list, but a line break in it is not an Enter.
+            if (name === 'paste-start' || name === 'paste-end') { pasting = name === 'paste-start'; return; }
+            if (pasting && !(options.filter && text && text >= ' ')) { return; }
             if (name === 'up' || (!options.filter && text === 'k')) { index = (index - 1 + count) % count; render(); }
             else if (name === 'down' || (!options.filter && text === 'j') || (name === 'tab' && !key?.shift)) { index = (index + 1) % count; render(); }
             else if (name === 'pageup') { index = Math.max(0, index - visibleRows()); render(); }
@@ -97,6 +118,7 @@ export function select<T>(input: KeyInput, out: Out, paint: Paint, options: Sele
         const onAbort = (): void => finish(undefined);
         if (options.signal?.aborted) { resolve(undefined); return; }
         input.on('keypress', onKey);
+        out.on?.('resize', render);
         options.signal?.addEventListener('abort', onAbort, { once: true });
         render();
     });

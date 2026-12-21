@@ -43,6 +43,8 @@ const PROTECTED = new Set(['.git', '.env', '.npmrc', '.ssh', '.aws', '.gnupg', '
 const READ_LIMIT = 16_000;
 const TOOL_LIMIT = 12_000;
 const FILE_LIMIT = 2 * 1024 * 1024;
+/** An approval is asked about the whole change: whoever shows it says so when it shows less. */
+const APPROVAL_DIFF_LINES = 200_000;
 
 async function readEditable(target: string): Promise<string> {
     const bytes = await fs.promises.readFile(target);
@@ -461,7 +463,8 @@ export class NodeWorkspace {
                 catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { throw error; } }
                 if (Buffer.byteLength(tool.content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 if (original === tool.content) { return `Unchanged ${tool.filepath}`; }
-                const diff = computeLineDiff(original ?? '', tool.content, 80);
+                const diff = original === undefined ? tool.content.replace(/\n$/, '').split('\n').map(line => '+' + line).join('\n')
+                    : computeLineDiff(original, tool.content, APPROVAL_DIFF_LINES);
                 const answer = await this.review('write', `Write ${tool.filepath}\n${diff}`, { filepath: tool.filepath, proposed: tool.content });
                 if (!answer.approved) { return refusal('Denied: user did not approve file write', answer); }
                 const content = this.ownVersion(answer, tool.content);
@@ -501,7 +504,7 @@ export class NodeWorkspace {
                 const proposed = original.slice(0, offset) + replacement + original.slice(offset + oldText.length);
                 if (proposed === original) { return `Unchanged ${tool.filepath}`; }
                 if (Buffer.byteLength(proposed, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
-                const diff = computeLineDiff(original, proposed, 80);
+                const diff = computeLineDiff(original, proposed, APPROVAL_DIFF_LINES);
                 const answer = await this.review('write', `Edit ${tool.filepath}\n${diff}`, { filepath: tool.filepath, proposed });
                 if (!answer.approved) { return refusal('Denied: user did not approve edit', answer); }
                 const content = this.ownVersion(answer, proposed);
