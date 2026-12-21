@@ -324,11 +324,13 @@ the folder (in `~/.codico/workspaces.json`). `a` on an approval does the same as
 
 **Read-only commands** are the ones that can only look: `git status`, `git diff`, `git log`, `git show`, listing branches
 and tags, `ls`, `dir`, `cat`, `head`, `grep`, `rg`, `find` and the like, and `--version` of the usual tools. The check is
-narrow on purpose: a command still asks when it chains or redirects (`;`, `&&`, `|`, `>`), expands variables or
-substitutes commands (`$`, `%`, backticks), names a file outside the folder (an absolute path, `..`, `~`) or a secret
-(`.env`, keys, `.ssh`, credentials), uses an option that writes or runs another program (`git diff --output`,
-`find -exec`, `rg --pre`) or searches files the project ignores (`grep -r`, `rg --hidden`), or is anything it does not
-recognise.
+narrow on purpose: it knows a list of programs and, for each, the options that only look, and everything else asks. So a
+command asks when it chains or redirects (`;`, `&&`, `|`, `>`), expands variables or substitutes commands (`$`, `%`,
+backticks), has an escaped character (`\`), an option it does not know or a shortened one (`--outp` for `--output`), or a
+wildcard outside quotes where file contents would be printed (`cat *.js`). It also asks when it names a file outside the
+folder (an absolute path, `..`, `~`, or a link that leads out), a secret (`.env`, keys, `.ssh`, credentials) or a file kept
+from Codico (`.codicoignore`, `.copilotignore`), searches files the project ignores (`grep -r`, `rg --hidden`), runs in
+another repository (`git -C`), or would run a program that the project brings.
 
 ## How the agent works on a change
 

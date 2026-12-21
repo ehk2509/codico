@@ -2,6 +2,17 @@
 
 All notable changes to Codico will be documented in this file.
 
+## 0.13.1 - 2026-12-21
+
+### Fixed
+
+- Standalone CLI, security: with **Read-only commands** approved in `/permissions` (new in 0.13.0, off by default), some commands that write files, run a program or print a secret were taken for read-only and ran without asking, for example with an escaped or shortened option or a wildcard. The check now lists the programs and options known to only look and asks about everything else. It also asks for links that lead out of the folder, files in `.codicoignore`, `git -C`, and programs the project brings.
+- Standalone CLI: `codico --version` and `codico --help` no longer wait for piped input that stays open, as in some CI runners.
+
+### Changed
+
+- The README of the `codico_cli` npm package starts with what Codico does and how to install it.
+
 ## 0.13.0 - 2026-12-21
 
 ### Added

@@ -574,7 +574,8 @@ export async function main(argv:string[]):Promise<number> {
     applyCredentials();
     // Piped input: read it before parsing, so `codico agent` may come without a task when the pipe gives it.
     const first=argv[0]??'';
-    const piped=!argv.includes('--no-stdin')&&(first===''||first.startsWith('-')||['agent','run','chat'].includes(first))&&stdinIsPiped()
+    // Not for --version and --help: they would wait for input that may never end
+    const piped=!argv.includes('--no-stdin')&&!/^(?:--version|-v|--help|-h)$/.test(first)&&(first===''||first.startsWith('-')||['agent','run','chat'].includes(first))&&stdinIsPiped()
         ?(await readAll(stdin)).trim():'';
     let opts:CliOptions;
     try{opts=parseCliArgs(argv,{stdinPrompt:!!piped});}catch(error){stderr.write('codico: '+String((error as Error).message)+'\n\n'+HELP);return 64;}
@@ -825,7 +826,7 @@ export async function main(argv:string[]):Promise<number> {
 
     /** Approvals of MCP, browser, web and hook actions: yes or no. `always`: asked even when that kind is allowed. */
     const approve=async(kind:'write'|'command',description:string,always=false):Promise<boolean>=>{
-        const category=always?undefined:approvalKind(kind,description);
+        const category=always?undefined:approvalKind(kind,description,opts.cwd);
         if(!always&&(opts.yes||opts.auto||allowedBy(approvals,category))){return true;}
         if(!stdin.isTTY){return false;}
         const answer=await card(kind,description,category,{why:false,edit:false});
@@ -834,7 +835,7 @@ export async function main(argv:string[]):Promise<number> {
 
     /** Approvals of edits and commands: also a refusal with a reason, or the person's own version. */
     const review=async(kind:'write'|'command',description:string,request:ReviewRequest):Promise<ReviewAnswer>=>{
-        const category=approvalKind(kind,description);
+        const category=approvalKind(kind,description,opts.cwd);
         if(opts.yes||opts.auto||allowedBy(approvals,category)){return {approved:true};}
         if(!stdin.isTTY){return {approved:false};}
         const canEdit=request.command!==undefined||(request.proposed!==undefined&&!!request.filepath);
