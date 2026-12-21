@@ -1511,7 +1511,7 @@ export async function main(argv:string[]):Promise<number> {
             if(choices.some(c=>isModel(c.value))){
                 const recent=[...new Set((store?.list()??[]).map(saved=>saved.model))].slice(0,5);
                 const shown=arrangeModels(choices,config.favoriteModels??[],recent);
-                const picked=await pick({title,choices:shown,maxVisible:12,filter:true,footer:'type to filter · enter chooses · tab marks a favourite ★ · esc cancels',
+                const picked=await pick({title,choices:shown,maxVisible:12,filter:true,footer:'type to filter · enter chooses · tab marks a favourite · esc cancels',
                     onKey:(_text,key,choice)=>{
                         if(key?.name!=='tab'||!choice||!isModel(choice.value)){return false;}
                         toggleFavorite(choice.value);
@@ -2166,7 +2166,7 @@ export async function main(argv:string[]):Promise<number> {
                 ...SETTINGS.map(name=>({value:{command:'/settings '+name},label:`Setting: ${name}`,hint:truncate(settingNow(name),40),tag:'setting'})),
                 ...THEMES.map(theme=>({value:{command:'/theme '+theme.id},label:`Theme: ${theme.label}`,hint:theme.hint,tag:'setting'})),
                 ...MODE_ORDER.map(mode=>({value:{command:'/mode '+mode},label:`Mode: ${MODE_NAME[mode]}`,hint:MODE_MEANS[mode],tag:'setting'})),
-                ...(config.favoriteModels??[]).map(model=>({value:{command:'/model '+model},label:`Model: ${shortModel(model)}`,hint:'★ favourite',tag:'model'})),
+                ...(config.favoriteModels??[]).map(model=>({value:{command:'/model '+model},label:`Model: ${shortModel(model)}`,hint:'favourite',tag:'model'})),
                 ...recent.map(saved=>({value:{command:'/resume '+saved.id},label:truncate(saved.title.replace(/\s+/g,' '),60),hint:timeAgo(saved.updatedAt),tag:'conversation'})),
             ];
             const chosen=await pick<Entry>({title:'Find',choices:entries,filter:true,maxVisible:12,quiet:true,footer:'type to filter · ↑↓ · enter to choose · esc to cancel'});

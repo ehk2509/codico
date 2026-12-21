@@ -3,7 +3,7 @@
  * terminal's alternate screen, so what was on the screen is there again once it closes. What it shows
  * comes from a PagerContent: the conversation, the changes, or plain text.
  */
-import { Paint, cutColumns, displayWidth, sanitize, stripAnsi, truncate, wrapStyled } from './ansi';
+import { Paint, SYMBOLS, cutColumns, displayWidth, sanitize, stripAnsi, truncate, wrapStyled } from './ansi';
 import type { Key } from './keys';
 
 export interface PagerRow {
@@ -105,7 +105,7 @@ export function page(input: KeyInput, out: PagerScreen, paint: Paint, content: P
             frame += '\x1b[2K' + (!row ? '' : query && stripAnsi(row.text).toLowerCase().includes(query) ? highlighted(row.text, query, paint, top + i === here) : row.text) + '\r\n';
         }
         const share = rows.length > height() ? `${Math.min(100, Math.round(100 * (top + height()) / rows.length))}%` : '';
-        const status = typing ? `${paint.accent('search ❯')} ${query}`
+        const status = typing ? `${paint.accent('search ' + SYMBOLS.prompt)} ${query}`
             : notice || help([
                 ...(query ? [paint.accent(`"${truncate(query, 30)}"`) + ` ${found.length ? `${(at < 0 ? found.length - 1 : at) + 1} of ${found.length} · n N` : 'not found'}`] : []),
                 ...(share ? [share] : []),

@@ -17,7 +17,7 @@ export const ACTIONS: ActionInfo[] = [
     { id: 'output', what: 'tool output in full', short: 'tool output in full', keys: ['ctrl+o'] },
     { id: 'history', what: 'search what you typed', short: 'search past input', keys: ['ctrl+r'] },
     { id: 'image', what: 'paste an image', short: 'paste an image', keys: ['ctrl+v', 'alt+v'] },
-    { id: 'model', what: 'next favourite model', short: 'next ★ model', keys: ['alt+m'] },
+    { id: 'model', what: 'next favourite model', short: 'next favourite', keys: ['alt+m'] },
     { id: 'mode', what: 'switch mode', short: 'switch mode', keys: ['shift+tab'] },
     { id: 'tasks', what: 'the whole task list', short: 'all tasks', keys: ['ctrl+t'] },
     { id: 'newline', what: 'new line (also \\ enter)', short: 'new line', keys: ['ctrl+j', 'alt+enter'] },

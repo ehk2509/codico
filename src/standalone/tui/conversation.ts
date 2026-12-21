@@ -106,7 +106,7 @@ export function conversationView(talk: Pick<Conversation, 'blocks' | 'version'>,
                 const isOpen = open.has(block);
                 const item = numberOf(block);
                 const mark = block.running ? p.accent('…') : block.failed ? p.red(SYMBOLS.cross) : p.green(SYMBOLS.check);
-                const head = `${item === selected ? p.accent('▌') : ' '}${isOpen ? '▾' : '▸'} ${mark} ${block.title}`;
+                const head = `${item === selected ? p.accent(SYMBOLS.here) : ' '}${isOpen ? SYMBOLS.open : SYMBOLS.folded} ${mark} ${block.title}`;
                 rows.push({ text: truncate(`${item === selected ? p.bold(head) : head}${p.gray(`  ${block.summary}`)}`, width), item });
                 if (!isOpen) { return; }
                 for (const line of (sanitize(block.output) || (block.running ? '(no output yet)' : '(no output)')).replace(/\n+$/, '').split('\n')) {

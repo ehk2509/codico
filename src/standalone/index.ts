@@ -50,7 +50,7 @@ export { diffView, diffFile, parseUnified, changedPart } from './tui/diffView';
 export { Keymap, ACTIONS, keyName, keyProblem } from './tui/keymap';
 export { THEMES, contrast, setTheme, setAccent, themeById, backgroundFrom, backgroundFromEnv, nearest256 } from './tui/theme';
 export { welcome, welcomeName, keyColumns } from './tui/welcome';
-export { wrapStyled, wrapNotice } from './tui/ansi';
+export { wrapStyled, wrapNotice, SYMBOLS } from './tui/ansi';
 export { arrangeModels } from './models';
 export { copyText } from './clipboard';
 export { diffHunks } from '../lineDiff';

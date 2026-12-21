@@ -6,6 +6,7 @@ import { CLAUDE_CODE_MODELS } from '../claudeCodeClient';
 import { KEY_FOR_PROVIDER } from './agent';
 import { locate } from './cliProviders';
 import type { Choice } from './tui/select';
+import { SYMBOLS } from './tui/ansi';
 
 /** Entries of the model list that are not models: they lead to one. */
 export const CUSTOM_MODEL = '\u0000custom';
@@ -79,7 +80,7 @@ export function arrangeModels(choices: Choice<string>[], favorites: string[], re
         const used = recent.indexOf(choice.value);
         return favorite >= 0 ? favorite : choice.current ? 1000 : used >= 0 ? 1001 + used : 5000;
     };
-    return [...models.map((choice, at) => ({ choice: { ...choice, mark: favorites.includes(choice.value) ? '★' : undefined, tag: !favorites.includes(choice.value) && recent.includes(choice.value) ? 'recent' : undefined }, at }))
+    return [...models.map((choice, at) => ({ choice: { ...choice, mark: favorites.includes(choice.value) ? SYMBOLS.star : undefined, tag: !favorites.includes(choice.value) && recent.includes(choice.value) ? 'recent' : undefined }, at }))
         .sort((a, b) => place(a.choice) - place(b.choice) || a.at - b.at).map(item => item.choice),
         ...choices.filter(c => !isModel(c.value))];
 }

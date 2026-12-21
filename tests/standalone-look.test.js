@@ -219,17 +219,17 @@ test('the conversation: steps open and fold, a search opens what holds the text,
   const view = open(m.conversationView({ blocks, version: 0 }, { paint: plain, toolNames: new Set(), copy: text => copied.push(text) }), { rows: 24 });
   assert.match(view.screen()[0], /2 requests · 2 steps/);
   const folded = view.screen().join('\n');
-  assert.match(folded, /❯ first question\n\n ▸ \S+ Read\(a\.txt\)  2 lines\n ▸ \S+ Bash\(make\)  2 lines\n\nThe answer\.\n\n❯ second question/);
+  assert.match(folded, /[❯>] first question\n\n [▸+] \S+ Read\(a\.txt\)  2 lines\n [▸+] \S+ Bash\(make\)  2 lines\n\nThe answer\.\n\n[❯>] second question/);
   assert.doesNotMatch(folded, /alpha|gamma/);
   view.press('return');
   assert.match(view.screen()[23], /tab goes to a step/);
   view.press('tab', 'tab', 'return');
-  assert.match(view.screen().join('\n'), /▌▾ \S+ Bash\(make\) {2}2 lines\n {5}gamma\n {5}delta/);
+  assert.match(view.screen().join('\n'), /[▌>][▾-] \S+ Bash\(make\) {2}2 lines\n {5}gamma\n {5}delta/);
   view.press('c');
   view.press('return', '/');
   view.type('BETA');
   view.press('return');
-  assert.match(view.screen().join('\n'), /▾ \S+ Read\(a\.txt\) {2}2 lines\n {5}alpha\n {5}beta/, 'the step with the text is open now');
+  assert.match(view.screen().join('\n'), /[▾-] \S+ Read\(a\.txt\) {2}2 lines\n {5}alpha\n {5}beta/, 'the step with the text is open now');
   view.press('escape', 'a');
   assert.match(view.screen().join('\n'), /alpha[\s\S]*gamma/);
   assert.deepEqual(copied, ['gamma\ndelta']);
@@ -242,7 +242,7 @@ test('a view of a conversation that goes on follows it: at the end it stays ther
   const running = talk.add(step('Bash(make)', '', { running: true, summary: 'running' }));
   const content = m.conversationView(talk, { paint: plain, toolNames: new Set(), copy: () => {} });
   const view = open(content, { rows: 12, item: content.show(running) });
-  assert.match(view.screen().join('\n'), /▌▾ … Bash\(make\) {2}running\n {5}\(no output yet\)/);
+  assert.match(view.screen().join('\n'), /[▌>][▾-] … Bash\(make\) {2}running\n {5}\(no output yet\)/);
   const later = () => new Promise(resolve => setTimeout(resolve, 320));
   running.output = Array.from({ length: 30 }, (_, i) => `built ${i + 1}`).join('\n');
   talk.touch();
@@ -254,7 +254,7 @@ test('a view of a conversation that goes on follows it: at the end it stays ther
   await later();
   assert.deepEqual(view.screen().slice(1, 11), top);
   view.press('tab', 'return');
-  assert.match(view.screen().join('\n'), /▌▸ … Bash\(make\)/, 'the same step folds');
+  assert.match(view.screen().join('\n'), /[▌>][▸+] … Bash\(make\)/, 'the same step folds');
   view.press('escape');
   const drawn = view.out.text.length;
   talk.add({ kind: 'codico', text: 'More.' });
@@ -288,7 +288,7 @@ test('changes in full screen: numbers, two columns, files that fold, an editor',
   assert.match(view.screen()[0], /Changes · 3 files · \+2 −3/);
   const text = view.screen().join('\n');
   assert.match(text, / {2}9 {3}9 {3}line 9\n 10 {5}− line 10\n {5}10 \+ line 10 changed\n 11 {2}11 {3}line 11/);
-  assert.match(text, /⋯/, 'between two places far apart');
+  assert.match(text, /⋯|\.\.\./, 'between two places far apart');
   assert.match(text, / 25 {5}− line 25\n 26 {2}25 {3}line 26/, 'the numbers after a removed line');
   assert.match(text, /b\.txt {2}\+1 new file/);
   assert.match(text, /c\.txt {2}−1 deleted/);
@@ -372,7 +372,7 @@ test('favourite models come first, then the one in use, the ones used lately and
   const choices = [{ value: 'ollama/a', label: 'a' }, { value: 'ollama/b', label: 'b', current: true }, { value: 'ollama/c', label: 'c' }, { value: 'ollama/d', label: 'd' }, { value: '\u0000key', label: 'Add an API key' }];
   const shown = m.arrangeModels(choices, ['ollama/d'], ['ollama/c', 'ollama/d']);
   assert.deepEqual(shown.map(c => c.label), ['d', 'b', 'c', 'a', 'Add an API key']);
-  assert.deepEqual(shown.map(c => c.mark ?? c.tag), ['★', undefined, 'recent', undefined, undefined]);
+  assert.deepEqual(shown.map(c => c.mark ?? c.tag), [m.SYMBOLS.star, undefined, 'recent', undefined, undefined]);
 });
 
 test('the welcome screen and the shortcuts fit from 40 columns up', () => {

@@ -3,7 +3,7 @@
  * Files come from git's own diff (parseUnified) or from two texts (an approval).
  */
 import { DiffHunk, DiffLine, diffHunks } from '../../lineDiff';
-import { Paint, displayWidth, sanitize, truncate, wrapStyled } from './ansi';
+import { Paint, SYMBOLS, displayWidth, sanitize, truncate, wrapStyled } from './ansi';
 import { highlightCode } from './markdown';
 import type { PagerContent, PagerRow } from './pager';
 
@@ -130,7 +130,7 @@ export function diffView(files: DiffFile[], options: DiffViewOptions): PagerCont
                 // A new or deleted file has nothing to stand next to.
                 const two = split && width >= TWO_COLUMNS && !file.state;
                 const { added, removed } = countChanges([file]);
-                const head = `${index === selected ? p.accent('▌') : ' '}${folded.has(index) ? '▸' : '▾'} ${p.bold(sanitize(file.path))}  ${added ? p.green('+' + added) + ' ' : ''}${removed ? p.red('−' + removed) + ' ' : ''}`
+                const head = `${index === selected ? p.accent(SYMBOLS.here) : ' '}${folded.has(index) ? SYMBOLS.folded : SYMBOLS.open} ${p.bold(sanitize(file.path))}  ${added ? p.green('+' + added) + ' ' : ''}${removed ? p.red('−' + removed) + ' ' : ''}`
                     + (file.state ? p.gray(file.state === 'new' ? 'new file ' : 'deleted ') : '');
                 if (rows.length) { rows.push({ text: '' }); }
                 const fitted = truncate(head, width);
@@ -139,7 +139,7 @@ export function diffView(files: DiffFile[], options: DiffViewOptions): PagerCont
                 if (file.note) { rows.push({ text: p.gray('   ' + file.note) }); }
                 const digits = Math.max(3, String(Math.max(0, ...file.hunks.flatMap(h => h.lines.map(l => Math.max(l.before ?? 0, l.after ?? 0))))).length);
                 file.hunks.forEach((hunk, h) => {
-                    if (h) { rows.push({ text: p.gray(' '.repeat(two ? digits + 1 : digits * 2 + 2) + '⋯') }); }
+                    if (h) { rows.push({ text: p.gray(' '.repeat(two ? digits + 1 : digits * 2 + 2) + SYMBOLS.gap) }); }
                     if (two) {
                         const side = Math.floor((width - 3) / 2);
                         const codeRoom = side - digits - 3;
