@@ -8,11 +8,14 @@ interface KeyInput {
 }
 
 /** The text typed or pasted; undefined on Esc, Ctrl+C or an empty line. */
-export function readSecret(input: KeyInput, out: { write(text: string): unknown; columns?: number }, paint: Paint, label: string): Promise<string | undefined> {
+export function readSecret(input: KeyInput, out: { write(text: string): unknown; columns?: number; place?(lines: string[] | undefined): void }, paint: Paint, label: string): Promise<string | undefined> {
     let value = '';
     let pasting = false;
     const room = Math.max(4, (out.columns || 80) - displayWidth(label) - 2);
-    const draw = (): void => { out.write('\r\x1b[2K' + label + paint.gray('•'.repeat(Math.min(room, value.length)))); };
+    const draw = (): void => {
+        const line = label + paint.gray('•'.repeat(Math.min(room, value.length)));
+        if (out.place) { out.place([line]); } else { out.write('\r\x1b[2K' + line); }
+    };
     return new Promise(resolve => {
         const finish = (result: string | undefined): void => {
             input.off('keypress', onKey);

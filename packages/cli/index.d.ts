@@ -114,6 +114,7 @@ export interface UserConfig {
   model?: string; planModel?: string; ollamaUrl?: string; maxSteps?: number; commandTimeout?: number;
   effort?: 'low' | 'medium' | 'high'; verbose?: boolean; notify?: boolean; links?: 'vscode' | 'file' | 'off';
   theme?: string; accent?: string; favoriteModels?: string[];
+  layout?: 'compact' | 'standard' | 'advanced' | 'auto'; mouse?: boolean;
 }
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;

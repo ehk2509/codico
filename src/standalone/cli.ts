@@ -22,7 +22,7 @@ import { StdioMcp, loadMcpConfig } from './mcp';
 import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
-import { CONFIG_KEYS, UserConfig, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
+import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
 import { IMAGE_REFUSED, arrangeModels, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
@@ -47,6 +47,8 @@ import { DiffFile, diffFile, diffView, parseUnified } from './tui/diffView';
 import { ACTIONS, Action, Keymap, keyName, keyProblem } from './tui/keymap';
 import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAccent, setTheme, themeById } from './tui/theme';
 import { keyColumns, welcome, welcomeName } from './tui/welcome';
+import { PanelFacts, Sidebar, overview, panelSections } from './tui/sidebar';
+import { MIN_COLUMNS_FOR_PANEL } from './tui/fullScreen';
 import { readSecret } from './tui/secret';
 import { Question, lastQuestion, questionsAsText } from '../clarify';
 import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
@@ -132,7 +134,7 @@ export const HELP = [
 '  /help /status /model [id|plan <id>] /effort [low|medium|high] /mode [ask|plan|agent|auto]',
 '  /cost /compact /init',
 '  /diff [last|git|--editor|--print] /undo /redo /rewind /permissions /rules /newrule',
-'  /find [words] /copy [code] /palette /theme [name] /settings /keys',
+'  /find [words] /copy [code] /palette /layout [name] /theme [name] /settings /keys',
 '  /sessions /resume [id|last] /new /clear /skills /mcp /verbose',
 '  /plan <task> /plan run [file] /review <task> /exit',
 '',
@@ -375,6 +377,8 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/cost',description:'Show tokens used in this session'},
     {name:'/skills',description:'List this project\'s agents and skills'},
     {name:'/mcp',description:'MCP servers: status, tools, log, restart, sign in, on or off'},
+    {name:'/overview',description:'Tasks, changed files, context and tokens at a glance'},
+    {name:'/layout',description:'Tasks, changes and context beside the conversation, or not'},
     {name:'/theme',description:'Choose the colours'},
     {name:'/settings',description:'See and change Codico\'s settings'},
     {name:'/keys',description:'Choose the keys for the shortcuts'},
@@ -384,7 +388,7 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/exit',description:'Quit Codico'},
 ];
 /** Names that run a command of the list under another name. */
-const COMMAND_ALIASES:Record<string,string>={'/checkpoints':'/rewind','/quit':'/exit','/clear':'/new'};
+const COMMAND_ALIASES:Record<string,string>={'/checkpoints':'/rewind','/quit':'/exit','/clear':'/new','/panel':'/overview'};
 
 /** A request as the /rewind list names it: what was typed, or what Codico's own prompt was for. */
 export function requestLabel(prompt:string,typed?:string):string{
@@ -465,6 +469,11 @@ function chatHelp(p:Paint,keymap:Keymap):string{
         p.bold('Approving a change or a command'),
         row('enter','approve'),row('esc','deny'),row('tab','deny and say why'),row('e','edit it first'),
         row('v','see all of it, with line numbers'),row('a','always allow it, or that kind of action'),
+        '',
+        p.bold('In the standard and advanced layouts')+p.gray('  (/layout)'),
+        row('pgup pgdn','scroll the conversation, also with the wheel; end returns to the latest'),
+        row(keymap.shown('panel')||'/overview','use the side panel: ↑↓ choose, enter opens, esc goes back; once more hides it'),
+        row('shift+drag','select text (option+drag on macOS)'),
         '',
         p.bold('In a full-screen view'),
         row('↑↓ pgup pgdn','scroll'),row('← →','the previous or next message, or change'),row('tab','the next step, or file'),
@@ -772,10 +781,17 @@ export async function main(argv:string[]):Promise<number> {
     /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
     const notifyEnabled=():boolean=>!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
+    let released=false;
     const releaseTerminal=():void=>{
+        if(released){return;}
+        released=true;
         if(interactive&&stdout.isTTY){footer.control('\x1b[?2004l');terminalProgress('off');}
         footer.detach();
     };
+    if(interactive&&stdout.isTTY){
+        process.once('exit',releaseTerminal);
+        for(const [name,code] of [['SIGTERM',143],['SIGHUP',129]] as const){process.once(name,()=>{releaseTerminal();process.exit(code);});}
+    }
     const notify=(title:string,body:string):void=>{
         if(!interactive||!stdout.isTTY||!notifyEnabled()){return;}
         footer.control('\x07');
@@ -846,7 +862,7 @@ export async function main(argv:string[]):Promise<number> {
     const openPager=(content:PagerContent,options:PagerOptions={}):void=>{
         const open=viewing=new AbortController();
         footer.suspend(true);
-        viewClosed=page(keySource,footer.screen,p,content,{...options,signal:open.signal}).finally(()=>{viewing=undefined;footer.resume();});
+        viewClosed=page(keySource,footer.screen,p,content,{...options,nested:footer.isWide,signal:open.signal}).finally(()=>{viewing=undefined;footer.resume();});
     };
     /** Put text on the clipboard, through the terminal where the system has no way of its own. */
     const copy=async(text:string):Promise<void>=>{
@@ -906,6 +922,7 @@ export async function main(argv:string[]):Promise<number> {
         if(review.always){keysLine.push(`${e.accent('a')} always allow…`);}
         else if(category){keysLine.push(`${e.accent('a')} allow all ${KIND_NAME[category]} this session`);}
         lines.push(flowItems(keysLine,'   ',columns-1,'  '));
+        footer.scroll('end');
         stderr.write(lines.join('\n')+'\n');
         approvalHint=['enter approve','esc deny',...(partial||review.view?[partial?'v view all':'v view']:[]),...(review.why?['tab say why']:[]),...(review.edit?['e edit']:[]),...(category?['a always']:[])].join(' · ');
         footer.render();
@@ -1049,18 +1066,20 @@ export async function main(argv:string[]):Promise<number> {
         // Without the key router (no TTY input) readline saw the same keys: clear its line.
         finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
     });
-    const pick=<T>(options:SelectOptions<T>):Promise<T|undefined>=>takeScreen(()=>select(keySource,footer.screen,p,{...options,onClose:line=>footer.remember(line)}));
+    const pick=<T>(options:SelectOptions<T>):Promise<T|undefined>=>takeScreen(()=>select(keySource,footer.menu,p,{...options,onClose:line=>footer.remember(line)}));
     /** The same menu for several answers. */
-    const pickMany=<T>(options:SelectOptions<T>):Promise<T[]|undefined>=>takeScreen(()=>selectMany(keySource,footer.screen,p,{...options,onClose:line=>footer.remember(line)}));
+    const pickMany=<T>(options:SelectOptions<T>):Promise<T[]|undefined>=>takeScreen(()=>selectMany(keySource,footer.menu,p,{...options,onClose:line=>footer.remember(line)}));
     /** The next key pressed, by its name ('' when it has none); esc gives undefined. */
     const pressedKey=(label:string):Promise<string|undefined>=>takeScreen(async()=>{
-        footer.screen.write(truncate(label,(stdout.columns||80)-1));
+        const {menu}=footer;
+        const line=truncate(label,menu.columns-1);
+        if(menu.place){menu.place([line]);}else{menu.write(line);}
         const name=await new Promise<string>(resolve=>{keySource.once('keypress',(_text:string|undefined,key:Parameters<typeof keyName>[0]|undefined)=>resolve(keyName(key??{})??''));});
-        footer.screen.write('\r\x1b[2K');
+        if(!menu.place){menu.write('\r\x1b[2K');}
         return name==='escape'?undefined:name;
     });
     /** An API key typed or pasted, drawn as dots; esc gives undefined. */
-    const secret=(label:string):Promise<string|undefined>=>takeScreen(()=>readSecret(keySource,footer.screen,p,label));
+    const secret=(label:string):Promise<string|undefined>=>takeScreen(()=>readSecret(keySource,footer.menu,p,label));
 
     terminal.on('SIGINT',()=>{
         if(modal){return;}
@@ -1092,6 +1111,11 @@ export async function main(argv:string[]):Promise<number> {
     /** The agent's task list (update_todo), pinned above the input box while it works; ctrl+t shows all of it. */
     let todoItems:NonNullable<StandaloneEvent['items']>|undefined;
     let todoExpanded=false;
+    /** The last list, which the side panel goes on showing until the next request. */
+    let lastTasks:NonNullable<StandaloneEvent['items']>=[];
+    /** Seconds Codico has worked in this conversation, and since when it works now. */
+    let workedSeconds=0;
+    let workingSince:number|undefined;
     /**
      * Each request of the conversation, for /rewind: what was typed, where the conversation stood before it,
      * and the checkpoint of the files taken before it (Agent and Auto modes).
@@ -1105,7 +1129,7 @@ export async function main(argv:string[]):Promise<number> {
         if(e.type==='text'&&e.text&&!/^Stopped after \d+ model requests/.test(e.text)){conversation.add({kind:'codico',text:e.text});return;}
         if(e.type==='toolStart'){
             const argument=sanitize(e.text??'').replace(/\s+/g,' ').trim();
-            const block:Extract<Block,{kind:'step'}>={kind:'step',title:toolLabel(e.tool??'tool')+(argument?`(${truncate(argument,100)})`:''),summary:'running',output:'',diff:false,failed:false,running:true};
+            const block:Extract<Block,{kind:'step'}>={kind:'step',title:toolLabel(e.tool??'tool')+(argument?`(${truncate(argument,100)})`:''),summary:'running',output:'',diff:false,failed:false,running:true,at:Date.now()};
             conversation.add(block);
             steps.set(e.callId??'',block);
             return;
@@ -1118,7 +1142,7 @@ export async function main(argv:string[]):Promise<number> {
         const ok=e.ok!==false;
         const {summary,quiet}=summarizeResult(e.tool??'',e.text??'',ok);
         const cut=e.diff?.lines?e.diff.lines-e.diff.text.split('\n').length:0;
-        Object.assign(block,{running:false,failed:!ok&&!quiet,diff:!!e.diff,summary:e.diff?`+${e.diff.added} −${e.diff.removed}`:summary,
+        Object.assign(block,{running:false,seconds:(Date.now()-(block.at??Date.now()))/1000,failed:!ok&&!quiet,diff:!!e.diff,summary:e.diff?`+${e.diff.added} −${e.diff.removed}`:summary,
             output:e.diff?e.diff.text+(cut>0?`\n… ${cut} more lines: /diff last shows all of them`:''):e.text??''});
     };
     /** Tool results this turn that may have changed files (edits, commands): only then are the changes counted. */
@@ -1144,7 +1168,7 @@ export async function main(argv:string[]):Promise<number> {
         if(e.type==='compacted'&&e.ok&&e.completionTokens){lastPromptTokens=e.completionTokens;}
         // A compacted conversation has no earlier positions to go back to (the files still have theirs).
         if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}conversation.forgetPlaces();}
-        if(e.type==='toolResult'&&e.items){todoItems=e.items;footer.render();}
+        if(e.type==='toolResult'&&e.items){todoItems=lastTasks=e.items;footer.render();}
         if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
         if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal')){turnChanges++;}
         if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled()){
@@ -1270,7 +1294,7 @@ export async function main(argv:string[]):Promise<number> {
         /** The checkpoint before the first request of the conversation that could change files: /diff compares with it. */
         let sessionSnapshot:string|undefined;
         /** What changed in the files since the session's first checkpoint, for the status line. */
-        let sessionStats:{files:number;added:number;removed:number}|undefined;
+        let sessionStats:{files:number;added:number;removed:number;list:{path:string;added:number;removed:number}[]}|undefined;
         const run=async(prompt:string):Promise<boolean>=>{
             lastFailure=undefined;
             question=undefined;
@@ -1278,7 +1302,7 @@ export async function main(argv:string[]):Promise<number> {
             const typed=pendingTyped;
             pendingTyped=undefined;
             const label=requestLabel(prompt,typed);
-            todoItems=undefined;
+            todoItems=undefined;lastTasks=[];
             turnChanges=0;
             const controller=new AbortController();
             let timedOut=false;
@@ -1288,7 +1312,7 @@ export async function main(argv:string[]):Promise<number> {
             process.on('SIGINT',stop);
             if(interactive){output.muted=true;}
             if(rich){renderer.beginTurn();}
-            const started=Date.now();
+            const started=workingSince=Date.now();
             if(interactive){terminalProgress('busy');terminalTitle(`Codico · working · ${path.basename(opts.cwd)}`);refreshContextWindow();}
             let outcome:'done'|'stopped'|'failed'='done';
             let message:string|undefined;
@@ -1360,6 +1384,7 @@ export async function main(argv:string[]):Promise<number> {
                 if(limit){clearTimeout(limit);}
                 process.removeListener('SIGINT',stop);
                 running=undefined;
+                workedSeconds+=(Date.now()-started)/1000;workingSince=undefined;
                 output.muted=false;
                 // Messages sent too late for this turn run next; command output becomes context for it.
                 for(const text of agent!.takePendingSteers()){
@@ -1368,7 +1393,7 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 persist();
                 if(commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
-                for(const block of steps.values()){if(block.running){block.running=false;block.summary='stopped';conversation.touch();}}
+                for(const block of steps.values()){if(block.running){block.running=false;block.summary='stopped';block.seconds=(Date.now()-(block.at??Date.now()))/1000;conversation.touch();}}
                 steps.clear();
                 // The task list belongs to this request: the box stops showing it.
                 todoItems=undefined;todoExpanded=false;
@@ -1395,7 +1420,7 @@ export async function main(argv:string[]):Promise<number> {
         const updateSessionStats=async(now?:string):Promise<void>=>{
             const current=now??(sessionSnapshot?await checkpoints.now().catch(()=>undefined):undefined);
             const total=sessionSnapshot&&current?await checkpoints.statsSince(sessionSnapshot,[],current):undefined;
-            sessionStats=total?{files:total.files.length,added:total.added,removed:total.removed}:undefined;
+            sessionStats=total?{files:total.files.length,added:total.added,removed:total.removed,list:total.files}:undefined;
             footer.render();
         };
         /** After a request that changed files: how many and how many lines, with what to do about them. */
@@ -1458,6 +1483,7 @@ export async function main(argv:string[]):Promise<number> {
         let fromShortcut=false;
         /** A request or command in the transcript, apart from what came before it, with the mode it was sent in. */
         const echo=(text:string):void=>{
+            footer.scroll('end');
             if(text){footer.gap();}
             const label=promptLabel();
             footer.above(label+text.split('\n').map(line=>p.bold(line)).join('\n'+' '.repeat(displayWidth(label)))+'\n');
@@ -1756,17 +1782,21 @@ export async function main(argv:string[]):Promise<number> {
 
         const runShell=(command:string,duringTurn=false):Promise<void>=>new Promise(resolve=>{
             let captured='';
+            /** The output so far ends with a line break, so what is said about it starts a line of its own. */
+            let ended=true;
             const child=spawn(command,{cwd:opts.cwd,shell:true,stdio:['ignore','pipe','pipe'],windowsHide:true});
             shell=child;
             const take=(chunk:Buffer,target:NodeJS.WriteStream)=>{
                 const text=chunk.toString('utf8');
                 target.write(text);
+                if(text){ended=text.endsWith('\n');}
                 if(captured.length<100_000){captured+=text;}
             };
             child.stdout?.on('data',c=>take(c,stdout));
             child.stderr?.on('data',c=>take(c,stderr));
             const finish=(code:number|null,error?:Error)=>{
                 shell=undefined;
+                if(!ended){stdout.write('\n');}
                 conversation.add({kind:'step',title:`You ran ${truncate(command.replace(/\s+/g,' '),90)}`,summary:error?'failed':`exit code ${code??'killed'}`,output:captured,diff:false,failed:!!error||code!==0});
                 const status=error?`failed: ${error.message}`:`exit code ${code??'killed'}`;
                 const context=`[The user ran a shell command in the workspace: ${command}]\n[${status}]\n${sanitize(captured).slice(-12000)}`;
@@ -1827,7 +1857,9 @@ export async function main(argv:string[]):Promise<number> {
             marks.length=0;
             conversation.clear();
             sessionSnapshot=undefined;sessionStats=undefined;
-            todoItems=undefined;planReady=false;
+            todoItems=undefined;lastTasks=[];planReady=false;
+            workedSeconds=0;lastPromptTokens=0;
+            sidebar.blur();
             footer.render();
         };
 
@@ -2072,6 +2104,50 @@ export async function main(argv:string[]):Promise<number> {
             if(latest){options={...options,item:content.show(step!)};}
             openPager(content,options);
         };
+        /** One changed file, as /diff shows it. */
+        const openChange=(file:string):void=>{
+            if(!sessionSnapshot){return;}
+            void checkpoints.diffSince(sessionSnapshot,[file]).then(text=>{
+                const files=parseUnified(text??'');
+                if(!files.length){showFlash('nothing differs in this file any more');return;}
+                if(modal||approving||viewing){return;}
+                openPager(diffView(files,{paint:p,title:'Changes in this conversation'}));
+            });
+        };
+        const openStep=(step:Extract<Block,{kind:'step'}>):void=>{
+            const content=conversationView(conversation,{paint:p,toolNames,copy:text=>{void copy(text);}});
+            openPager(content,{item:content.show(step)});
+        };
+        /** What the side panel shows, as it is now. */
+        const panelFacts=():PanelFacts=>({
+            model:shortModel(currentModel()),effort:opts.effort,mode:`${MODE_NAME[modeOf(opts)]} mode`,auto:opts.auto,folder:tildify(opts.cwd),branch,
+            context:lastPromptTokens?{used:lastPromptTokens,window:contextWindowTokens}:undefined,
+            tokens:{in:usage.promptTokens,out:usage.completionTokens},costUsd:usage.costUsd,requests:marks.length,
+            tasks:todoItems??lastTasks,changes:sessionStats?.list??[],openChange,queued:queuedInputs,
+            steps:layoutNow()!=='advanced'?undefined:conversation.blocks.filter((block):block is Extract<Block,{kind:'step'}>=>block.kind==='step').slice(-60)
+                .map(step=>({title:step.title,state:step.running?'running' as const:step.failed?'failed' as const:'done' as const,seconds:step.seconds??(step.at?(Date.now()-step.at)/1000:0),open:()=>openStep(step)})),
+            workedSeconds:workedSeconds+(workingSince?(Date.now()-workingSince)/1000:0),working:!!running,
+        });
+        const sidebar=new Sidebar(p,()=>panelSections(p,panelFacts()));
+        /** The layout in use: the one chosen, or with "auto" the one that suits the terminal. */
+        const layoutNow=():'compact'|'standard'|'advanced'=>{
+            const chosen=config.layout??'compact';
+            if(!stdout.isTTY||process.env.TERM==='dumb'){return 'compact';}
+            return chosen!=='auto'?chosen:footer.screen.columns>=120&&footer.screen.rows>=30?'standard':'compact';
+        };
+        /** ctrl+b: the side panel gets the keyboard, then goes, then comes back. Without room for one: the same in full screen. */
+        const usePanel=():void=>{
+            if(footer.isWide&&footer.screen.columns>=MIN_COLUMNS_FOR_PANEL){
+                if(!footer.panelWanted){footer.panelWanted=true;return;}
+                if(sidebar.focused){sidebar.blur();footer.panelWanted=false;showFlash(`${keymap.shown('panel')} brings the side panel back`);return;}
+                if(sidebar.focus()){showFlash(`↑↓ choose · enter opens · esc goes back · ${keymap.shown('panel')} hides it`);}
+                else{footer.panelWanted=false;showFlash(`${keymap.shown('panel')} brings the side panel back`);}
+                return;
+            }
+            let next:(()=>void)|undefined;
+            openPager(overview(p,()=>panelSections(p,{...panelFacts(),requests:marks.length}),open=>{next=open;}));
+            void viewClosed.then(()=>next?.());
+        };
         /** Alt+M: the next favourite model, for this session. */
         const nextFavorite=():void=>{
             const favorites=config.favoriteModels??[];
@@ -2109,12 +2185,32 @@ export async function main(argv:string[]):Promise<number> {
             say(`  ${p.green(SYMBOLS.check)} ${chosen==='auto'?`Colours follow the terminal (now: ${currentTheme().label})`:`Theme: ${p.bold(currentTheme().label)}`}`);
         };
 
+        /** /layout: how the chat uses the terminal. */
+        const chooseLayout=async(name:string):Promise<void>=>{
+            const names=['compact','standard','advanced','auto'] as const;
+            const known=names.find(item=>item===name.toLowerCase());
+            if(name&&!known){warn(pe.yellow(`  No layout "${truncate(name,30)}": ${names.join(', ')}`));return;}
+            const chosen=known??await pick({title:'Which layout?',quiet:true,choices:([
+                ['compact','Compact','in the terminal itself: it scrolls and selects text as always'],
+                ['standard','Standard','tasks, changes and context beside the conversation'],
+                ['advanced','Advanced','the same, with every step and how long it took'],
+                ['auto','Automatic','standard in a large terminal, else compact'],
+            ] as const).map(([value,label,hint])=>({value,label,hint,current:value===(config.layout??'compact')}))});
+            if(!chosen){return;}
+            saveSetting('layout',chosen);
+            footer.setWide(layoutNow()!=='compact');
+            footer.panelWanted=true;
+            const wide=footer.screen.columns>=MIN_COLUMNS_FOR_PANEL;
+            say(`  ${p.green(SYMBOLS.check)} Layout: ${p.bold(chosen)}`+(layoutNow()==='compact'?'':p.gray(wide?` · ${keymap.shown('panel')} uses the side panel · pgup pgdn scroll`
+                :` · the side panel needs ${MIN_COLUMNS_FOR_PANEL} columns (${footer.screen.columns} now); ${keymap.shown('panel')} shows the same in full screen`)));
+        };
+
         type Setting=Exclude<keyof UserConfig,'favoriteModels'>;
         const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels');
         /** A setting as it is in use now. */
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
-            effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',theme:config.theme??'auto',accent:config.accent??'the theme\'s',
+            effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,theme:config.theme??'auto',accent:config.accent??'the theme\'s',
         }[name]);
         /** Change one setting, from now on and for later sessions. */
         const changeSetting=async(name:Setting):Promise<void>=>{
@@ -2122,7 +2218,8 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='model'){await chooseModel('Which model should Codico use?',true);return;}
             if(name==='planModel'){await chooseModel('Which model should write plans?',true,'plan');return;}
             if(name==='theme'){await chooseTheme('');return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],verbose:['true','false'],notify:['true','false']}[name as string];
+            if(name==='layout'){await chooseLayout('');return;}
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],verbose:['true','false'],notify:['true','false'],mouse:['true','false']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();
@@ -2135,6 +2232,7 @@ export async function main(argv:string[]):Promise<number> {
             else if(name==='ollamaUrl'){opts.ollamaUrl=config.ollamaUrl??'http://localhost:11434';}
             else if(name==='verbose'){opts.verbose=!!config.verbose;renderer.verbose=opts.verbose;}
             else if(name==='links'){setLinks();}
+            else if(name==='mouse'&&footer.isWide){footer.setWide(false);footer.setWide(true);}
             else if(name==='accent'){setAccent(config.accent);}
             agent=makeAgent(agent!.history);
         };
@@ -2164,6 +2262,7 @@ export async function main(argv:string[]):Promise<number> {
                 ...(project?.extensions.skills??[]).map(skill=>({value:{fill:`/${skill.name} `},label:'/'+skill.name,hint:'',tag:'skill'})),
                 ...ACTIONS.filter(action=>action.id!=='palette'&&(action.id!=='shell'||process.platform!=='win32')).map(action=>({value:{action:action.id},label:action.what[0].toUpperCase()+action.what.slice(1),hint:keymap.keys(action.id).join(', '),tag:'shortcut'})),
                 ...SETTINGS.map(name=>({value:{command:'/settings '+name},label:`Setting: ${name}`,hint:truncate(settingNow(name),40),tag:'setting'})),
+                ...(['compact','standard','advanced','auto'] as const).map(name=>({value:{command:'/layout '+name},label:`Layout: ${name}`,hint:'',tag:'setting'})),
                 ...THEMES.map(theme=>({value:{command:'/theme '+theme.id},label:`Theme: ${theme.label}`,hint:theme.hint,tag:'setting'})),
                 ...MODE_ORDER.map(mode=>({value:{command:'/mode '+mode},label:`Mode: ${MODE_NAME[mode]}`,hint:MODE_MEANS[mode],tag:'setting'})),
                 ...(config.favoriteModels??[]).map(model=>({value:{command:'/model '+model},label:`Model: ${shortModel(model)}`,hint:'favourite',tag:'model'})),
@@ -2181,6 +2280,7 @@ export async function main(argv:string[]):Promise<number> {
                 case 'palette':void palette();return true;
                 case 'find':openConversation({end:true,query:''});return true;
                 case 'output':openConversation({},true);return true;
+                case 'panel':usePanel();return true;
                 case 'history':openHistory();return true;
                 case 'image':void pasteImage();return true;
                 case 'model':nextFavorite();return true;
@@ -2254,6 +2354,8 @@ export async function main(argv:string[]):Promise<number> {
             // Most useful first; the least useful parts go when the line is short of room.
             const parts:{text:string;keep:number}[]=[];
             if(queuedInputs.length){parts.push({text:p.yellow(`${queuedInputs.length} queued`),keep:0});}
+            // The side panel says the rest.
+            if(footer.panelShown){return parts.length?parts[0].text+' ':'';}
             // What this session changed in the files so far (/diff shows it).
             if(sessionStats?.files){parts.push({text:p.green('+'+sessionStats.added)+' '+p.red('−'+sessionStats.removed),keep:1});}
             const context=contextUse();
@@ -2301,6 +2403,19 @@ export async function main(argv:string[]):Promise<number> {
                 return false;
             }
             if(historySearch){historyKey(text,key);return true;}
+            // The side panel has the keyboard: ↑↓ and enter are its own, esc gives it back, typing goes on in the box.
+            if(sidebar.focused){
+                if(keymap.action(key)==='panel'){usePanel();return true;}
+                const used=sidebar.key(text,key);
+                footer.render();
+                if(used){return true;}
+            }
+            // The transcript of the wide layouts scrolls here.
+            if(footer.isWide){
+                if(key.name==='pageup'||key.name==='pagedown'){footer.scroll(key.name);return true;}
+                if(key.shift&&(key.name==='up'||key.name==='down')){footer.scroll(key.name,1);return true;}
+                if(key.name==='end'&&footer.scroll('end')){return true;}
+            }
             // An image goes as a whole, not letter by letter.
             if(key.name==='backspace'&&!key.ctrl&&!key.meta){
                 const image=/\[Image #\d+\] ?$/.exec(terminal.line.slice(0,terminal.cursor));
@@ -2364,6 +2479,13 @@ export async function main(argv:string[]):Promise<number> {
             if(key.name==='escape'&&running&&!terminal.line){renderer.spinner.stop();running.abort();return true;}
             return false;
         });
+        if(keys){
+            keys.mouse=({kind,x,y})=>{
+                if(kind!=='press'){footer.scroll(kind);return;}
+                const row=footer.panelRow(x,y);
+                if(row!==undefined){sidebar.click(row);}
+            };
+        }
         // A file dropped on the terminal arrives as its pasted path: one of this project becomes an @mention, an
         // image from anywhere is attached.
         if(keys){
@@ -2389,6 +2511,7 @@ export async function main(argv:string[]):Promise<number> {
             };
         }
         stdin.on('keypress',()=>{
+            if(keys&&!keys.wasKey){return;}
             // History gives line breaks back as \r (readline stores them that way): show them as line breaks.
             if(terminal.line.includes('\r')){editable.line=terminal.line.replace(/\r/g,'\n');}
             // The key has been applied to the line: redraw the box from it.
@@ -2408,6 +2531,7 @@ export async function main(argv:string[]):Promise<number> {
             // Between a reply and the next prompt (the changes are being counted): the prompt takes it first thing.
             if(!running){queuedInputs.push(text);return;}
             appendHistory(text);
+            footer.scroll('end');
             footer.above(`${p.accent('↳')} ${text.split('\n').join('\n  ')}\n`);
             if(text.startsWith('!')){
                 const cmd=text.slice(1).trim();
@@ -2426,6 +2550,10 @@ export async function main(argv:string[]):Promise<number> {
         });
         if(stdout.isTTY){
             output.forceMute=true;
+            footer.side=(rows,width)=>sidebar.rows(rows,width);
+            footer.mouse=()=>config.mouse!==false;
+            footer.setWide(layoutNow()!=='compact');
+            if(config.layout===undefined&&footer.screen.columns>=120&&firstTime('layout')){say(p.gray('  This terminal has room for tasks and changes beside the conversation: ')+p.accent('/layout')+'\n');}
             footer.attach();
             // The box shows the task list, so the transcript shows it once and then one line per update.
             renderer.compactTodos=true;
@@ -2492,6 +2620,8 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(command==='/theme'){await chooseTheme(rest);continue;}
+            if(command==='/layout'){await chooseLayout(rest);continue;}
+            if(command==='/overview'){usePanel();await viewClosed;continue;}
             if(command==='/keys'){
                 let index=0;
                 for(;;){

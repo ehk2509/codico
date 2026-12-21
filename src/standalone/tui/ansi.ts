@@ -72,7 +72,7 @@ export function painter(enabled: boolean): Paint {
 }
 
 // eslint-disable-next-line no-control-regex
-const ANSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
+const ANSI_PATTERN = /\x1b\[[0-9:;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
 
 export function stripAnsi(text: string): string { return text.replace(ANSI_PATTERN, ''); }
 
@@ -108,7 +108,49 @@ export function cutColumns(text: string, width: number): string[] {
 
 /** One piece of styled text: a colour or link sequence, or a character. */
 // eslint-disable-next-line no-control-regex
-const PIECE = /\x1b\[[0-9;]*m|\x1b\]8;[^\x07]*\x07|[\s\S]/gu;
+const PIECE = /\x1b\[[0-9;:]*m|\x1b\]8;[^\x07]*\x07|[\s\S]/gu;
+
+/** The colours, styles and link that are open at a point of styled text, so that it can be cut there. */
+export class OpenStyles {
+    private color = '';
+    private back = '';
+    private styles: string[] = [];
+    private link = '';
+
+    /** Take in a colour or link sequence; other text changes nothing. */
+    read(piece: string): void {
+        if (piece.startsWith('\x1b]8;')) { this.link = piece === '\x1b]8;;\x07' ? '' : piece; return; }
+        const sgr = /^\x1b\[([0-9;:]*)m$/.exec(piece);
+        if (!sgr) { return; }
+        const codes = sgr[1].split(/[;:]/);
+        for (let i = 0; i < codes.length; i++) {
+            const code = Number(codes[i] || 0);
+            // 38 and 48 bring the colour's own numbers along: 5;n or 2;r;g;b.
+            const more = code === 38 || code === 48 ? (codes[i + 1] === '5' ? 2 : 4) : 0;
+            const whole = codes.slice(i, i + more + 1).join(';');
+            if (code === 0) { this.color = this.back = ''; this.styles = []; }
+            else if ((code >= 30 && code <= 38) || (code >= 90 && code <= 97)) { this.color = whole; }
+            else if ((code >= 40 && code <= 48) || (code >= 100 && code <= 107)) { this.back = whole; }
+            else if (code === 39) { this.color = ''; }
+            else if (code === 49) { this.back = ''; }
+            else if (code >= 1 && code <= 9) { if (!this.styles.includes(whole)) { this.styles.push(whole); } }
+            else if (code === 22) { this.styles = this.styles.filter(style => style !== '1' && style !== '2'); }
+            else if (code >= 23 && code <= 29) { this.styles = this.styles.filter(style => style !== String(code - 20)); }
+            i += more;
+        }
+    }
+
+    /** What opens them again, and what closes them. */
+    get start(): string {
+        const codes = [...this.styles, this.color, this.back].filter(Boolean);
+        return this.link + (codes.length ? `\x1b[${codes.join(';')}m` : '');
+    }
+    get end(): string { return (this.styles.length || this.color || this.back ? '\x1b[0m' : '') + (this.link ? '\x1b]8;;\x07' : ''); }
+}
+
+/** The colour and link sequences of styled text, one after the other. */
+// eslint-disable-next-line no-control-regex
+export const styleSequences = (text: string): string[] => text.match(/\x1b\[[0-9;:]*m|\x1b\]8;[^\x07]*\x07/g) ?? [];
 
 /**
  * Cut styled text into rows of at most `width` columns, at spaces where it can. Rows after the first start
@@ -122,27 +164,11 @@ export function wrapStyled(text: string, width: number, indent = '', exact = fal
     const lead = displayWidth(indent) < width / 2 ? indent : '';
     let row: { text: string; width: number }[] = [];
     let used = 0;
-    let open: string[] = [];
-    let link = '';
-    /** The state of colours and links after some pieces. */
-    const track = (piece: string): void => {
-        if (piece.startsWith('\x1b]8')) { link = piece === '\x1b]8;;\x07' ? '' : piece; return; }
-        const code = piece.slice(2, -1);
-        if (code === '' || code === '0') { open = []; return; }
-        const kind = /^(?:3[0-9]|9[0-7])/.test(code) ? 'color' : /^2[2-9]$|^[1-9]$/.test(code) ? 'style' : 'back';
-        if (code === '39') { open = open.filter(item => !/^\x1b\[(?:3[0-8]|9[0-7])/.test(item)); return; }
-        if (/^2[2-9]$/.test(code)) {
-            const ends: Record<string, string[]> = { 22: ['1', '2'], 23: ['3'], 24: ['4'], 27: ['7'] };
-            open = open.filter(item => !(ends[code] ?? []).includes(item.slice(2, -1)));
-            return;
-        }
-        if (kind === 'color') { open = open.filter(item => !/^\x1b\[(?:3[0-8]|9[0-7])/.test(item)); }
-        open.push(piece);
-    };
+    const open = new OpenStyles();
     const flush = (items: { text: string; width: number }[]): void => {
-        const start = (rows.length ? lead : '') + link + open.join('');
-        for (const item of items) { if (!item.width && item.text.startsWith('\x1b')) { track(item.text); } }
-        rows.push(start + items.map(item => item.text).join('') + (open.length ? '\x1b[0m' : '') + (link ? '\x1b]8;;\x07' : ''));
+        const start = (rows.length ? lead : '') + open.start;
+        for (const item of items) { if (!item.width) { open.read(item.text); } }
+        rows.push(start + items.map(item => item.text).join('') + open.end);
     };
     for (const piece of pieces) {
         const columns = piece.startsWith('\x1b') ? 0 : charWidth(piece);
@@ -202,6 +228,14 @@ export function truncate(text: string, width: number): string {
         out += char;
     }
     return out + '…';
+}
+
+/** A path in at most `width` columns: its end says which one it is. */
+export function shortPath(file: string, width: number): string {
+    if (displayWidth(file) <= width) { return file; }
+    const parts = file.split(/(?=[\\/])/);
+    while (parts.length > 1 && displayWidth(parts.join('')) > width - 1) { parts.shift(); }
+    return truncate('…' + parts.join(''), width);
 }
 
 /**

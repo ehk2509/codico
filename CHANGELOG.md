@@ -9,6 +9,7 @@ All notable changes to Codico will be documented in this file.
 - Standalone CLI, **find anything with Ctrl+P**: commands, settings, themes, modes, shortcuts, skills, favourite models and earlier conversations in one list that typing narrows. It opens while Codico works too.
 - Standalone CLI, **the conversation in full screen**: Ctrl+F searches it. What you asked, the answers and every step are in one view that follows along; steps fold to a line, open with Enter and can be copied. Ctrl+O opens the latest step, also while a command runs.
 - Standalone CLI, **changes in full screen**: `/diff` shows every file with line numbers and the changed words marked, in one column or two. `v` on an approval shows a proposed change the same way.
+- Standalone CLI, **a wide layout**: `/layout` puts Codico's tasks, the changed files and the model's context in a panel beside the conversation (Standard), or every step with its time as well (Advanced). Files and steps open from the panel with the keyboard or a click, and it goes by itself in a narrow terminal. The default stays as it was; there, Ctrl+B or `/overview` shows the same in full screen.
 - Standalone CLI, **themes**: `/theme` offers light, high-contrast, colour-blind friendly, amber, violet and plain colours, tried on as you choose. Without a choice, Codico takes the light one when the terminal's background is light. `codico config set accent` sets an accent of your own.
 - Standalone CLI, **favourite models**: Tab in `/model` marks one with a star. Favourites and models used lately come first, and Alt+M switches between favourites. Local models show their size.
 - Standalone CLI, **shortcuts of your own** with `/keys`, **`/settings`** to see and change every setting, and **`/copy`** for the latest answer or its code.
@@ -23,6 +24,8 @@ All notable changes to Codico will be documented in this file.
 
 - Standalone CLI, approvals: when an approval took the place of a full-screen view, an Enter meant for that view could approve it. An approval that takes over from a view or a menu now waits a moment before it takes keys.
 - Standalone CLI, narrow terminals: text ran together or broke in the middle of a word below 80 columns. Notices now wrap at words, and hints shorten or move to the next line.
+- Standalone CLI: Enter on `/mode`, typed in full, opened `/model`. A command that is typed in full now comes first.
+- Standalone CLI: when Codico is ended from outside (the window closes), it gives the terminal back as it was.
 - Standalone CLI: after Shift+Tab, a message was shown with the mode from before.
 
 ## 0.14.1 - 2026-12-21

@@ -13,6 +13,8 @@ import { EventEmitter } from 'node:events';
 
 export interface Key { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean; sequence?: string }
 export type KeyHandler = (text: string | undefined, key: Key) => boolean;
+/** A click or a turn of the wheel, at a column and row that count from 1. */
+export interface MouseEvent { kind: 'press' | 'up' | 'down'; x: number; y: number }
 
 /** The part of readline's Interface the router edits: its line buffer and cursor. */
 export interface EditableLine { line: string; cursor: number }
@@ -65,11 +67,18 @@ export class KeyRouter {
     /** What the terminal is answering (ESC ] … BEL), while its characters come in. */
     private reply: string | undefined;
     private replyTimer: NodeJS.Timeout | undefined;
+    /** A click or the wheel (ESC [ < … M), while its characters come in. */
+    private pointer: string | undefined;
+    /** The last piece of input was a key: not part of an answer, and not the mouse. */
+    wasKey = true;
     /**
-     * Every key a person pressed, for what reads keys itself (menus, approvals, full-screen views). The
-     * terminal's answers come in as input too: they are taken out, or a menu would read them as choices.
+     * Every key a person pressed ('keypress'), and clicks and the wheel ('mouse'), for what reads them itself
+     * (menus, approvals, full-screen views). The terminal's answers come in as input too: they are taken out,
+     * or a menu would read them as choices.
      */
     readonly source = new EventEmitter();
+    /** A click or the wheel, when nothing else has the screen. */
+    mouse: (event: MouseEvent) => void = () => undefined;
     /** The terminal answered a question, such as its background colour. */
     answered: (reply: string) => void = () => undefined;
     /**
@@ -104,7 +113,8 @@ export class KeyRouter {
 
     private readonly dispatch: Listener = (text, rawKey) => {
         const key = rawKey ?? {};
-        if (this.readReply(key)) { return; }
+        this.wasKey = !this.readReply(key) && !this.readMouse(key);
+        if (!this.wasKey) { return; }
         // Asked before the key is passed on: the one that closes a menu is still the menu's.
         const blocked = this.blocked();
         this.source.emit('keypress', text, key);
@@ -141,6 +151,26 @@ export class KeyRouter {
         }
         this.route(text, key);
     };
+
+    /** A click or the wheel, in pieces: true when this key was one of them. */
+    private readMouse(key: Key): boolean {
+        const sequence = key.sequence ?? '';
+        if (this.pointer === undefined) {
+            if (sequence !== '\x1b[<') { return false; }
+            this.pointer = '';
+            return true;
+        }
+        if (/^[\d;]$/.test(sequence) && this.pointer.length < 24) { this.pointer += sequence; return true; }
+        const [button, x, y] = this.pointer.split(';').map(Number);
+        this.pointer = undefined;
+        if (sequence !== 'M' && sequence !== 'm') { return false; }
+        // 64 and 65 are the wheel; the lowest bits 0 the left button; "m" lets it go.
+        const kind = button >= 64 ? (button & 1 ? 'down' : 'up') : sequence === 'M' && (button & 3) === 0 && !(button & 32) ? 'press' : undefined;
+        if (!kind || button > 95) { return true; }
+        const event: MouseEvent = { kind, x, y };
+        if (this.blocked()) { this.source.emit('mouse', event); } else { this.mouse(event); }
+        return true;
+    }
 
     /** An answer of the terminal, in pieces: true when this key was one of them. */
     private readReply(key: Key): boolean {

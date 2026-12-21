@@ -1,5 +1,5 @@
 /** The welcome screen: the name, what runs and where, and the few keys to start with. It adapts to the width. */
-import { Paint, SYMBOLS, displayWidth, flowItems, truncate, wrapNotice } from './ansi';
+import { Paint, SYMBOLS, displayWidth, flowItems, shortPath, truncate, wrapNotice } from './ansi';
 
 /** The name in two rows of blocks. */
 const NAME = ['█▀▀ █▀█ █▀▄ █ █▀▀ █▀█', '█▄▄ █▄█ █▄▀ █ █▄▄ █▄█'];
@@ -22,20 +22,12 @@ export interface WelcomeFacts {
 /** Room for the large name next to something, and glyphs to draw it with. */
 const large = (width: number): boolean => width >= 60 && SYMBOLS.dot === '●';
 
-/** A folder in at most `width` columns: the end of its path says which one it is. */
-export function shortFolder(folder: string, width: number): string {
-    if (displayWidth(folder) <= width) { return folder; }
-    const parts = folder.split(/(?=[\\/])/);
-    while (parts.length > 1 && displayWidth(parts.join('')) > width - 1) { parts.shift(); }
-    return truncate('…' + parts.join(''), width);
-}
-
 /** What runs, how, and where, each in at most `width` columns. */
 function facts(p: Paint, f: WelcomeFacts, width: number): string[] {
     const where = f.local ? ' on this computer' : '';
     const mode = [f.mode.join(': '), `${f.mode[0]} mode`].find(text => displayWidth(text) <= width) ?? f.mode[0];
     return [p.bold(truncate(f.model, width)) + (displayWidth(f.model + where) <= width ? p.gray(where) : ''), f.auto ? p.yellow(mode) : mode,
-        p.gray(shortFolder(f.folder, width)), ...(f.resumed ? [p.gray('continuing a conversation')] : [])];
+        p.gray(shortPath(f.folder, width)), ...(f.resumed ? [p.gray('continuing a conversation')] : [])];
 }
 
 /** The name and version alone, above the questions a start may ask. */

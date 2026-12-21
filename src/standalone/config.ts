@@ -21,6 +21,10 @@ export interface UserConfig {
     notify?: boolean;
     /** File paths in the transcript open in: VS Code, the system's default app, or are plain text. */
     links?: 'vscode' | 'file' | 'off';
+    /** How the chat uses the terminal: 'compact' (in it), 'standard' (a screen of its own with a side panel), 'advanced' (more in the panel), 'auto' (standard in a large terminal). */
+    layout?: 'compact' | 'standard' | 'advanced' | 'auto';
+    /** The wheel scrolls and clicks work in the standard and advanced layouts (default true). */
+    mouse?: boolean;
     /** Colours (tui/theme.ts); 'auto' takes the light or the dark one to suit the terminal's background. */
     theme?: string;
     /** An accent of one's own, over the theme's (#rrggbb). */
@@ -39,6 +43,8 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     verbose: 'Show full tool output in the transcript (true/false)',
     notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
     links: 'Clickable file paths: vscode (open in VS Code), file (default app) or off (default: vscode when installed)',
+    layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
+    mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
     theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,
     accent: 'An accent colour of your own, as #rrggbb',
     favoriteModels: 'Favourite models, with commas between them (tab in /model marks one)',
@@ -53,6 +59,9 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'layout':
+            if (value === 'compact' || value === 'standard' || value === 'advanced' || value === 'auto') { return value; }
+            throw new Error('layout must be compact, standard, advanced or auto');
         case 'theme':
             if (value === 'auto' || THEMES.some(theme => theme.id === value)) { return value; }
             throw new Error(`theme must be auto, ${THEMES.map(theme => theme.id).join(', ')}`);
@@ -81,7 +90,7 @@ function validate(key: string, value: unknown): unknown {
         case 'effort':
             if (value === 'low' || value === 'medium' || value === 'high') { return value; }
             throw new Error('effort must be low, medium or high');
-        case 'verbose': case 'notify':
+        case 'verbose': case 'notify': case 'mouse':
             if (typeof value === 'boolean') { return value; }
             if (value === 'true' || value === 'false') { return value === 'true'; }
             throw new Error(`${key} must be true or false`);
@@ -104,6 +113,19 @@ export function loadUserConfig(file = configFile()): { config: UserConfig; warni
     } catch (error) {
         return { config: {}, warning: `Ignoring ${file}: ${(error as Error).message}` };
     }
+}
+
+/** Whether a person sees a hint for the first time; it is not shown to them again (~/.codico/seen.json). */
+export function firstTime(hint: string): boolean {
+    const file = path.join(path.dirname(configFile()), 'seen.json');
+    let seen: string[] = [];
+    try { const saved: unknown = JSON.parse(fs.readFileSync(file, 'utf8')); if (Array.isArray(saved)) { seen = saved.filter((item): item is string => typeof item === 'string'); } } catch { /* none yet */ }
+    if (seen.includes(hint)) { return false; }
+    try {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(file, JSON.stringify([...seen, hint].slice(-100)) + '\n', { mode: 0o600 });
+        return true;
+    } catch { return false; }   // not again each time where it cannot be kept
 }
 
 type Mode = string;
