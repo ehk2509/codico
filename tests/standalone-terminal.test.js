@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { KEYS, ctrl, paste, fakeModel, start, tempDir } = require('./helpers/terminalSession.js');
+const { KEYS, ctrl, paste, fakeModel, start, tempDir, shellEscaped } = require('./helpers/terminalSession.js');
 
 const hasGit = cp.spawnSync('git', ['--version']).status === 0;
 const READY = /\? shortcuts/;
@@ -128,7 +128,7 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.until(/A short answer\./, 'the answer');
       assert.match(JSON.stringify(requests.at(-1).messages.at(-1).content), /let mine = 1;/);
       const dropped = path.join(cwd, 'src', 'my file.js');
-      await session.send(paste(process.platform === 'win32' ? `"${dropped}"` : dropped.replace(/ /g, '\\ ')));
+      await session.send(paste(process.platform === 'win32' ? `"${dropped}"` : shellEscaped(dropped)));
       await session.until(/@"src\/my file\.js"/, 'the dropped file as a mention');
       await session.send(ctrl('u'));
       await session.type('/modle', KEYS.enter);

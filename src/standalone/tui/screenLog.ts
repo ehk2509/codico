@@ -6,9 +6,10 @@ import { displayWidth } from './ansi';
 
 const MAX_CHARS = 300_000;
 
-/** Cursor movement and erasing mean nothing in a log; colours and links are kept. */
-// eslint-disable-next-line no-control-regex
-const MOVEMENT = /\x1b\[[0-9;?]*[ -/]*[@-ln-~]/g;
+/** Cursor movement and erasing mean nothing in a log; colours (which end in "m") and links are kept. */
+const withoutMovement = (line: string): string =>
+    // eslint-disable-next-line no-control-regex
+    line.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, sequence => sequence.endsWith('m') ? sequence : '');
 
 /** Screen rows a line takes at this width. */
 function rowsOf(line: string, columns: number): number {
@@ -38,7 +39,7 @@ export class ScreenLog {
         let used = 0;
         for (let i = lines.length - 1; i >= 0; i--) {
             // A line drawn over itself (a progress bar) counts as it was last.
-            const line = lines[i].replace(MOVEMENT, '').replace(/\r+$/, '').replace(/^[^\n]*\r/, '');
+            const line = withoutMovement(lines[i]).replace(/\r+$/, '').replace(/^[^\n]*\r/, '');
             const height = rowsOf(line, columns);
             if (used + height > rows) { break; }
             used += height;

@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const m = require('../dist/standalone.js');
+const { shellEscaped } = require('./helpers/terminalSession.js');
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -369,9 +370,9 @@ test('paths dropped on the terminal: quoted, escaped, several, and text that is 
     assert.deepEqual(m.droppedPaths(plainFile), [plainFile]);
   } else {
     assert.deepEqual(m.droppedPaths(`'${spaced}' `), [spaced]);
-    assert.deepEqual(m.droppedPaths(spaced.replace(/ /g, '\\ ')), [spaced]);
+    assert.deepEqual(m.droppedPaths(shellEscaped(spaced)), [spaced]);
     assert.deepEqual(m.droppedPaths(spaced), [spaced], 'neither quoted nor escaped');
-    assert.deepEqual(m.droppedPaths(`${plainFile} ${spaced.replace(/ /g, '\\ ')}`), [plainFile, spaced]);
+    assert.deepEqual(m.droppedPaths(`${plainFile} ${shellEscaped(spaced)}`), [plainFile, spaced]);
     assert.deepEqual(m.droppedPaths('file://' + encodeURI(spaced)), [spaced]);
   }
   for (const text of ['hello', '/no/such/file', `look at ${plainFile}`, `${plainFile}\nand more`, '']) { assert.equal(m.droppedPaths(text), undefined, text); }

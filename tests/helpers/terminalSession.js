@@ -12,11 +12,25 @@ const KEYS = { enter: '\r', esc: '\x1b', up: '\x1b[A', down: '\x1b[B', end: '\x1
 const ctrl = letter => String.fromCharCode(letter.charCodeAt(0) - 96);
 const paste = text => `\x1b[200~${text}\x1b[201~`;
 
+/** Undo what a test set up, the latest first: the CLI stops before its folder goes (Windows keeps a folder in use). */
+const undo = new WeakMap();
+function cleanUp(t, step) {
+  if (!undo.has(t)) {
+    const steps = [];
+    undo.set(t, steps);
+    t.after(async () => { for (const next of steps.reverse()) { await next(); } });
+  }
+  undo.get(t).push(step);
+}
+
 function tempDir(t, prefix) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+  cleanUp(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
+
+/** A path as a shell (or a terminal, for a dropped file) writes it. */
+const shellEscaped = file => file.replace(/[\\ ]/g, '\\$&');
 
 /**
  * A local model server. `script(request)` gets the last thing the user said and how many tool results
@@ -51,7 +65,7 @@ async function fakeModel(t, script, models = ['test-model']) {
     });
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => { server.closeAllConnections?.(); return new Promise(resolve => server.close(resolve)); });
+  cleanUp(t, () => { server.closeAllConnections?.(); return new Promise(resolve => server.close(resolve)); });
   return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
@@ -70,7 +84,7 @@ function start(t, { url, cwd, home, args, env = {}, columns = 80, rows = 24 }) {
   child.stdout.on('data', chunk => { output += chunk; });
   child.stderr.on('data', chunk => { output += chunk; });
   const exited = new Promise(resolve => child.on('exit', resolve));
-  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  cleanUp(t, async () => { child.kill('SIGKILL'); await exited; });
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const session = {
     /** Everything shown so far, without colours and cursor movement. */
@@ -100,4 +114,4 @@ function start(t, { url, cwd, home, args, env = {}, columns = 80, rows = 24 }) {
   return session;
 }
 
-module.exports = { KEYS, ctrl, paste, fakeModel, start, tempDir, plain };
+module.exports = { KEYS, ctrl, paste, fakeModel, start, tempDir, shellEscaped, plain };
