@@ -10,9 +10,20 @@ const m = require('../dist/standalone.js');
 
 const hasGit = cp.spawnSync('git', ['--version']).status === 0;
 const needsGit = { skip: !hasGit && 'git is not installed' };
+/** Folders and teams, undone in the reverse order of their making: a team goes before its folders. */
+const undo = new WeakMap();
+const later = (t, step) => {
+  if (!undo.has(t)) { const steps = []; undo.set(t, steps); t.after(async () => { for (const next of steps.reverse()) { await next(); } }); }
+  undo.get(t).push(step);
+};
 const tempDir = (t, prefix) => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  later(t, async () => {
+    // Windows can hold a folder for a moment after git is done in it.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch { await new Promise(resolve => setTimeout(resolve, 250)); }
+    }
+  });
   return dir;
 };
 const lines = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => `line ${from + i}\n`).join('');
@@ -141,7 +152,7 @@ function makeTeam(t, p, act, options = {}) {
     brought: files => said.push(['brought', files]), changed: () => {}, say: (agent, what) => said.push([agent.name, what]),
   };
   const made = new m.Team(host);
-  t.after(() => made.close());
+  later(t, () => made.close());
   return { team: made, said, runners };
 }
 const call = (team, args, signal = new AbortController().signal) => team.run({ type: 'team', ...args }, signal);
@@ -149,8 +160,10 @@ const slowly = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 test('a team: agents work at the same time, report, and their work comes in; a conflict goes back to the agent', needsGit, async t => {
   const p = project(t);
+  let go;
+  const gate = new Promise(resolve => { go = resolve; });
   const { team, said } = makeTeam(t, p, async (agent, folder, text) => {
-      await slowly(150);
+      await gate;
       if (agent.name === 'one') { fs.writeFileSync(path.join(folder, 'a.txt'), lines(1, 20).replace('line 3\n', 'line 3, one\n')); return 'One changed a.txt.'; }
       if (/resolve/.test(text)) { const file = path.join(folder, 'a.txt'); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/<<<<<<<[\s\S]*?>>>>>>> [^\n]*\n/, 'line 3, both\n')); return 'Resolved.'; }
       fs.writeFileSync(path.join(folder, 'a.txt'), lines(1, 20).replace('line 3\n', 'line 3, two\n'));
@@ -161,6 +174,7 @@ test('a team: agents work at the same time, report, and their work comes in; a c
   assert.match(await call(team, { action: 'start', name: 'two', text: 'Change line 3 too' }), /Started two \(developer\)/);
   assert.equal(team.busy.length, 2);
   assert.match(team.unfinished(), /one, two are still working/);
+  go();
   const waited = await call(team, { action: 'wait' });
   assert.match(waited, /They have finished\.[\s\S]*### one \(developer\): finished\nChanged: a\.txt \+1 -1\nReport:\nOne changed a\.txt\.[\s\S]*### two/);
   assert.equal(team.unfinished(), undefined);

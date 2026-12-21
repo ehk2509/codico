@@ -426,7 +426,7 @@ test('the side panel shares its height among the lists, and what is worked on st
   }
   const text = panel.rows(40, 36).join('\n');
   assert.match(text, /^Session\n {2}a-model +high\n {2}Agent mode +main\n/);
-  assert.match(text, /Agents +1 working\n {2}● backend developer +1m 02s\n {4}Bash npm test +12k\n {2}✓ docs writer +20s\n {4}1 file \+5 −0\n/);
+  assert.match(text, /Agents +1 working\n {2}● backend developer +1m 02s\n {4}Bash npm test +12k\n {2}[✓v] docs writer +20s\n {4}1 file \+5 −0\n/);
   assert.match(text, /context ██░░░░░░░░ 19% +24k of 128k/);
   assert.match(panel.rows(40, 30).join('\n'), /context ██░░░░░░░░ 19%\n/, 'the numbers go first where room is short');
   assert.match(text, /34k in · 2\.3k out +\$0\.02/);
