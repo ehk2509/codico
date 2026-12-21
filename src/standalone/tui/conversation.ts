@@ -7,6 +7,8 @@ import { questionsAsText } from '../../clarify';
 import { Paint, SYMBOLS, cutColumns, sanitize, truncate, wrapStyled } from './ansi';
 import { MarkdownStream } from './markdown';
 import type { PagerContent, PagerRow } from './pager';
+import { summarizeResult, toolLabel } from './renderer';
+import type { StandaloneEvent } from '../agent';
 
 export type Block =
     /** `place`: how many messages the model's history had before it (the request /rewind goes back to). */
@@ -51,6 +53,48 @@ export class Conversation {
     }
 }
 
+type Step = Extract<Block, { kind: 'step' }>;
+
+/** Writes what an agent says and does into a conversation, as blocks. */
+export class Recorder {
+    private readonly running = new Map<string, Step>();
+
+    constructor(private readonly talk: Conversation) { }
+
+    take(e: StandaloneEvent): void {
+        if (e.type === 'text') { if (e.text && !/^Stopped after \d+ model requests/.test(e.text)) { this.talk.add({ kind: 'codico', text: e.text }); } return; }
+        if (e.type === 'toolStart') {
+            const argument = sanitize(e.text ?? '').replace(/\s+/g, ' ').trim();
+            const step: Step = { kind: 'step', title: toolLabel(e.tool ?? 'tool') + (argument ? `(${truncate(argument, 100)})` : ''), summary: 'running', output: '', diff: false, failed: false, running: true, at: Date.now() };
+            this.talk.add(step);
+            this.running.set(e.callId ?? '', step);
+            return;
+        }
+        const step = this.running.get(e.callId ?? '');
+        if (!step || (e.type !== 'toolOutput' && e.type !== 'toolResult')) { return; }
+        if (e.type === 'toolOutput') { step.output = (step.output + (e.text ?? '')).slice(-100_000); this.talk.touch(); return; }
+        const ok = e.ok !== false;
+        const { summary, quiet } = summarizeResult(e.tool ?? '', e.text ?? '', ok);
+        const cut = e.diff?.lines ? e.diff.lines - e.diff.text.split('\n').length : 0;
+        Object.assign(step, { failed: !ok && !quiet, diff: !!e.diff, summary: e.diff ? `+${e.diff.added} −${e.diff.removed}` : summary,
+            output: e.diff ? e.diff.text + (cut > 0 ? `\n… ${cut} more lines: /diff last shows all of them` : '') : e.text ?? '' });
+        this.end(step);
+        this.running.delete(e.callId ?? '');
+    }
+
+    /** The turn is over: a step that has no result was stopped. */
+    close(): void {
+        for (const step of this.running.values()) { step.summary = 'stopped'; this.end(step); }
+        this.running.clear();
+    }
+
+    private end(step: Step): void {
+        step.running = false;
+        step.seconds = (Date.now() - (step.at ?? Date.now())) / 1000;
+        this.talk.touch();
+    }
+}
+
 /** The code blocks of a markdown text, without their fences. */
 export function codeBlocks(markdown: string): { lang: string; code: string }[] {
     return [...markdown.matchAll(/^[ \t]*(```+|~~~+)[ \t]*([\w.+#-]*)[^\n]*\n([\s\S]*?)^[ \t]*\1[ \t]*$/gm)].map(match => ({ lang: match[2], code: match[3].replace(/\n$/, '') }));
@@ -61,8 +105,6 @@ export interface ConversationViewOptions {
     toolNames: ReadonlySet<string>;
     copy: (text: string) => void;
 }
-
-type Step = Extract<Block, { kind: 'step' }>;
 
 /** The blocks for the pager: answers rendered, steps folded to one line until they are opened. `show` opens one and gives its item. */
 export function conversationView(talk: Pick<Conversation, 'blocks' | 'version'>, options: ConversationViewOptions): PagerContent & { show(step: Step): number } {

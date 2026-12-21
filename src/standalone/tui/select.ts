@@ -10,6 +10,8 @@ export interface Choice<T> {
     tag?: string;
     /** A mark before the label (★ for a favourite). */
     mark?: string;
+    /** In a list for several answers: marked from the start. */
+    chosen?: boolean;
 }
 
 interface KeyInput {
@@ -90,7 +92,7 @@ export function selectMany<T>(input: KeyInput, out: Out, paint: Paint, options: 
 }
 
 function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions<T>, many: boolean): Promise<T[] | undefined> {
-    const marked = new Set<Choice<T>>();
+    const marked = new Set<Choice<T>>(many ? options.choices.filter(choice => choice.chosen) : []);
     if (!options.choices.length) { return Promise.resolve(undefined); }
     let query = '';
     let shown = options.choices;

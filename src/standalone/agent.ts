@@ -25,7 +25,9 @@ import { ToolBatch } from './toolBatch';
 import type { CheckReport } from './turnChecks';
 import { computeLineDiff } from '../lineDiff';
 import { findMentions } from './tui/input';
+import { failoverReason } from './models';
 import { nativeClarifyBlock } from '../nativeTools';
+import { teamLabel, type TeamTool } from '../teamTools';
 
 /** Characters per token when sizing text for a window (the editor agent's estimate). */
 const CHARS_PER_TOKEN = 3;
@@ -124,7 +126,8 @@ export interface StandaloneEvent {
     /** `steered`: a message the user sent while the agent worked was added to the conversation. */
     /** `rule`: a rule for some files started to apply (`text` names it, `argument` the file that made it apply). */
     /** `toolOutput`: a piece of what a running command prints, as it prints it. */
-    type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule';
+    /** `model`: another model goes on with the request (`text`), because the one before (`argument`) failed for the reason in `tool`. */
+    type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model';
     items?: UpdateTodoTool['items'];
     callId?: string;
     argument?: string;
@@ -156,6 +159,25 @@ export interface StandaloneConfig {
     browser?: CliBrowser;
     web?: CliWeb;
     allowDelegation?: boolean;
+    /** Other agents this one can lead: the team tool (agents.ts). */
+    team?: {
+        definition: NativeToolDefinition;
+        prompt: string;
+        run(tool: TeamTool, signal: AbortSignal): Promise<string>;
+        /** What to tell the model when it is about to finish while agents still work. */
+        unfinished(): string | undefined;
+        /** The user said something: a wait for the agents ends early. */
+        nudge(): void;
+    };
+    /** The model that summarises the conversation when it grows too long (default: the model). */
+    summaryModel?: string;
+    /**
+     * The model failed in a way another would not (`reason`): the model to go on with for the rest of the request,
+     * the same one to try again, or undefined to fail.
+     */
+    onModelFailure?: (model: string, reason: string, error: string) => Promise<string | undefined>;
+    /** Follows the read-only helpers the delegate tool starts: gives the model for one, and takes its events and its end. */
+    onHelper?: (task: string) => { model: string; event(event: StandaloneEvent): void; end(report: string | undefined, error?: string): void };
     /** The model's context window in tokens, if known; local servers are asked when it is not given. */
     contextWindow?: number;
     /**
@@ -184,6 +206,8 @@ export class StandaloneAgent {
     /** Prompt size the provider reported for the last request (0 when unknown or after compaction). */
     private lastPromptTokens = 0;
     private readonly projector = new StableHistoryProjector();
+    /** The size the conversation had when a summary failed: not tried again until it has grown well beyond it. */
+    private compactionFailedAt = 0;
 
     /** Files the conversation has read, written or mentioned: rules for those files apply. */
     private readonly touched = new Set<string>();
@@ -195,6 +219,9 @@ export class StandaloneAgent {
     /** Files the conversation has read, written or mentioned (rules for them apply). */
     get touchedFiles(): string[] { return [...this.touched]; }
 
+    /** The model that answers now: another than the one chosen while it stands in for it (onModelFailure). */
+    get model(): string { return this.config.model; }
+
     /** Continue the conversation of another agent (a new mode or model): its touched files and announced rules. */
     carryOver(previous: StandaloneAgent): void {
         for (const file of previous.touched) { this.touched.add(file); }
@@ -202,7 +229,7 @@ export class StandaloneAgent {
     }
 
     /** Queue a message from the user for the running turn; it is read at the next model request. */
-    steer(text: string): void { if (text.trim()) { this.pendingSteers.push(text.trim()); } }
+    steer(text: string): void { if (text.trim()) { this.pendingSteers.push(text.trim()); this.config.team?.nudge(); } }
 
     /** Messages queued too late for the turn that just ended (the caller runs them next). */
     takePendingSteers(): string[] { return this.pendingSteers.splice(0); }
@@ -271,6 +298,7 @@ export class StandaloneAgent {
             tools.delete('run_terminal'); tools.delete('get_diagnostics');
         }
         if (this.config.allowDelegation === false) { tools.delete('delegate'); }
+        if (this.config.team) { tools.add('team'); }
         // Diagnostics run the project's own TypeScript compiler; do not offer them where there is none.
         if (!fs.existsSync(path.join(this.workspace.cwd, 'node_modules', 'typescript', 'bin', 'tsc'))) { tools.delete('get_diagnostics'); }
         if (this.config.web) { tools.add('fetch_url'); tools.add('web_search'); }
@@ -281,7 +309,7 @@ export class StandaloneAgent {
 
     private definitions(): NativeToolDefinition[] {
         const available = this.available();
-        return getNativeToolDefinitions().filter(tool => available.has(tool.name));
+        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)), ...(this.config.team ? [this.config.team.definition] : [])];
     }
 
     private systemPrompt(): string {
@@ -308,12 +336,11 @@ export class StandaloneAgent {
             : permission === 'edits' ? "You may edit files (each change needs the user's approval) but cannot run commands. If a command is needed, tell the user they can allow commands with Shift+Tab or /mode." : '';
         const extra = this.config.extraInstructions?.trim() ? '[Additional instructions from the user]\n' + this.config.extraInstructions.trim() : '';
         const questions = this.config.canAsk === undefined ? '' : this.config.canAsk ? QUESTION_PROMPT : NO_QUESTIONS_PROMPT;
-        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, questions, project, mcp, extra]
+        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, this.config.team?.prompt ?? '', questions, project, mcp, extra]
             .filter(Boolean).join('\n\n');
     }
 
-    private provider(history: ChatMessage[], signal: AbortSignal, tools: NativeToolDefinition[], systemOverride?: string): AsyncIterable<StreamChunk> {
-        const model = this.config.model;
+    private provider(history: ChatMessage[], signal: AbortSignal, tools: NativeToolDefinition[], systemOverride?: string, model = this.config.model): AsyncIterable<StreamChunk> {
         const effort = this.config.effort ?? 'medium';
         const system = systemOverride ?? this.systemPrompt();
         if (model.startsWith('claude-code/') || model.startsWith('chatgpt/')) {
@@ -375,11 +402,12 @@ export class StandaloneAgent {
         const window = await this.contextWindow();
         const outgoing = this.outgoingHistory(window);
         const estimate = Math.max(this.lastPromptTokens, this.estimateTokens(outgoing, overhead));
-        if (this.config.compaction === 'off' || estimate < compactThreshold(DEFAULT_COMPACT_TOKENS, window)) { return outgoing; }
+        if (this.config.compaction === 'off' || estimate < compactThreshold(DEFAULT_COMPACT_TOKENS, window) || estimate < this.compactionFailedAt * 1.25) { return outgoing; }
         try {
-            if (await this.compact(signal)) { return this.outgoingHistory(window); }
+            if (await this.compact(signal)) { this.compactionFailedAt = 0; return this.outgoingHistory(window); }
         } catch (error) {
             if (signal.aborted) { throw error; }
+            this.compactionFailedAt = estimate;
             this.emit({ type: 'compacted', ok: false, text: `Could not compact the conversation: ${error instanceof Error ? error.message : String(error)}` });
         }
         return outgoing;
@@ -399,7 +427,7 @@ export class StandaloneAgent {
         const before = this.estimateTokens(this.outgoingHistory(window), overhead);
         this.emit({ type: 'thinking', text: 'Compacting' });
         const request: ChatMessage[] = [{ role: 'user', content: summarizerPrompt(plan, budgets.transcriptChars) }];
-        const transport = this.config.stream?.(request, [], signal) ?? this.provider(request, signal, [], SUMMARIZER_SYSTEM);
+        const transport = this.config.stream?.(request, [], signal) ?? this.provider(request, signal, [], SUMMARIZER_SYSTEM, this.config.summaryModel);
         let summary = '';
         for await (const chunk of transport) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
@@ -427,7 +455,7 @@ export class StandaloneAgent {
      */
     async complete(prompt: string, system: string, signal: AbortSignal = new AbortController().signal): Promise<string> {
         const request: ChatMessage[] = [{ role: 'user', content: prompt }];
-        const transport = this.config.stream?.(request, [], signal) ?? this.provider(request, signal, [], system);
+        const transport = this.config.stream?.(request, [], signal) ?? this.provider(request, signal, [], system, this.config.summaryModel);
         let answer = '';
         for await (const chunk of transport) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
@@ -441,6 +469,13 @@ export class StandaloneAgent {
 
     /** Run one user request; preserve history when the same agent handles another prompt. */
     async run(prompt: string, signal: AbortSignal = new AbortController().signal, images: string[] = []): Promise<string> {
+        // Another model may take over for this request (onModelFailure); the next one starts with this one again.
+        const chosen = this.config.model;
+        try { return await this.request(prompt, signal, images); }
+        finally { this.config.model = chosen; }
+    }
+
+    private async request(prompt: string, signal: AbortSignal, images: string[]): Promise<string> {
         if (!prompt.trim()) { return ''; }
         this.lastVerification = undefined;
         this.activePlan = '';
@@ -461,6 +496,7 @@ export class StandaloneAgent {
         let system = this.systemPrompt();
         let overflowRetried = false;
         let cutOffs = 0;
+        let toldOfAgents = false;
         for (let step = 0; step < maxSteps; step++) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
             let response = '';
@@ -502,6 +538,16 @@ export class StandaloneAgent {
                 if (!signal.aborted && !overflowRetried && !response && isContextOverflow(message)) {
                     overflowRetried = true;
                     if (await this.compact(signal)) { step--; continue; }
+                }
+                // A model that is down, overloaded or refuses the key: another may go on (onModelFailure decides).
+                const reason = signal.aborted || !this.config.onModelFailure ? undefined : failoverReason(message);
+                const next = reason ? await this.config.onModelFailure!(this.config.model, reason, message) : undefined;
+                if (next && !signal.aborted) {
+                    if (next !== this.config.model) { this.emit({ type: 'model', text: next, argument: this.config.model, report: undefined, tool: reason }); }
+                    this.config.model = next;
+                    this.lastPromptTokens = 0;
+                    step--;
+                    continue;
                 }
                 throw error;
             }
@@ -554,6 +600,13 @@ export class StandaloneAgent {
                     this.emit({ type: 'thinking', text: 'Verifying' });
                     continue;
                 }
+                // Agents that still work would be left behind: said once.
+                const unfinished = toldOfAgents || step + 2 >= maxSteps ? undefined : this.config.team?.unfinished();
+                if (unfinished) {
+                    toldOfAgents = true;
+                    this.history.push({ role: 'assistant', content: response || '[No answer]' }, { role: 'user', content: unfinished });
+                    continue;
+                }
                 if (!visible) { throw new Error('Model returned an empty answer. The task may be incomplete.'); }
                 const answer = hold ? visible + '\n\n' + report.note : visible;
                 this.history.push({ role: 'assistant', content: answer });
@@ -576,7 +629,7 @@ export class StandaloneAgent {
             if (scheduler.stuck) { throw new Error('No tool could run in three consecutive steps. The task may be incomplete.'); }
             // Refresh the instructions after changes, or when new files bring rules that apply to them.
             if ((this.conditionalRules && this.touched.size > touchedBefore) ||
-                requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal'].includes(tool.type))) {
+                requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal', 'team'].includes(tool.type))) {
                 system = this.systemPrompt();
             }
         }
@@ -640,10 +693,16 @@ export class StandaloneAgent {
                     ? 'Denied: project memory writes require --allow-edits'
                     : await rememberInWorkspace(this.workspace.cwd, tool, this.config.approve ?? (async () => false));
             } else if (tool.type === 'delegate' && this.config.allowDelegation !== false) {
-                const helper = new StandaloneAgent({ ...this.config, permissions: 'read', approve: async () => false, review: undefined,
-                    allowDelegation: false, mcp: undefined, browser: undefined, web: undefined, onEvent: undefined, canAsk: false,
+                const watch = this.config.onHelper?.(tool.task);
+                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined,
+                    allowDelegation: false, team: undefined, onHelper: undefined, mcp: undefined, browser: undefined, web: undefined, onEvent: watch?.event, canAsk: false,
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
-                result = (await helper.run(tool.task, signal)).slice(0, 12000);
+                try {
+                    result = (await helper.run(tool.task, signal)).slice(0, 12000);
+                    watch?.end(result);
+                } catch (error) { watch?.end(undefined, (error as Error).message); throw error; }
+            } else if (tool.type === 'team' && this.config.team) {
+                result = await this.config.team.run(tool, signal);
             } else {
                 before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
                 // A project hook may refuse the edit or command before it runs, and report on it after.
@@ -657,7 +716,7 @@ export class StandaloneAgent {
                 }
             }
         } catch (error) { result = `Tool error: ${error instanceof Error ? error.message : String(error)}`; }
-        const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|Stopped(?:$|\s)|\[\w+\] Refused by the project's)/.test(result);
+        const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|\[team \w+\] ERROR|Stopped(?:$|\s)|\[\w+\] Refused by the project's)/.test(result);
         const commandFailed = (tool.type === 'run_terminal' || tool.type === 'get_diagnostics') &&
             (!/^Exit code: 0(?:\s|$)/.test(result) || /\((?:timed out|stopped)\)/.test(result));
         const ok = !failed && !commandFailed;
@@ -686,6 +745,7 @@ export function toolArgument(tool: ToolCall): string {
     const t = tool as unknown as Record<string, unknown>;
     if (tool.type === 'update_todo') { return `${tool.items.filter(i => i.status === 'done').length}/${tool.items.length} complete`; }
     if (tool.type === 'mcp_call') { return `${tool.server}/${tool.tool}`; }
+    if (tool.type === 'team') { return tool.action === 'start' ? `start ${teamLabel({ ...tool, name: tool.name ?? tool.role ?? tool.roleName })}` : tool.action === 'wait' ? `wait${tool.workers?.length ? ` for ${tool.workers.join(', ')}` : ''}` : teamLabel(tool); }
     if (tool.type === 'search_files') { return tool.pattern + (tool.glob ? ` in ${tool.glob}` : ''); }
     for (const key of ['command', 'filepath', 'dirpath', 'pattern', 'query', 'url', 'task', 'selector', 'content']) {
         if (typeof t[key] === 'string' && t[key]) { return (t[key] as string).split(/\r?\n/)[0].slice(0, 400); }

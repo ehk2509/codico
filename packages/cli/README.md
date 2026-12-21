@@ -24,8 +24,9 @@ Local or cloud. You approve every change, and you can undo it.</p>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/.github/assets/codico-terminal.png" width="820" alt="An example session: asked to fix a leap year bug, Codico reads the file, shows the change as a diff to approve, runs the tests, and explains the fix" />
+  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/.github/assets/codico-terminal.png" width="820" alt="Codico fixing a leap year bug: it plans three tasks, reads the file, shows the change as a diff to approve, runs the tests after approval and explains the fix, with the model's context, the tasks and the changed file in a panel beside the conversation" />
 </p>
+<p align="center"><sub>The Standard layout, with tasks and changes beside the conversation. <code>/layout</code> switches; Compact is the default.</sub></p>
 
 ## Quick start
 
@@ -47,6 +48,7 @@ You need Node.js 20 or later. You don't need an editor or a Codico account. To t
 | **You approve changes** | You see the diff before a file changes and the command before it runs. Approve it, edit it, or say what to do instead. |
 | **You see what happens** | A command's output appears as it runs. When a decision is yours, Codico asks and gives you answers to choose from. |
 | **Easy to go back** | `/undo` puts files back. `/rewind` takes the files and the conversation back to an earlier request. Both need git installed. |
+| **Agents side by side** | `/team` splits a task among agents that work at the same time, each in its own copy of the project. Their work comes in after you approve it. |
 | **Checks its work** | After a change, Codico tells you whether the project's tests or checks passed, or that nothing was verified. |
 | **Works in scripts** | Pipe text in, get JSON out, and run tasks in the background or on a schedule. |
 
@@ -111,6 +113,7 @@ In CI, give the key as an environment variable: `ANTHROPIC_API_KEY`, `OPENAI_API
 
 ## Make it yours
 
+- **Models:** `/models` picks a model for each kind of work (plans, reviews, summaries…) and what to do when one fails.
 - **Look and keys:** `/layout` shows tasks and changed files beside the conversation, `/theme` has light, dark, high-contrast and colour-blind friendly colours, `/keys` changes any shortcut, and Tab in `/model` marks favourite models.
 - **Instructions and rules:** write `AGENTS.md`, or add files to `.codico/rules/` that can apply to some paths only.
 - **MCP servers:** add local or remote ones with `codico mcp add`, then manage and sign in from `/mcp`.

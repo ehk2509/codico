@@ -64,7 +64,7 @@ test('the fenced form and native arguments give the same call', () => {
   assert.deepEqual(parseTeamFence('action: wait\nworkers: aaaa1111, bbbb2222\ntimeout_seconds: 90'), { type: 'team', action: 'wait', workers: ['aaaa1111', 'bbbb2222'], timeoutSeconds: 90 });
   assert.deepEqual(teamToolFromArgs({ action: 'WAIT', workers: ['aaaa1111'] }), { type: 'team', action: 'wait', workers: ['aaaa1111'] });
   assert.equal(teamToolFromArgs({ action: 'deploy' }), null);
-  assert.deepEqual(teamToolFromArgs({ action: 'start', role: 'manager', text: 'x' }), { type: 'team', action: 'start', text: 'x' }, 'an unknown role is dropped: a developer is started');
+  assert.deepEqual(teamToolFromArgs({ action: 'start', role: 'manager', text: 'x' }), { type: 'team', action: 'start', roleName: 'manager', text: 'x' }, 'an unknown role is kept aside: the extension starts a developer');
   assert.deepEqual(nativeToolCallToToolCall({ name: 'team', arguments: { action: 'merge', worker: 'abcd1234' } }), { type: 'team', action: 'merge', worker: 'abcd1234' });
   const fenced = parseToolCalls('Starting.\n```team\naction: start\ntext:\nAdd a health check\n```\n');
   assert.deepEqual(fenced.map(tool => [tool.type, tool.action, tool.text]), [['team', 'start', 'Add a health check']]);

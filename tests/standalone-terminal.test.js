@@ -29,6 +29,11 @@ const script = ({ said, steps }) => {
   }
   if (/which checks/.test(said)) { return { text: '<clarify>\nquestion: Which checks should run?\ntype: multi\noptions:\n- Tests\n- Lint\n- Types\n</clarify>' }; }
   if (/which database/.test(said)) { return { text: 'One thing first.\n\n<clarify>\nquestion: Which database should I use?\ntype: single\noptions:\n- PostgreSQL\n- SQLite\n</clarify>' }; }
+  if (/Lead a team for this task/.test(said)) {
+    return [{ tool: ['team', { action: 'start', role: 'writer', name: 'notes', text: 'Write NOTES.md with the line: ready.' }] }, { tool: ['team', { action: 'wait' }] },
+      { tool: ['team', { action: 'merge', worker: 'notes' }] }, { text: 'The team is done.' }][steps];
+  }
+  if (/^\[Agent: writer\]/.test(said)) { return steps ? { text: 'Wrote NOTES.md.' } : { tool: ['write_file', { filepath: 'NOTES.md', content: 'ready\n' }] }; }
   return { text: 'A short answer.' };
 };
 
@@ -449,7 +454,7 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
         await session.until(/Allow this change\?[\s\S]*esc deny/, 'the approval');
         await session.send(KEYS.enter);
         await session.until(/Note made\./, 'the reply');
-        for (const [command, seen] of [['/help', /Just say what/], ['/status', /max steps/], ['/settings', /accent/], ['/diff', /Zebra|has not changed/]]) {
+        for (const [command, seen] of [['/help', /Just say what/], ['/status', /max steps/], ['/settings', /\? Settings\n/], ['/diff', /Zebra|has not changed/]]) {
           await session.until(READY, 'the prompt');
           await session.type(command, KEYS.enter);
           await session.until(seen, command);
@@ -554,6 +559,29 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       assert.equal(await session.exited, 143);
       assert.match(session.raw(), /\x1b\[\?1000l\x1b\[\?1049l\x1b\[\?25h[\s\S]*$/, 'ended from outside, it gives the terminal back');
       assert.match(session.scrollback().join('\n'), /Layout: standard/);
+    }),
+
+    t.test('/team: an agent works in a copy of its own, and its work comes in once approved', { skip: !hasGit && 'git is not installed' }, async t => {
+      const { cwd, session } = await setUp(t);
+      await session.until(READY, 'the prompt');
+      await session.type('/team write the notes', KEYS.enter);
+      await session.until(/Team\(start notes: Write NOTES\.md[\s\S]*Started notes \(writer\)/, 'the agent');
+      await session.until(/notes has finished · \d+s · 1 step · 1 file \+1 −0/, 'its end');
+      await session.until(/\? notes asks: Allow this change\?\s+Bring notes' work into the project: 1 file \+1 −0\s+\+ NOTES\.md/, 'the question to bring it in');
+      assert.equal(fs.existsSync(path.join(cwd, 'NOTES.md')), false, 'not before it is approved');
+      await session.send(KEYS.enter);
+      await session.until(/Brought in notes' work: NOTES\.md[\s\S]*The team is done\./, 'the end');
+      assert.equal(fs.readFileSync(path.join(cwd, 'NOTES.md'), 'utf8'), 'ready\n');
+      await session.send(ctrl('g'));
+      await session.until(/\? Agents\s+❯ 1\. ✓ notes +writer · its work is in/, 'the agents');
+      await session.send(KEYS.enter);
+      await session.until(/See what it does[\s\S]*See its changes/, 'what can be done with it');
+      await session.send(KEYS.enter);
+      await session.until(/● notes · 1 request · 1 step · writer · done[\s\S]*Write NOTES\.md with the line: ready\./, 'its own conversation');
+      await session.send(KEYS.esc);
+      await session.type('/exit', KEYS.enter);
+      assert.equal(await session.exited, 0);
+      assert.doesNotMatch(session.text(), /was not brought in/);
     }),
 
     t.test('a new size draws the screen again, without the old input box', async t => {

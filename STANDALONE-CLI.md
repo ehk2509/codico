@@ -44,6 +44,17 @@ On a first run with no model set up, Codico offers the ways to get one: paste an
 
 If the selected model cannot be used when a chat starts (not pulled, server not running, key missing), Codico says why in plain words, lists the models this computer can use and saves your pick. If a turn later fails because of the model, it offers another model and retries the request.
 
+**A model for each kind of work.** `/models` sets which model plans, explores, develops, tests, reviews, writes
+documentation and summarises long conversations; what has none set uses the main model. For example a fast local model
+explores and summarises, a strong one plans and reviews. The settings are `planModel`, `explorerModel`, `developerModel`,
+`testerModel`, `reviewerModel`, `writerModel` and `summaryModel`.
+
+**When a model fails.** When a model is down, overloaded, rate-limited, out of credit or refuses its key, Codico asks
+which model goes on with the request: the ones listed in `/models` ("When a model fails"), the same one again, another,
+or stop. With `codico config set fallback auto` it goes on with the next listed model by itself and says so in the
+transcript, except that work on a local model never goes to a provider without asking. `off` stops, as before. The
+model that stood in answers until the end of that request; the next one starts with the main model again.
+
 ## Modes
 
 Before each chat session Codico asks how it should work in the folder; the folder's last choice is pre-selected, so Enter keeps it. Shift+Tab cycles the modes at the prompt (**Ask → Plan → Agent → Auto**), `/mode` opens the menu, and the current mode is shown before the prompt (`agent ❯`).
@@ -105,6 +116,7 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | Esc | Stop the turn (when the box is empty) |
 | Esc Esc | In the empty box: go back to before an earlier request (`/rewind`). With text in the box: clear it |
 | Ctrl+O | The latest step in full: what a command printed (also while it runs), a file that was read, a diff |
+| Ctrl+G (or Alt+G) | The agents at work (`/team`) |
 | Ctrl+B (or Alt+S) | Tasks, changed files and context at a glance, or in the panel beside the conversation (see [Finding your way](#finding-your-way)) |
 | Alt+M | The next of your favourite models |
 | Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
@@ -217,7 +229,10 @@ there name the other keys: Alt+P, Alt+/, Alt+S and Alt+Enter.
 | `/mode [ask\|plan\|agent\|auto]` | Switch mode |
 | `/plan <task>` | Plan read-only, then approve the plan to carry it out |
 | `/plan run [file]` | Carry out a saved plan (without a file: choose one of `.codico/plans/`) |
-| `/review <task>` | Review code for bugs and risks |
+| `/review <task>` | Review code for bugs and risks (with the reviewing model, when one is set) |
+| `/team <task>` | Let several agents work on it at the same time (see [Agents that work at the same time](#agents-that-work-at-the-same-time)) |
+| `/agents` | The agents: what each does, its changes, a message, stop, bring its work in (Ctrl+G) |
+| `/models` | A model for each kind of work, and what happens when a model fails |
 | `/diff [last\|git] [paths] [--print\|--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git. Opens in full screen; `--print` puts it in the transcript, `--editor` opens the files side by side in VS Code |
 | `/find [words]` | Search the conversation, and move through it |
 | `/copy [code]` | Copy the latest answer, or only its code |
@@ -286,6 +301,33 @@ mention.
 A pasted or dropped image appears as `[Image #1]` in the message; Backspace takes it out. Images cannot be sent through a
 Claude Code or Codex login: Codico says so and sends the text.
 
+### Agents that work at the same time
+
+`/team <task>` lets Codico lead other agents: it splits the task into parts that can be done at the same time, starts
+an agent for each, waits for them, reads their reports, has their work reviewed and brings it into the project. Each
+agent has a role: **developer**, **tester**, **writer**, **explorer** (reads and reports) or **reviewer**.
+
+- An agent that writes works in a copy of the project of its own, taken as the folder is at that moment, uncommitted
+  work included. Agents never change the same files at once, and nothing reaches your files until its work is brought
+  in. Copies are made in Codico's checkpoint store: the project's `.git` is not used, and a copy has nowhere to push to.
+- Installed packages (`node_modules`, `.venv`) are linked from the project into each copy, so tests run at once.
+  Files that hold secrets, such as `.env`, are not copied.
+- Agents change files in their copy without asking. Their commands ask as Codico's own do, naming the agent, and
+  bringing an agent's work in asks too (`v` shows it with line numbers). In Auto mode nothing asks.
+- Work comes in file by file. A file that changed in the project meanwhile is merged; when changes meet on the same
+  lines, nothing is written, the agent's copy gets the current state with the conflicts marked, and the lead asks
+  it to resolve them. `/undo` takes back what came in, like any other change.
+- **Ctrl+G** (or `/agents`) lists the agents: see what one does, its changes, tell it something, stop it, or bring its
+  work in yourself. Above the box, a line for each agent at work says what it does; the side panel of the Standard and
+  Advanced layouts has them too, with the files each changed.
+- Work that was not brought in when the conversation ends is kept as a patch in `~/.codico/agents`, and Codico says
+  where (`git apply` brings it in).
+
+`codico config set maxAgents 6` lets up to 6 work at once (4 by default; 8 at most). With
+`codico config set team auto`, Codico may start agents without `/team` when a task has parts that can be done at the
+same time. `codico agent --team "<task>"` does the same in a script; with `--json`, an `agent` line says how each ended.
+Agents need git to be installed.
+
 ### One-shot runs and scripts
 
 ```sh
@@ -314,6 +356,7 @@ skips it (for a CI runner that leaves standard input open).
 | `--allow-hooks` | Run the project's hooks without asking about each |
 | `--worktree` | Work in a new git worktree of the repository (under `~/.codico/worktrees`), so your checkout stays as it is; commit there, or remove it with `git worktree remove` |
 | `--background` | With `codico agent`: start the task as a background job and return at once |
+| `--team` | With `codico agent`: lead other agents, each in a copy of the project |
 | `--cwd <directory>` | Work in this folder instead of the current one |
 | `--mcp-config <file>` | Read the MCP servers from this file instead of `.mcp.json` (with `--allow-mcp`) |
 | `--browser-path <file>` | The Chrome or Chromium program that `--allow-browser` uses |

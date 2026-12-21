@@ -6,6 +6,9 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
+- Standalone CLI, **agents that work at the same time**: `/team <task>` lets Codico split a task and hand the parts to other agents (developers, testers, writers, explorers, reviewers). Each that writes works in a copy of the project of its own, uncommitted work included, made in Codico's checkpoint store, so the project's `.git` is not used. Its work comes in file by file, after approval: a conflict changes nothing and goes back to the agent with the conflicts marked, and `/undo` takes it back. Ctrl+G and `/agents` show each agent's steps and changes, and send it a message or stop it. The rows above the box and the side panel follow them. Work that never came in is kept as a patch. `codico agent --team` does the same in scripts. With `codico config set team auto`, Codico may start agents without being asked.
+- Standalone CLI, **a model for each kind of work**: `/models` sets the models that plan, explore, develop, test, review, write documentation and summarise long conversations.
+- Standalone CLI, **when a model fails**: when a model is down, overloaded, rate-limited, out of credit or refuses its key, Codico asks which model goes on with the request, or goes on with the next of a list by itself (`codico config set fallback auto`). Work on a local model never goes to a provider without asking.
 - Standalone CLI, **find anything with Ctrl+P**: commands, settings, themes, modes, shortcuts, skills, favourite models and earlier conversations in one list that typing narrows. It opens while Codico works too.
 - Standalone CLI, **the conversation in full screen**: Ctrl+F searches it. What you asked, the answers and every step are in one view that follows along; steps fold to a line, open with Enter and can be copied. Ctrl+O opens the latest step, also while a command runs.
 - Standalone CLI, **changes in full screen**: `/diff` shows every file with line numbers and the changed words marked, in one column or two. `v` on an approval shows a proposed change the same way.
@@ -22,6 +25,7 @@ All notable changes to Codico will be documented in this file.
 
 ### Fixed
 
+- Standalone CLI: when summarising a long conversation failed, it was tried again before each step of the request, at the cost of a model request each time. It is now tried again only once the conversation has grown well beyond that size.
 - Standalone CLI, approvals: when an approval took the place of a full-screen view, an Enter meant for that view could approve it. An approval that takes over from a view or a menu now waits a moment before it takes keys.
 - Standalone CLI, narrow terminals: text ran together or broke in the middle of a word below 80 columns. Notices now wrap at words, and hints shorten or move to the next line.
 - Standalone CLI: Enter on `/mode`, typed in full, opened `/model`. A command that is typed in full now comes first.

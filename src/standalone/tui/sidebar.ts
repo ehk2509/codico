@@ -166,11 +166,24 @@ export interface PanelFacts {
     changes: { path: string; added: number; removed: number }[];
     openChange: (path: string) => void;
     queued: string[];
+    /** Other agents: how each is doing. */
+    agents: PanelAgent[];
     /** The steps so far, for the advanced layout. */
     steps?: { title: string; state: 'running' | 'done' | 'failed'; seconds: number; open: () => void }[];
     /** How long Codico has worked in this conversation, and whether it does now. */
     workedSeconds: number;
     working: boolean;
+}
+
+/** An agent as the panel and the rows above the box show it. */
+export interface PanelAgent { name: string; role: string; state: 'working' | 'waiting' | 'done' | 'failed' | 'stopped'; doing: string; seconds: number; tokens: number; costUsd: number; files: number; added: number; removed: number; merged: boolean; open: () => void }
+
+/** One agent in one line: how it is, its name, and what it does or did. */
+export function agentLine(p: Paint, agent: PanelAgent): { mark: string; text: string; aside: string } {
+    const mark = { working: p.accent('●'), waiting: p.yellow('?'), done: p.green(SYMBOLS.check), failed: p.red(SYMBOLS.cross), stopped: p.yellow('■') }[agent.state];
+    const changed = agent.files ? `${agent.files} file${agent.files === 1 ? '' : 's'} ${p.green('+' + agent.added)} ${p.red('−' + agent.removed)}` : '';
+    const text = agent.state === 'working' ? p.gray(agent.doing) : agent.state === 'waiting' ? p.yellow(agent.doing) : [agent.merged ? p.gray('its work is in') : changed, agent.state === 'failed' ? p.red(agent.doing) : ''].filter(Boolean).join(p.gray(' · ')) || p.gray(agent.state);
+    return { mark, text, aside: p.gray(duration(agent.seconds)) };
 }
 
 const short = (n: number): string => n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + 'M' : n >= 10_000 ? Math.round(n / 1000) + 'k' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
@@ -205,6 +218,11 @@ export function panelSections(p: Paint, f: PanelFacts): SideSection[] {
     const steps = f.steps ?? [];
     return [
         { title: 'Session', items: session },
+        { title: 'Agents', aside: f.agents.some(agent => agent.state === 'working' || agent.state === 'waiting') ? `${f.agents.filter(agent => agent.state === 'working' || agent.state === 'waiting').length} working` : String(f.agents.length),
+            items: f.agents.flatMap((agent): SideItem[] => {
+                const { mark, text, aside } = agentLine(p, agent);
+                return [{ text: `${mark} ${agent.name}${agent.role === agent.name ? '' : p.gray(` ${agent.role}`)}`, aside, open: agent.open }, { text: `  ${text}`, aside: agent.tokens ? p.gray(short(agent.tokens)) : undefined, spare: true }];
+            }) },
         { title: 'Tasks', aside: `${f.tasks.filter(task => task.status === 'done').length} of ${f.tasks.length}`, around: active < 0 ? undefined : active,
             items: f.tasks.map(task => ({ text: `${marks[task.status] ?? p.gray('○')} ${task.status === 'active' && f.working ? p.bold(one(task.text)) : task.status === 'pending' || task.status === 'active' ? one(task.text) : p.gray(one(task.text))}` })) },
         { title: 'Changes', aside: `+${added} −${removed}`,

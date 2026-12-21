@@ -6,7 +6,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { Key } from './keys';
 
-export type Action = 'palette' | 'find' | 'output' | 'panel' | 'history' | 'image' | 'model' | 'mode' | 'tasks' | 'newline' | 'clear' | 'shell' | 'quit';
+export type Action = 'palette' | 'find' | 'output' | 'panel' | 'agents' | 'history' | 'image' | 'model' | 'mode' | 'tasks' | 'newline' | 'clear' | 'shell' | 'quit';
 
 export interface ActionInfo { id: Action; what: string; /** For the panel under the box, where room is short. */ short: string; keys: string[] }
 
@@ -16,6 +16,7 @@ export const ACTIONS: ActionInfo[] = [
     { id: 'find', what: 'search the conversation', short: 'search this chat', keys: ['ctrl+f', 'alt+/'] },
     { id: 'output', what: 'tool output in full', short: 'tool output in full', keys: ['ctrl+o'] },
     { id: 'panel', what: 'tasks, changes and context', short: 'tasks, changes', keys: ['ctrl+b', 'alt+s'] },
+    { id: 'agents', what: 'the agents at work', short: 'agents', keys: ['ctrl+g', 'alt+g'] },
     { id: 'history', what: 'search what you typed', short: 'search past input', keys: ['ctrl+r'] },
     { id: 'image', what: 'paste an image', short: 'paste an image', keys: ['ctrl+v', 'alt+v'] },
     { id: 'model', what: 'next favourite model', short: 'next favourite', keys: ['alt+m'] },

@@ -23,7 +23,7 @@ import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
-import { IMAGE_REFUSED, arrangeModels, friendlyError, isModel, modelChoices, modelProblem } from './models';
+import { IMAGE_REFUSED, arrangeModels, couldRun, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
 import { Choice, select, selectMany, SelectOptions } from './tui/select';
@@ -42,13 +42,14 @@ import { CliHooks } from './hooks';
 import { KeyRouter, EditableLine, moveVertical } from './tui/keys';
 import { suggest, applySuggestion, mentionText, suggestionRows, Suggestions, SuggestionSources } from './tui/suggest';
 import { PagerContent, PagerOptions, page, plainText, styledText } from './tui/pager';
-import { Block, Conversation, codeBlocks, conversationView } from './tui/conversation';
+import { Block, Conversation, Recorder, codeBlocks, conversationView } from './tui/conversation';
 import { DiffFile, diffFile, diffView, parseUnified } from './tui/diffView';
 import { ACTIONS, Action, Keymap, keyName, keyProblem } from './tui/keymap';
 import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAccent, setTheme, themeById } from './tui/theme';
 import { keyColumns, welcome, welcomeName } from './tui/welcome';
-import { PanelFacts, Sidebar, overview, panelSections } from './tui/sidebar';
-import { MIN_COLUMNS_FOR_PANEL } from './tui/fullScreen';
+import { PanelAgent, PanelFacts, Sidebar, agentLine, duration, overview, panelSections } from './tui/sidebar';
+import { AGENT_ROLES, Agent, AgentRole, TEAM_DEFINITION, Team, agentSeconds, isBusy, leadPrompt, whose } from './agents';
+import { MIN_COLUMNS_FOR_PANEL, panelWidth } from './tui/fullScreen';
 import { readSecret } from './tui/secret';
 import { Question, lastQuestion, questionsAsText } from '../clarify';
 import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
@@ -119,6 +120,7 @@ export const HELP = [
 '  --allow-hooks                     Run the project hooks (.codico/hooks.json) without asking each',
 '  --worktree                        Work in a new git worktree; the checkout stays as it is',
 '  --background                      With agent: run as a background job and return at once',
+'  --team                            With agent: lead other agents, each in a copy of the project',
 '  --no-stdin                        Do not read piped input',
 '  --no-color                        Disable colors (NO_COLOR is also honored)',
 '  -v, --version                     Print the version',
@@ -136,7 +138,7 @@ export const HELP = [
 '  /diff [last|git|--editor|--print] /undo /redo /rewind /permissions /rules /newrule',
 '  /find [words] /copy [code] /palette /layout [name] /theme [name] /settings /keys',
 '  /sessions /resume [id|last] /new /clear /skills /mcp /verbose',
-'  /plan <task> /plan run [file] /review <task> /exit',
+'  /plan <task> /plan run [file] /review <task> /team <task> /agents /exit',
 '',
 'Project instructions: AGENTS.md, .codico/instructions.md and .codico/agents|skills.',
 'MCP startup and calls require approval, independent of file/shell permissions.',
@@ -204,6 +206,8 @@ export interface CliOptions {
     background:boolean;
     /** Do not read piped standard input. */
     noStdin:boolean;
+    /** Lead other agents for the task (agent mode). */
+    team:boolean;
 }
 
 export const DEFAULT_MODEL='ollama/qwen2.5-coder:7b';
@@ -221,7 +225,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
         modelExplicit:!!process.env.CODICO_MODEL,planModelExplicit:false,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,effort:'medium',effortExplicit:false,
         ollamaUrl:'http://localhost:11434',ollamaUrlExplicit:false,
         json:false,help:false,noSession:false,allowMcp:false,allowBrowser:false,allowWeb:false,browserLocal:false,
-        verbose:false,args:[],compaction:'auto',allowHooks:false,worktree:false,background:false,noStdin:false,
+        verbose:false,args:[],compaction:'auto',allowHooks:false,worktree:false,background:false,noStdin:false,team:false,
     };
     if(subcommand){
         // A subcommand parses its own arguments; only the global options are taken out here.
@@ -300,6 +304,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
             case '--worktree':opts.worktree=true;break;
             case '--background':opts.background=true;break;
             case '--no-stdin':opts.noStdin=true;break;
+            case '--team':opts.team=true;break;
             default:
                 if(a.startsWith('-')&&opts.mode!=='config'){throw new Error('Unknown option '+a);}
                 parts.push(a);
@@ -308,6 +313,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
     opts.prompt=parts.join(' ').trim();
     if(opts.mode==='config'){opts.args=parts;opts.prompt='';}
     if(opts.mode==='agent'&&!opts.prompt&&!opts.help&&!parse.stdinPrompt){throw new Error('codico agent requires a task');}
+    if(opts.team&&opts.mode!=='agent'){throw new Error('--team goes with codico agent "<task>"; in a chat, type /team <task>');}
     if(opts.background&&opts.mode!=='agent'){throw new Error('--background goes with codico agent "<task>"');}
     if(((opts.mode==='chat'&&!parse.stdinPrompt)||opts.mode==='doctor')&&parts.length){throw new Error('Unexpected text; use codico agent "<task>" for one-shot tasks');}
     // Text after `codico` with piped input is a one-shot task: `git diff | codico "review this"`.
@@ -350,16 +356,21 @@ function normalizeMode(saved:string|undefined):ChatMode|undefined{
     return mode&&mode in MODE_LABEL?mode as ChatMode:undefined;
 }
 
+/** What /team and --team ask of the chat's agent, before the task. */
+const TEAM_REQUEST='Lead a team for this task: split it into parts that can be done at the same time, and let agents do them (the team tool). Task: ';
 const EXECUTE_PLAN_PROMPT='The user approved the plan above. Carry it out now, step by step: make the changes, then verify them (run the tests or the program when there are any). Do not re-plan finished steps.';
 const REVISE_PLAN_PREFIX='Revise the plan with this feedback. Same rules as before: read and search only, no changes, end with the numbered plan and the Files Affected section.\n\nFeedback: ';
 
 /** Chat commands with a plain description; `arg` names a value the command asks for when picked from the menu. */
 const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/model',description:'Choose the AI model'},
+    {name:'/models',description:'A model for each kind of work, and what to do when one fails'},
     {name:'/effort',description:'How hard the model thinks: low, medium or high'},
     {name:'/mode',description:'Switch mode: Ask, Plan, Agent or Auto'},
     {name:'/plan',description:'Plan a task (read-only), then approve it to carry it out',arg:'What should be planned?'},
     {name:'/review',description:'Review code for bugs and risks',arg:'What should be reviewed?'},
+    {name:'/team',description:'Let several agents work on a task at the same time, each in its own copy',arg:'What should the agents do?'},
+    {name:'/agents',description:'The agents at work: what each does, its changes, a message, stop'},
     {name:'/diff',description:'See what changed, file by file (last: the last request, git: uncommitted)'},
     {name:'/find',description:'Search the conversation, and move through it'},
     {name:'/copy',description:'Copy the latest answer (code: only its code)'},
@@ -396,6 +407,7 @@ export function requestLabel(prompt:string,typed?:string):string{
         [/^The user approved the plan/,'Carry out the plan'],[/^Continue the task from where/,'Keep going'],
         [/^Revise the plan with this feedback/,'Revise the plan'],[/^You are a task planner/,'Plan'],
         [/^You are performing a thorough code review/,'Review'],[/^Analyze this repository and create/,'Write AGENTS.md (/init)'],
+        [/^Lead a team for this task: [^\n]*?Task: /,'Team'],
         [/^Carry out this plan \(saved in/,'Carry out a saved plan'],
     ];
     // eslint-disable-next-line no-control-regex
@@ -769,6 +781,17 @@ export async function main(argv:string[]):Promise<number> {
 
     // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
     const footer=new Footer(stdout,stderr,p,()=>historySearch?{line:historySearch.query,cursor:historySearch.query.length}:{line:terminal.line,cursor:terminal.cursor});
+    /** The layout in use: the one chosen, or with "auto" the one that suits the terminal. */
+    const layoutNow=():'compact'|'standard'|'advanced'=>{
+        const chosen=config.layout??'compact';
+        if(!stdout.isTTY||process.env.TERM==='dumb'){return 'compact';}
+        return chosen!=='auto'?chosen:footer.screen.columns>=120&&footer.screen.rows>=30?'standard':'compact';
+    };
+    /** The width of the transcript: in the wide layouts, its column beside the panel. */
+    const transcriptWidth=():number=>{
+        const columns=footer.screen.columns;
+        return layoutNow()!=='compact'&&panelWidth(columns)?Math.max(40,columns-panelWidth(columns)-2):terminalWidth(stdout);
+    };
     /** Ctrl+R: what was typed before is searched. The box shows the search and the panel what matches; the draft waits. */
     let historySearch:{query:string;index:number;entries:string[]}|undefined;
     // The terminal's own surfaces: the tab title, and the progress indicator Windows Terminal shows on the tab.
@@ -881,12 +904,13 @@ export async function main(argv:string[]):Promise<number> {
      * and `e` edits the change or command first.
      * What does not fit on the screen is counted, and `v` shows all of it.
      */
-    const card=(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string;view?:()=>void}):Promise<CardAnswer>=>{
+    type CardOptions={why:boolean;edit:boolean;always?:boolean;note?:string;view?:()=>void;who?:string};
+    const card=(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:CardOptions):Promise<CardAnswer>=>{
         // A key meant for the menu or view that gives way to the card must not answer it.
         const surprise=menusOpen>0||!!viewing;
         return takeTurn(()=>showCard(kind,description,category,review,surprise));
     };
-    const showCard=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string;view?:()=>void},surprise:boolean):Promise<CardAnswer>=>{
+    const showCard=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:CardOptions,surprise:boolean):Promise<CardAnswer>=>{
         // An approval takes the keyboard (the key router keeps its keys out of the box; a draft stays put).
         await closeView();
         approving=true;
@@ -897,7 +921,7 @@ export async function main(argv:string[]):Promise<number> {
         const e=pe;
         const columns=stdout.columns||80;
         const [head,...rest]=sanitize(description).replace(/\t/g,'    ').split('\n');
-        notify('Codico needs your approval',head);
+        notify(review.who?`${review.who} needs your approval`:'Codico needs your approval',head);
         // As many lines as leave the question and the keys on the screen; a line longer than a few rows is cut.
         const room=Math.max(4,(stdout.rows||24)-12);
         const longest=columns*4;
@@ -912,7 +936,7 @@ export async function main(argv:string[]):Promise<number> {
         const hidden=rest.length-shown.length;
         const partial=hidden>0||head.length>longest||shown.some(line=>line.length>longest);
         const style=(line:string):(text:string)=>string=>kind==='write'?diffStyle(line,e):(text=>text);
-        const lines=['',`${e.yellow('?')} ${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,...(review.note?[`  ${e.yellow(review.note)}`]:[]),`  ${e.bold(cut(head))}`,
+        const lines=['',`${e.yellow('?')} ${review.who?`${e.accent(review.who)} ${e.gray('asks:')} `:''}${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,...(review.note?[`  ${e.yellow(review.note)}`]:[]),`  ${e.bold(cut(head))}`,
             ...shown.map(line=>'    '+style(line)(cut(line)))];
         if(partial){lines.push('    '+e.yellow(hidden>0?`… ${hidden} more line${hidden===1?'':'s'} not shown`:'… cut to fit')+e.gray(' · v shows all of it'));}
         const keysLine=[`${e.green('enter')} approve`,`${e.red('esc')} deny`];
@@ -1013,8 +1037,9 @@ export async function main(argv:string[]):Promise<number> {
     };
 
     /** Approvals of edits and commands: also a refusal with a reason, or the person's own version. */
-    const review=async(kind:'write'|'command',description:string,request:ReviewRequest):Promise<ReviewAnswer>=>{
-        const category=approvalKind(kind,description,opts.cwd);
+    /** `who`: another agent that asks, in its own folder. */
+    const review=async(kind:'write'|'command',description:string,request:ReviewRequest,who?:{name:string;cwd:string}):Promise<ReviewAnswer>=>{
+        const category=approvalKind(kind,description,who?.cwd??opts.cwd);
         const rule=request.command!==undefined?ruleFor(commandRules,request.command):undefined;
         if(opts.yes||opts.auto||allowedBy(approvals,category)||(rule&&!readOutside)){return {approved:true};}
         if(!stdin.isTTY){return {approved:false};}
@@ -1022,12 +1047,12 @@ export async function main(argv:string[]):Promise<number> {
         // A file change opens as the /diff view shows it: with line numbers, against the file as it is now.
         const view=request.proposed===undefined||!request.filepath?undefined:():void=>{
             let before:string|undefined;
-            try{before=fs.readFileSync(agent!.workspace.resolve(request.filepath!),'utf8');}catch{/* a new file */}
+            try{before=fs.readFileSync(who?path.join(who.cwd,request.filepath!):agent!.workspace.resolve(request.filepath!),'utf8');}catch{/* a new file */}
             openPager(diffView([diffFile(request.filepath!,before,request.proposed)],{paint:p,title:'The proposed change'}));
         };
         const note=rule?'Always allowed here, but asked: this request has read web or MCP content.':undefined;
         for(;;){
-            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note,view});
+            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note,view,who:who?.name});
             if(answer==='always'){
                 if(await alwaysAllow(request.command!,category!)){return {approved:true};}
                 continue;
@@ -1123,28 +1148,7 @@ export async function main(argv:string[]):Promise<number> {
     const marks:RequestMark[]=[];
     /** The same conversation for the full-screen view and /copy: what was said, and each step with its output. */
     const conversation=new Conversation();
-    const steps=new Map<string,Extract<Block,{kind:'step'}>>();
-    const record=(e:StandaloneEvent):void=>{
-        if(!interactive){return;}
-        if(e.type==='text'&&e.text&&!/^Stopped after \d+ model requests/.test(e.text)){conversation.add({kind:'codico',text:e.text});return;}
-        if(e.type==='toolStart'){
-            const argument=sanitize(e.text??'').replace(/\s+/g,' ').trim();
-            const block:Extract<Block,{kind:'step'}>={kind:'step',title:toolLabel(e.tool??'tool')+(argument?`(${truncate(argument,100)})`:''),summary:'running',output:'',diff:false,failed:false,running:true,at:Date.now()};
-            conversation.add(block);
-            steps.set(e.callId??'',block);
-            return;
-        }
-        const block=steps.get(e.callId??'');
-        if(!block){return;}
-        conversation.touch();
-        if(e.type==='toolOutput'){block.output=(block.output+(e.text??'')).slice(-100_000);return;}
-        if(e.type!=='toolResult'){return;}
-        const ok=e.ok!==false;
-        const {summary,quiet}=summarizeResult(e.tool??'',e.text??'',ok);
-        const cut=e.diff?.lines?e.diff.lines-e.diff.text.split('\n').length:0;
-        Object.assign(block,{running:false,seconds:(Date.now()-(block.at??Date.now()))/1000,failed:!ok&&!quiet,diff:!!e.diff,summary:e.diff?`+${e.diff.added} −${e.diff.removed}`:summary,
-            output:e.diff?e.diff.text+(cut>0?`\n… ${cut} more lines: /diff last shows all of them`:''):e.text??''});
-    };
+    const recorder=new Recorder(conversation);
     /** Tool results this turn that may have changed files (edits, commands): only then are the changes counted. */
     let turnChanges=0;
     /** A command that runs for 30 seconds gets a notification (codico config set notify true). */
@@ -1170,7 +1174,7 @@ export async function main(argv:string[]):Promise<number> {
         if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}conversation.forgetPlaces();}
         if(e.type==='toolResult'&&e.items){todoItems=lastTasks=e.items;footer.render();}
         if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
-        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal')){turnChanges++;}
+        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal'||e.tool==='team')){turnChanges++;}
         if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled()){
             const command=e.text??'';
             if(commandTimer){clearTimeout(commandTimer);}
@@ -1178,7 +1182,7 @@ export async function main(argv:string[]):Promise<number> {
             commandTimer.unref?.();
         }
         if(e.type==='toolResult'&&commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
-        record(e);
+        if(interactive){recorder.take(e);}
         if(!rich){plainEvent(e);return;}
         if(e.type==='text'&&/^Stopped after \d+ model requests/.test(e.text??'')){return;}
         renderer.handle(e);
@@ -1229,14 +1233,99 @@ export async function main(argv:string[]):Promise<number> {
         }
         if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal);}
         if(opts.allowWeb){web=new CliWeb(approve);}
+        // Other agents, led by this one (/team, --team): each that writes works in a copy of the project.
+        let teaming=opts.mode==='agent'&&opts.team;
+        /** The model for a kind of work: the main one, unless one is set for it. */
+        const modelFor=(role:AgentRole):string=>config[`${role}Model`]??opts.model;
+        /** Models that failed in this request: not offered again. */
+        const failedNow=new Set<string>();
+        /** A model failed in a way another would not: go on with which one (codico config set fallback ask|auto|off). */
+        const modelFailure=async(model:string,reason:string):Promise<string|undefined>=>{
+            failedNow.add(model);
+            const mode=config.fallback??'ask';
+            if(mode==='off'){return undefined;}
+            const local=(id:string):boolean=>id.startsWith('ollama/');
+            const next=(config.fallbackModels??[]).filter(id=>!failedNow.has(id)&&couldRun(id));
+            // Work done on this computer goes to a provider only when the person says so.
+            if(mode==='auto'&&next[0]&&(!local(model)||local(next[0]))){return next[0];}
+            if(!interactive||!stdin.isTTY){return undefined;}
+            const other='\u0000other';
+            const picked=await pick<string>({title:`${shortModel(model)} is ${reason}. Go on with:`,quiet:true,
+                choices:[...next.map(id=>({value:id,label:shortModel(id),hint:local(model)&&!local(id)?'leaves this computer':''})),
+                    {value:model,label:`${shortModel(model)} again`,hint:'try it once more'},{value:other,label:'Another model…'},{value:'',label:'Stop'}],
+                footer:'enter to choose · esc stops · /models sets what comes next'});
+            if(picked!==other){return picked||undefined;}
+            const choices=(await modelChoices(model,opts.ollamaUrl)).filter(choice=>isModel(choice.value)&&choice.value!==model);
+            return await pick({title:'Go on with which model?',choices:arrangeModels(choices,config.favoriteModels??[],[]),maxVisible:12,filter:true})||undefined;
+        };
+        const team:Team=new Team({
+            checkpoints,folder:path.join(codicoHome(),'agents'),
+            most:()=>config.maxAgents??4,
+            model:role=>modelFor(role),
+            runner:(member,folder,onEvent)=>{
+                const writes=AGENT_ROLES[member.role].writes;
+                return new StandaloneAgent({
+                    cwd:folder,model:member.model,permissions:!writes?'read':opts.permissions==='all'?'all':'edits',
+                    // Its own copy is changed freely; a command still asks, as one of the chat's would.
+                    approve:async(kind,description)=>kind==='write'?true:(await review(kind,description,{command:/^Run command: ([\s\S]*)$/.exec(description)?.[1]},{name:member.name,cwd:folder})).approved,
+                    review:(kind,description,request)=>kind==='write'?Promise.resolve({approved:true}):team.asking(member,()=>review(kind,description,request,{name:member.name,cwd:folder})),
+                    maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project:new ProjectContext(folder),mcp,web,canAsk:false,summaryModel:config.summaryModel,onModelFailure:modelFailure,
+                    compaction:opts.compaction,commandTimeoutSeconds:opts.commandTimeoutSeconds,
+                    onEvent:e=>{
+                        onEvent(e);
+                        if(e.type==='usage'){usage.promptTokens+=e.promptTokens??0;usage.completionTokens+=e.completionTokens??0;if(e.costUsd){usage.costUsd+=e.costUsd;}}
+                        if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call')){readOutside=true;}
+                    },
+                });
+            },
+            approve:async(member,patch)=>{
+                const files=parseUnified(patch);
+                const total=files.reduce((sum,file)=>{for(const hunk of file.hunks){for(const line of hunk.lines){if(line.kind==='+'){sum.added++;}else if(line.kind==='-'){sum.removed++;}}}return sum;},{added:0,removed:0});
+                const description=`Bring ${whose(member.name)} work into the project: ${files.length} file${files.length===1?'':'s'} +${total.added} −${total.removed}\n`+files.map(file=>`${file.state==='new'?'+':file.state==='deleted'?'-':' '} ${file.path}`).join('\n');
+                const category:ApprovalKind='edits';
+                if(opts.yes||opts.auto||allowedBy(approvals,category)){return {approved:true};}
+                if(!stdin.isTTY||!interactive){return {approved:false};}
+                const view=():void=>openPager(diffView(files,{paint:p,title:`${whose(member.name)} work`}));
+                const answer=await card('write',description,category,{why:!!keys,edit:false,view,who:member.name});
+                if(answer==='why'){
+                    const reason=await readLine(pe.yellow('why? '),'tell Codico what to do instead · enter sends · esc declines without a reason');
+                    return {approved:false,reason:reason?.trim()||undefined};
+                }
+                return {approved:answer==='y'||answer==='a'};
+            },
+            allowed:file=>agent!.workspace.resolve(file),
+            brought:()=>{turnChanges++;files.current?.refresh();},
+            changed:()=>footer.render(),
+            say:(member,what)=>{
+                if(what==='started'||member.helper){return;}
+                const seconds=Math.round(agentSeconds(member));
+                const changed=member.changes.length?` · ${member.changes.length} file${member.changes.length===1?'':'s'} +${member.changes.reduce((n,f)=>n+f.added,0)} −${member.changes.reduce((n,f)=>n+f.removed,0)}`:'';
+                const mark=member.state==='done'?pe.green(SYMBOLS.check):member.state==='stopped'?pe.yellow('■'):pe.red(SYMBOLS.cross);
+                if(opts.json){stdout.write(JSON.stringify({type:'agent',name:member.name,role:member.role,state:member.state,seconds,files:member.changes.map(f=>f.path),...(member.note?{error:member.note}:{})})+'\n');return;}
+                warn(`  ${mark} ${pe.accent(member.name)} ${member.state==='done'?'has finished':member.state==='stopped'?'was stopped':'failed'}${pe.gray(` · ${seconds}s · ${member.steps} step${member.steps===1?'':'s'}${changed}`)}${member.note?pe.red(` · ${truncate(member.note,80)}`):''}`);
+            },
+        });
+        /** The chat's agent leads the others: in /team, after it, and always with codico config set team auto. */
+        const leading=():boolean=>opts.permissions!=='read'&&(teaming||team.agents.some(member=>!member.helper)||config.team==='auto');
+        /** End the team of this conversation: work not brought in is kept as a patch. */
+        const endTeam=async():Promise<void>=>{
+            if(!team.agents.length){return;}
+            for(const {agent:member,patch} of await team.close()){warn(pe.yellow(`  ${whose(member.name)} work was not brought in. It is kept in ${tildify(patch)}`)+pe.gray(` · git apply "${patch}" brings it in`));}
+        };
+
         /** A plan is being written: the plan model, if one is set, does it. */
         let planning=opts.mode==='agent'&&opts.plan;
-        const currentModel=():string=>planning&&opts.planModel?opts.planModel:opts.model;
+        /** /review is done by the reviewing model, when one is set. */
+        let reviewing=false;
+        const currentModel=():string=>planning&&opts.planModel?opts.planModel:reviewing&&config.reviewerModel?config.reviewerModel:opts.model;
         const makeAgent=(history:ChatMessage[]):StandaloneAgent=>{
             const instance=new StandaloneAgent({
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
                 maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
+                team:leading()?{definition:TEAM_DEFINITION,prompt:leadPrompt(config.maxAgents??4),run:(tool,signal)=>team.run(tool,signal),unfinished:()=>team.unfinished(),nudge:()=>team.nudge()}:undefined,
+                onHelper:task=>team.helper(task),
+                summaryModel:config.summaryModel,onModelFailure:modelFailure,
             });
             instance.history.push(...history);
             // The same conversation in a new mode or with another model: its files' rules still apply.
@@ -1297,6 +1386,7 @@ export async function main(argv:string[]):Promise<number> {
         let sessionStats:{files:number;added:number;removed:number;list:{path:string;added:number;removed:number}[]}|undefined;
         const run=async(prompt:string):Promise<boolean>=>{
             lastFailure=undefined;
+            failedNow.clear();
             question=undefined;
             readOutside=false;
             const typed=pendingTyped;
@@ -1309,6 +1399,7 @@ export async function main(argv:string[]):Promise<number> {
             const limit=opts.timeoutSeconds?setTimeout(()=>{timedOut=true;controller.abort();},opts.timeoutSeconds*1000):undefined;
             running=controller;
             const stop=()=>controller.abort();
+            controller.signal.addEventListener('abort',()=>team.stopAll(),{once:true});
             process.on('SIGINT',stop);
             if(interactive){output.muted=true;}
             if(rich){renderer.beginTurn();}
@@ -1393,8 +1484,7 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 persist();
                 if(commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
-                for(const block of steps.values()){if(block.running){block.running=false;block.summary='stopped';block.seconds=(Date.now()-(block.at??Date.now()))/1000;conversation.touch();}}
-                steps.clear();
+                recorder.close();
                 // The task list belongs to this request: the box stops showing it.
                 todoItems=undefined;todoExpanded=false;
                 if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint,!!question);}
@@ -1468,8 +1558,10 @@ export async function main(argv:string[]):Promise<number> {
                     model:currentModel(),session:session?.id,verification:agent?.lastVerification?.status,
                     usage:{promptTokens:usage.promptTokens,completionTokens:usage.completionTokens,...(usage.costUsd?{costUsd:usage.costUsd}:{})}})+'\n');
             };
-            try{await run(opts.plan?PLAN_PROMPT+opts.prompt:opts.prompt);}
+            if(teaming){agent=makeAgent(agent.history);}
+            try{await run(opts.plan?PLAN_PROMPT+opts.prompt:opts.team?TEAM_REQUEST+opts.prompt:opts.prompt);}
             catch(error){result(false,(error as Error).message);throw error;}
+            finally{await endTeam();}
             result(true);
             if(opts.json&&session){stdout.write(JSON.stringify({type:'session',id:session.id})+'\n');}
             return agent.lastVerification?.status==='failed'?1:0;
@@ -1629,7 +1721,7 @@ export async function main(argv:string[]):Promise<number> {
             }
         }
         footer.print(welcome(p,{version,model:shortModel(opts.model),local:opts.model.startsWith('ollama/'),mode:[MODE_NAME[modeOf(opts)],MODE_MEANS[modeOf(opts)]],
-            auto:opts.auto,folder:tildify(opts.cwd),resumed},terminalWidth(stdout),!!problem||askMode));
+            auto:opts.auto,folder:tildify(opts.cwd),resumed},transcriptWidth(),!!problem||askMode));
         if(resumed&&session){showEarlier(session);}
 
         /** After a failed turn: offer another model when the model is the problem, more steps when they ran out. */
@@ -2118,23 +2210,88 @@ export async function main(argv:string[]):Promise<number> {
             const content=conversationView(conversation,{paint:p,toolNames,copy:text=>{void copy(text);}});
             openPager(content,{item:content.show(step)});
         };
+        /** The other agents as the panel and the rows above the box show them. */
+        const panelAgents=():PanelAgent[]=>team.agents.map(member=>({name:member.name,role:member.role,state:member.state==='starting'?'working':member.state,
+            doing:member.state==='failed'?member.note??'failed':member.activity,seconds:agentSeconds(member),tokens:member.tokens.in+member.tokens.out,costUsd:member.costUsd,
+            files:member.changes.length,added:member.changes.reduce((n,f)=>n+f.added,0),removed:member.changes.reduce((n,f)=>n+f.removed,0),merged:member.merged&&!member.changes.length,
+            open:()=>openAgent(member)}));
+        /** An agent in full screen: what it was asked, what it does and did; its changes, a message, stop. */
+        const openAgent=(member:Agent):void=>{
+            if(viewing){return;}
+            const content=conversationView(member.talk,{paint:p,toolNames,copy:text=>{void copy(text);}});
+            let next:(()=>void)|undefined;
+            const title=content.title;
+            Object.assign(content,{
+                title:()=>`${title().replace(/Conversation/,member.name)} ${p.gray(`· ${member.role} · ${isBusy(member)?member.state==='waiting'?'needs your approval':'working':member.state} · ${Math.round(agentSeconds(member))}s · ${shortModel(member.model)}`)}`,
+                hints:()=>[...(member.copy?['d changes']:[]),...(isBusy(member)?['x stops it']:[]),'m message','tab steps','enter opens one'],
+            });
+            const own=content.key!.bind(content);
+            content.key=(text,key,selected)=>{
+                if(!key.ctrl&&!key.meta&&text==='x'&&isBusy(member)){team.stop(member);return {notice:`${member.name} is stopping`};}
+                if(!key.ctrl&&!key.meta&&text==='d'&&member.copy){next=()=>void showAgentChanges(member);return 'close';}
+                if(!key.ctrl&&!key.meta&&text==='m'){next=()=>void messageAgent(member);return 'close';}
+                return own(text,key,selected);
+            };
+            openPager(content,{end:true});
+            void viewClosed.then(()=>next?.());
+        };
+        const showAgentChanges=async(member:Agent):Promise<void>=>{
+            const changes=await member.copy?.changes();
+            if(!changes?.files.length){showFlash(`${member.name} has changed nothing${member.merged?' since its work came in':''}`);return;}
+            openPager(diffView(parseUnified(changes.patch),{paint:p,title:`${whose(member.name)} work`}));
+        };
+        const messageAgent=async(member:Agent):Promise<void>=>{
+            const text=(running?await readLine(pe.accent(`to ${member.name}: `),`a message for ${member.name} · enter sends · esc leaves it`):await ask(p.gray(`  To ${member.name}: `)))?.trim();
+            if(!text){return;}
+            team.message(member,text);
+            showFlash(`sent to ${member.name}`);
+        };
+        /** /agents and ctrl+g: the agents, and what to do with one. */
+        const agentsMenu=async():Promise<void>=>{
+            let index=0;
+            for(;;){
+                const members=team.agents;
+                if(!members.length){showFlash('no agents yet: /team <task> lets several work at once');return;}
+                const rows=panelAgents();
+                const width=Math.max(...members.map(member=>displayWidth(member.name)));
+                const chosen=await pick<string>({title:'Agents',quiet:true,maxVisible:12,initial:index,footer:'enter for what to do with one · esc when done',
+                    choices:[...members.map((member,i)=>{const line=agentLine(p,rows[i]);return {value:member.id,label:`${line.mark} ${member.name.padEnd(width)}`,hint:`${member.role} · ${line.text} · ${duration(rows[i].seconds)}`};}),{value:'',label:'Done'}]});
+                if(!chosen){return;}
+                index=members.findIndex(member=>member.id===chosen);
+                const member=members[index];
+                type Choice='see'|'changes'|'message'|'stop'|'in'|'back';
+                const action=await pick<Choice>({title:`${member.name} (${member.role})`,choices:[
+                    {value:'see',label:'See what it does',hint:'its steps and their output'},
+                    ...(member.copy?[{value:'changes' as Choice,label:'See its changes',hint:member.changes.length?`${member.changes.length} file${member.changes.length===1?'':'s'}`:'none yet'}]:[]),
+                    {value:'message',label:isBusy(member)?'Tell it something':'Give it more to do',hint:isBusy(member)?'it reads it at its next step':'it goes on with what it knows'},
+                    ...(isBusy(member)?[{value:'stop' as Choice,label:'Stop it'}]:[]),
+                    ...(member.copy&&!isBusy(member)&&member.changes.length?[{value:'in' as Choice,label:'Bring its work in',hint:'into the project, now'}]:[]),
+                    {value:'back',label:'Back'}]});
+                if(action==='see'){openAgent(member);await viewClosed;}
+                else if(action==='changes'){await showAgentChanges(member);await viewClosed;}
+                else if(action==='message'){await messageAgent(member);}
+                else if(action==='stop'){team.stop(member);}
+                else if(action==='in'){
+                    const result=await team.bringIn(member);
+                    if('conflicts' in result){warn(pe.yellow(`  ${whose(member.name)} work conflicts with the project in ${result.conflicts.join(', ')}; nothing was changed. Its copy now has the current state with the conflicts marked: tell it to resolve them.`));}
+                    else{say(`  ${p.green(SYMBOLS.check)} Brought in ${whose(member.name)} work: ${result.files.join(', ')||'nothing new'}`);if(sessionSnapshot){void updateSessionStats();}}
+                }
+                if(action!=='back'&&action!==undefined){return;}
+            }
+        };
+
         /** What the side panel shows, as it is now. */
         const panelFacts=():PanelFacts=>({
-            model:shortModel(currentModel()),effort:opts.effort,mode:`${MODE_NAME[modeOf(opts)]} mode`,auto:opts.auto,folder:tildify(opts.cwd),branch,
+            model:shortModel(agent?.model??currentModel())+(agent&&agent.model!==currentModel()?' (standing in)':''),effort:opts.effort,mode:`${MODE_NAME[modeOf(opts)]} mode`,auto:opts.auto,folder:tildify(opts.cwd),branch,
             context:lastPromptTokens?{used:lastPromptTokens,window:contextWindowTokens}:undefined,
             tokens:{in:usage.promptTokens,out:usage.completionTokens},costUsd:usage.costUsd,requests:marks.length,
-            tasks:todoItems??lastTasks,changes:sessionStats?.list??[],openChange,queued:queuedInputs,
+            tasks:todoItems??lastTasks,changes:sessionStats?.list??[],openChange,queued:queuedInputs,agents:panelAgents(),
             steps:layoutNow()!=='advanced'?undefined:conversation.blocks.filter((block):block is Extract<Block,{kind:'step'}>=>block.kind==='step').slice(-60)
                 .map(step=>({title:step.title,state:step.running?'running' as const:step.failed?'failed' as const:'done' as const,seconds:step.seconds??(step.at?(Date.now()-step.at)/1000:0),open:()=>openStep(step)})),
             workedSeconds:workedSeconds+(workingSince?(Date.now()-workingSince)/1000:0),working:!!running,
         });
         const sidebar=new Sidebar(p,()=>panelSections(p,panelFacts()));
         /** The layout in use: the one chosen, or with "auto" the one that suits the terminal. */
-        const layoutNow=():'compact'|'standard'|'advanced'=>{
-            const chosen=config.layout??'compact';
-            if(!stdout.isTTY||process.env.TERM==='dumb'){return 'compact';}
-            return chosen!=='auto'?chosen:footer.screen.columns>=120&&footer.screen.rows>=30?'standard':'compact';
-        };
         /** ctrl+b: the side panel gets the keyboard, then goes, then comes back. Without room for one: the same in full screen. */
         const usePanel=():void=>{
             if(footer.isWide&&footer.screen.columns>=MIN_COLUMNS_FOR_PANEL){
@@ -2185,6 +2342,48 @@ export async function main(argv:string[]):Promise<number> {
             say(`  ${p.green(SYMBOLS.check)} ${chosen==='auto'?`Colours follow the terminal (now: ${currentTheme().label})`:`Theme: ${p.bold(currentTheme().label)}`}`);
         };
 
+        /** /models: which model does which kind of work, and what happens when one fails. */
+        const modelsMenu=async():Promise<void>=>{
+            type Kind='planModel'|'explorerModel'|'developerModel'|'testerModel'|'reviewerModel'|'writerModel'|'summaryModel';
+            const kinds:[Kind,string,string][]=[['planModel','Plans','Plan mode, /plan'],['explorerModel','Exploring','helpers, explorer agents'],['developerModel','Developing','developer agents'],
+                ['testerModel','Testing','tester agents'],['reviewerModel','Reviewing','/review, reviewer agents'],['writerModel','Writing docs','writer agents'],['summaryModel','Summaries','long conversations, /newrule']];
+            let index=0;
+            for(;;){
+                const own=(kind:Kind):string|undefined=>kind==='planModel'?opts.planModel:config[kind];
+                const fallback=`${config.fallback??'ask'}${config.fallbackModels?.length?` · then ${config.fallbackModels.map(shortModel).join(', ')}`:''}`;
+                const chosen=await pick<Kind|'main'|'fallback'|'done'>({title:'Models for each kind of work',quiet:true,initial:index,maxVisible:12,footer:'enter to change one · esc when done',choices:[
+                    {value:'main',label:'Everything else',hint:`${shortModel(opts.model)} · /model`},
+                    ...kinds.map(([kind,label,what]):Choice<Kind|'main'|'fallback'|'done'>=>({value:kind,label,hint:`${own(kind)?shortModel(own(kind)!):p.gray('the main model')} · ${what}`})),
+                    {value:'fallback',label:'When a model fails',hint:fallback},{value:'done',label:'Done'}]});
+                if(!chosen||chosen==='done'){return;}
+                index=chosen==='main'?0:chosen==='fallback'?kinds.length+1:kinds.findIndex(([kind])=>kind===chosen)+1;
+                if(chosen==='main'){await chooseModel('Which model should Codico use?',true);continue;}
+                if(chosen==='fallback'){
+                    const mode=await pick<'ask'|'auto'|'off'>({title:'When a model fails (down, overloaded, out of credit):',quiet:true,choices:[
+                        {value:'ask',label:'Ask which model goes on',hint:'the default',current:(config.fallback??'ask')==='ask'},
+                        {value:'auto',label:'Go on with the next one by itself',hint:'it asks before work on this computer goes to a provider',current:config.fallback==='auto'},
+                        {value:'off',label:'Stop, and say so',current:config.fallback==='off'}]});
+                    if(!mode){continue;}
+                    saveSetting('fallback',mode==='ask'?undefined:mode);
+                    if(mode==='off'){continue;}
+                    renderer.spinner.start('Looking for models');
+                    const found=await modelChoices(opts.model,opts.ollamaUrl).finally(()=>renderer.spinner.stop());
+                    const now=config.fallbackModels??[];
+                    const listed=[...now.map(id=>({value:id,label:shortModel(id)})),...found.filter(choice=>isModel(choice.value)&&!now.includes(choice.value))];
+                    const picked=await pickMany<string>({title:'Which models may go on, in this order?',quiet:true,maxVisible:12,
+                        choices:listed.filter(choice=>choice.value!==opts.model).map(choice=>({...choice,chosen:now.includes(choice.value)}))});
+                    if(picked){saveSetting('fallbackModels',picked.length?picked:undefined);}
+                    continue;
+                }
+                const set=await pick<string>({title:`Which model for ${kinds.find(([kind])=>kind===chosen)![1].toLowerCase()}?`,maxVisible:12,filter:true,
+                    choices:[{value:'',label:'The main model',hint:shortModel(opts.model),current:!own(chosen)},
+                        ...arrangeModels((await modelChoices(opts.model,opts.ollamaUrl)).filter(choice=>isModel(choice.value)),config.favoriteModels??[],[]).map(choice=>({...choice,current:choice.value===own(chosen)}))]});
+                if(set===undefined){continue;}
+                if(chosen==='planModel'){opts.planModel=set||undefined;}
+                saveSetting(chosen,set||undefined);
+            }
+        };
+
         /** /layout: how the chat uses the terminal. */
         const chooseLayout=async(name:string):Promise<void>=>{
             const names=['compact','standard','advanced','auto'] as const;
@@ -2205,12 +2404,14 @@ export async function main(argv:string[]):Promise<number> {
                 :` · the side panel needs ${MIN_COLUMNS_FOR_PANEL} columns (${footer.screen.columns} now); ${keymap.shown('panel')} shows the same in full screen`)));
         };
 
-        type Setting=Exclude<keyof UserConfig,'favoriteModels'>;
-        const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels');
+        type Setting=Exclude<keyof UserConfig,'favoriteModels'|'fallbackModels'>;
+        const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels'&&name!=='fallbackModels');
         /** A setting as it is in use now. */
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
-            effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,theme:config.theme??'auto',accent:config.accent??'the theme\'s',
+            effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
+            explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
+            reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
         }[name]);
         /** Change one setting, from now on and for later sessions. */
         const changeSetting=async(name:Setting):Promise<void>=>{
@@ -2219,7 +2420,8 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='planModel'){await chooseModel('Which model should write plans?',true,'plan');return;}
             if(name==='theme'){await chooseTheme('');return;}
             if(name==='layout'){await chooseLayout('');return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],verbose:['true','false'],notify:['true','false'],mouse:['true','false']}[name as string];
+            if(/Model$/.test(name)||name==='fallback'){await modelsMenu();return;}
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();
@@ -2281,6 +2483,7 @@ export async function main(argv:string[]):Promise<number> {
                 case 'find':openConversation({end:true,query:''});return true;
                 case 'output':openConversation({},true);return true;
                 case 'panel':usePanel();return true;
+                case 'agents':if(running){void agentsMenu();}else{runCommand('/agents');}return true;
                 case 'history':openHistory();return true;
                 case 'image':void pasteImage();return true;
                 case 'model':nextFavorite();return true;
@@ -2361,7 +2564,7 @@ export async function main(argv:string[]):Promise<number> {
             const context=contextUse();
             if(context){parts.push({text:context,keep:1});}
             if(usage.costUsd){parts.push({text:p.gray(`$${usage.costUsd<0.01?usage.costUsd.toFixed(4):usage.costUsd.toFixed(2)}`),keep:1});}
-            parts.push({text:p.gray(shortModel(currentModel())+(opts.effort==='medium'?'':` (${opts.effort})`)),keep:2});
+            parts.push({text:p.gray(shortModel(agent?.model??currentModel())+(opts.effort==='medium'?'':` (${opts.effort})`)),keep:2});
             if(branch){parts.push({text:p.gray('git:'+branch),keep:3});}
             for(;;){
                 const text=parts.map(part=>part.text).join(p.gray(' · '))+' ';
@@ -2377,7 +2580,16 @@ export async function main(argv:string[]):Promise<number> {
             return forms.find(form=>displayWidth(form)<=room)??forms[forms.length-1];
         };
         // The task list stays pinned above the box while Codico works: one line, or all of it (ctrl+t).
-        footer.todo=():string[]=>{
+        footer.todo=():string[]=>[...agentRows(),...taskRows()];
+        /** The agents at work, a line each, while the panel is not there to show them. */
+        const agentRows=():string[]=>{
+            const working=panelAgents().filter(member=>member.state==='working'||member.state==='waiting');
+            if(!working.length||footer.panelShown){return [];}
+            const width=Math.max(...working.map(member=>displayWidth(member.name)));
+            return working.slice(0,4).map(member=>{const line=agentLine(p,member);return `${line.mark} ${p.bold(member.name.padEnd(width))}  ${line.text}  ${line.aside}`;})
+                .concat(working.length>4?[p.gray(`  … ${working.length-4} more · ${keymap.shown('agents')||'/agents'}`)]:[]);
+        };
+        const taskRows=():string[]=>{
             if(!running||!todoItems?.length){return [];}
             const label=p.accent('☰ ')+p.bold('Tasks')+' ';
             const key=keymap.shown('tasks');
@@ -2538,6 +2750,9 @@ export async function main(argv:string[]):Promise<number> {
                 if(cmd){void runShell(cmd,true);}
                 return;
             }
+            // What only looks or shows happens at once; other commands wait for the end of the turn.
+            if(text==='/agents'){void agentsMenu();return;}
+            if(text==='/overview'||text==='/panel'){usePanel();return;}
             // An image joins a request, not a message to one that runs.
             if((text.startsWith('/')&&!startsWithPath(text))||text.length>MAX_STEER_CHARS||imagesIn(text).length){
                 queuedInputs.push(text);
@@ -2946,6 +3161,7 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(command==='/new'){
+                await endTeam();
                 persist();
                 session=store?.create(opts.model);
                 agent=makeAgent([]);
@@ -2968,6 +3184,7 @@ export async function main(argv:string[]):Promise<number> {
                     if(!chosen){continue;}
                     id=chosen;
                 }
+                await endTeam();
                 try{
                     persist();
                     const found=id==='last'?undefined:store.list().find(s=>s.id.startsWith(id));
@@ -3052,10 +3269,26 @@ export async function main(argv:string[]):Promise<number> {
                 await runSavedPlan(rest.slice(3).trim());
                 continue;
             }
+            if(command==='/team'){
+                if(!rest){warn(pe.yellow('  Usage: /team <task> · several agents work on it at once, each in its own copy of the project'));continue;}
+                if(opts.permissions==='read'){warn(pe.yellow(`  Agents change files: switch to Agent or Auto first (${keymap.shown('mode')||'/mode'})`));continue;}
+                teaming=true;
+                agent=makeAgent(agent!.history);
+                try{await converse(await run(TEAM_REQUEST+rest));}
+                finally{teaming=false;}
+                continue;
+            }
+            if(command==='/agents'){await agentsMenu();continue;}
+            if(command==='/models'){await modelsMenu();continue;}
             if(command==='/plan'||command==='/review'){
                 if(!rest){warn(pe.yellow(`  Usage: ${command} <task>`+(command==='/plan'?' · /plan run [file] carries out a saved plan':'')));continue;}
                 if(command==='/plan'){planReady=false;await planFlow(rest);}
-                else{await converse(await run(REVIEW_PROMPT+'\n\n'+rest));}
+                else{
+                    reviewing=true;
+                    if(config.reviewerModel){agent=makeAgent(agent!.history);}
+                    try{await converse(await run(REVIEW_PROMPT+'\n\n'+rest));}
+                    finally{reviewing=false;if(config.reviewerModel){agent=makeAgent(agent!.history);}}
+                }
                 continue;
             }
             if(command.startsWith('/')&&!project.extensions.skills.some(s=>command==='/'+s.name)&&!startsWithPath(prompt)){
@@ -3066,6 +3299,7 @@ export async function main(argv:string[]):Promise<number> {
             if(opts.plan){await planFlow(prompt);continue;}
             await converse(await run(prompt));
         }
+        await endTeam();
         releaseTerminal();
         stdout.write(p.gray(session?`\n  Session saved · resume with: codico --continue\n`:'\n'));
         return 0;
