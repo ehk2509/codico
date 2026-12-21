@@ -196,6 +196,23 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.until(/Without asking: /, 'what does not ask');
     }),
 
+    t.test('a message sent right after a reply, while the changes are still being counted, is not lost',
+      { skip: (!hasGit || process.platform === 'win32') && 'needs git and a shell script' }, async t => {
+        // A git that takes its time, as in a large project.
+        const slow = tempDir(t, 'codico-term-git-');
+        const git = cp.execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+        fs.writeFileSync(path.join(slow, 'git'), `#!/bin/sh\nsleep 0.15\nexec "${git}" "$@"\n`, { mode: 0o755 });
+        const { requests, session } = await setUp(t, { env: { PATH: slow + path.delimiter + process.env.PATH } });
+        await session.until(READY, 'the prompt');
+        await session.type('make the note', KEYS.enter);
+        await session.until(/Allow this change\?[\s\S]*enter approve/, 'the approval');
+        await session.send(KEYS.enter);
+        await session.until(/Note made\./, 'the reply');
+        await session.type('and one more thing', KEYS.enter);
+        await session.until(/agent ❯ and one more thing\s[\s\S]*A short answer\./, 'the answer to it');
+        assert.equal(requests.at(-1).messages.at(-1).content, 'and one more thing');
+      }),
+
     t.test('a remembered command asks again in a request that has read the web', async t => {
       const cwd = tempDir(t, 'codico-term-');
       const home = tempDir(t, 'codico-term-home-');

@@ -2183,9 +2183,10 @@ export async function main(argv:string[]):Promise<number> {
                 lineReader(raw.replace(/\r/g,'\n'));
                 return;
             }
-            if(!running||approving){return;}   // otherwise the prompt (or an approval) handles it
             const text=raw.replace(/\r/g,'\n').trim();
-            if(!text){return;}
+            if(!text||approving){return;}
+            // Between a reply and the next prompt (the changes are being counted): the prompt takes it first thing.
+            if(!running){queuedInputs.push(text);return;}
             appendHistory(text);
             footer.above(`${p.accent('↳')} ${text.split('\n').join('\n  ')}\n`);
             if(text.startsWith('!')){

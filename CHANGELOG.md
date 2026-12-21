@@ -20,6 +20,7 @@ All notable changes to Codico will be documented in this file.
 
 ### Fixed
 
+- Standalone CLI: a message sent right after a reply, while Codico was still counting the changed files, was lost.
 - Standalone CLI: a conversation too large to save (several big images) ended the chat. It is now saved without its images, and a conversation that cannot be saved goes on with a warning.
 - Standalone CLI, approvals: a change was cut to its first 80 lines before it was shown, and the count of hidden lines was of those 80. A 200-line file said "61 more lines" with 180 hidden. The card now gives the real number, and `v` shows all of it. Pasted text can no longer answer an approval, and Ctrl+C on one denies it and stops Codico.
 - Standalone CLI, models: the model list is searched by typing. Before, a digit chose an entry at once and saved it as the default. With an OpenRouter key, its models are listed.
