@@ -105,6 +105,7 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | Esc | Stop the turn (when the box is empty) |
 | Esc Esc | In the empty box: go back to before an earlier request (`/rewind`). With text in the box: clear it |
 | Ctrl+O | The latest step in full: what a command printed (also while it runs), a file that was read, a diff |
+| Ctrl+B (or Alt+S) | Tasks, changed files and context at a glance, or in the panel beside the conversation (see [Finding your way](#finding-your-way)) |
 | Alt+M | The next of your favourite models |
 | Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
@@ -176,14 +177,32 @@ What Codico does meanwhile keeps coming in, and an approval closes the view.
 **`/copy`** copies the latest answer, `/copy code` only its code. Over SSH, and where the system has no clipboard tool, the
 terminal is asked to do it.
 
+**Layouts.** `/layout` chooses how the chat uses the terminal, and keeps the choice:
+
+| Layout | What it is |
+| --- | --- |
+| Compact (default) | The conversation in the terminal itself: it scrolls, selects and stays there as any program's output does |
+| Standard | A screen of its own: the conversation, and beside it a panel with the model and how full its context is, Codico's tasks, the changed files and what is waiting |
+| Advanced | The same, with every step and how long it took |
+| Automatic | Standard when the terminal has 120 columns and 30 rows or more at the start, else Compact |
+
+In Standard and Advanced, PgUp and PgDn or the mouse wheel scroll the conversation, and End goes back to the latest. Ctrl+B
+(or Alt+S) gives the panel the keyboard: ↑↓ choose a changed file or a step, Enter opens it, Esc goes back; once more hides
+the panel. A click opens them too. The terminal then selects text with Shift held (Option on macOS), and
+`codico config set mouse false` leaves the mouse to the terminal altogether. When Codico ends, the conversation is printed
+to the terminal, so it stays in its history.
+
+The panel needs 100 columns. In a narrower terminal, and in the Compact layout, Ctrl+B shows the same in full screen
+(also `/overview`).
+
 **Colours.** `/theme` tries them on as you move through the list: Codico, Light, High contrast, Colour-blind friendly (added
 is blue and removed is orange), Amber, Violet and Plain (bold and dim only). Without a choice, Codico asks the terminal
 for its background and takes Light on a light one. `codico config set accent "#ff8800"` sets an accent of your own.
 `NO_COLOR` and `--no-color` turn colours off.
 
 **Shortcuts of your own.** `/keys` lists the shortcuts and gives any of them another key (kept in `~/.codico/keys.json`; an
-empty list there turns one off). VS Code's terminal keeps Ctrl+P, Ctrl+F, Ctrl+J and F1 for the editor, so the hints there
-name the other keys: Alt+P, Alt+/ and Alt+Enter.
+empty list there turns one off). VS Code's terminal keeps Ctrl+P, Ctrl+F, Ctrl+B, Ctrl+J and F1 for the editor, so the hints
+there name the other keys: Alt+P, Alt+/, Alt+S and Alt+Enter.
 
 **Settings.** `/settings` shows them all with their values and changes them, for now and for later sessions;
 `/settings maxSteps` goes straight to one. They are the ones of `codico config`.
@@ -202,6 +221,8 @@ name the other keys: Alt+P, Alt+/ and Alt+Enter.
 | `/diff [last\|git] [paths] [--print\|--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git. Opens in full screen; `--print` puts it in the transcript, `--editor` opens the files side by side in VS Code |
 | `/find [words]` | Search the conversation, and move through it |
 | `/copy [code]` | Copy the latest answer, or only its code |
+| `/overview` | Tasks, changed files, context and tokens at a glance (Ctrl+B) |
+| `/layout [compact\|standard\|advanced\|auto]` | Show them beside the conversation, or not |
 | `/palette` | Find any command, setting, shortcut or conversation (Ctrl+P) |
 | `/theme [name\|auto]` | Choose the colours |
 | `/settings [name]` | See and change Codico's settings |

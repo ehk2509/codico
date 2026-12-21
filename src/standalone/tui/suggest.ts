@@ -50,7 +50,9 @@ export function suggest(line: string, cursor: number, sources: SuggestionSources
         const query = before.slice(1).toLowerCase();
         const starts = sources.commands.filter(c => c.name.slice(1).toLowerCase().startsWith(query));
         const contains = query ? sources.commands.filter(c => !starts.includes(c) && c.name.slice(1).toLowerCase().includes(query)) : [];
-        const items = [...starts, ...contains].map(c => ({
+        // A name that is typed in full comes first: Enter on /mode must not run /model.
+        const exact = starts.filter(c => c.name.slice(1).toLowerCase() === query);
+        const items = [...exact, ...starts.filter(c => !exact.includes(c)), ...contains].map(c => ({
             insert: c.name + (c.arg ? ' ' : ''), label: c.name, hint: c.description, submit: !c.arg,
         }));
         return items.length ? { kind: 'command', items, start: 0, end: line.length } : undefined;

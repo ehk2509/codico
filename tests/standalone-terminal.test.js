@@ -172,7 +172,7 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       const { requests, session } = await setUp(t, { cwd });
       await session.until(READY, 'the prompt');
       await session.send('/');
-      await session.until(/1 of 2\d · ↑↓ for more/, 'that there are more commands');
+      await session.until(/1 of \d\d · ↑↓ for more/, 'that there are more commands');
       await session.send(ctrl('u'));
       await session.type('@myf');
       await session.until(/❯ @my file\.js/, 'the file');
@@ -461,6 +461,99 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
         const wide = rows.filter(row => displayWidth(row) > columns);
         assert.deepEqual(wide.map(row => row.trim()).filter(row => !/^\S+$/.test(row)), [], `at ${columns} columns`);
       }));
+    }),
+
+    t.test('the wide layout: tasks and changes beside the conversation, scrolled and opened from the keyboard or the mouse', async t => {
+      const home = tempDir(t, 'codico-term-home-');
+      fs.mkdirSync(path.join(home, '.codico'));
+      fs.writeFileSync(path.join(home, '.codico', 'config.json'), '{"layout":"standard"}');
+      const { session } = await setUp(t, { home, columns: 130, rows: 24 });
+      await session.shows(/│ Session\n[\s\S]*│ {3}test-model/, 'the panel');
+      await session.type('make the long file', KEYS.enter);
+      await session.shows(/Allow this change\?[\s\S]*enter approve/, 'the approval');
+      await session.send(KEYS.enter);
+      await session.shows(/Changes +\+200 −0 *\n.*│ {3}values\.txt +\+200/, 'the changed file in the panel');
+      await session.shows(/Made it\.[\s\S]*Done/, 'the end of the turn');
+      const wide = session.screen();
+      assert.equal(wide.length, 24);
+      const edge = wide.map(row => row.indexOf('│ ', 60)).filter(at => at >= 0);
+      assert.equal(new Set(edge).size, 1, 'the panel has a straight edge');
+      assert.ok(wide.every(row => row.length <= 130));
+      // Scrolling moves the conversation only.
+      await session.send(KEYS.pageUp);
+      await session.shows(/↓ \d+ more rows · pgdn · end/, 'that there is more below');
+      await session.type('typed meanwhile');
+      await session.shows(/↓ \d+ more rows[\s\S]*❯ typed meanwhile/, 'the place kept while typing');
+      await session.send(KEYS.end);
+      await session.shows(/Made it\.[\s\S]*❯ typed meanwhile/, 'the end again');
+      await session.send('\x1b[<64;20;5M\x1b[<64;20;5M');
+      await session.shows(/↓ 6 more rows/, 'the wheel');
+      assert.doesNotMatch(session.screen().join('\n'), /\[<|;20;/, 'nothing of it is typed');
+      await session.send(KEYS.pageDown);
+      await session.send(ctrl('u'));
+      // The panel with the keyboard, then with a click.
+      await session.send(ctrl('b'));
+      await session.shows(/│ ❯ values\.txt/, 'the file chosen');
+      await session.send(KEYS.enter);
+      await session.shows(/^● Changes in this conversation · 1 file[\s\S]*1 \+ export const value1 = 1;/, 'its changes');
+      await session.send(KEYS.esc);
+      await session.shows(/│ Session[\s\S]*Made it\./, 'the conversation again');
+      await session.send(KEYS.esc);
+      const row = session.screen().findIndex(text => /│ {3}values\.txt/.test(text)) + 1;
+      await session.send(`\x1b[<0;110;${row}M\x1b[<0;110;${row}m`);
+      await session.shows(/^● Changes in this conversation/, 'the same by a click');
+      await session.send(KEYS.esc);
+      // A narrower terminal has no room for the panel, and shows the same in full screen.
+      await session.resize({ columns: 90, rows: 24 });
+      await session.shows(/Made it\.[\s\S]*─{89}\nagent ❯/, 'one column');
+      await session.send(ctrl('b'));
+      await session.shows(/^● Overview\nSession[\s\S]*values\.txt +\+200/, 'the overview');
+      await session.send(KEYS.esc);
+      // A menu, then the way out: the conversation is on the terminal's own screen afterwards.
+      await session.type('/mode', KEYS.enter);
+      await session.shows(/\? How should Codico work\?[\s\S]*4\. Auto/, 'a menu in place of the box');
+      await session.send(KEYS.esc);
+      await session.type('/exit', KEYS.enter);
+      assert.equal(await session.exited, 0);
+      const after = session.scrollback().join('\n');
+      assert.match(after, /agent ❯ make the long file[\s\S]*Made it\.[\s\S]*Session saved/);
+      assert.doesNotMatch(after, /│ Session/);
+      assert.match(session.raw(), /\x1b\[\?1000l[\s\S]*\x1b\[\?1049l/, 'the mouse and the screen are given back');
+    }),
+
+    t.test('/layout changes between the layouts and keeps the conversation in both', async t => {
+      const { home, session } = await setUp(t, { columns: 120, rows: 30 });
+      const saved = () => JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8')).layout;
+      await session.until(/has room for tasks and changes beside the conversation: \/layout/, 'the hint, once');
+      await session.type('hello', KEYS.enter);
+      await session.shows(/A short answer\.[\s\S]*Done/, 'an answer');
+      await session.type('/layout', KEYS.enter);
+      await session.shows(/1\. Compact ✓[\s\S]*3\. Advanced/, 'the layouts');
+      await session.send('3');
+      await session.shows(/hello[\s\S]*A short answer\.[\s\S]*Layout: advanced[\s\S]*agent ❯/, 'what was said before');
+      await session.shows(/│ Session/, 'the panel');
+      assert.equal(saved(), 'advanced');
+      await session.type('do three things', KEYS.enter);
+      await session.shows(/Allow this command\?/, 'the approval');
+      await session.shows(/│ Steps +2/, 'the steps');
+      await session.send(KEYS.esc);
+      await session.shows(/Allow this change\?/, 'the next one');
+      await session.send(KEYS.esc);
+      await session.shows(/All three done\./, 'the end of the turn');
+      await session.shows(/✗ Bash\(.*0\.\ds/, 'how each went, and how long it took');
+      await session.type('/layout compact', KEYS.enter);
+      await session.shows(/All three done\.[\s\S]*Layout: compact/, 'the compact layout, with all of it');
+      assert.doesNotMatch(session.screen().join('\n'), /│ Session/);
+      const all = session.scrollback().join('\n');
+      assert.equal(all.match(/A short answer\./g).length, 1, 'nothing twice');
+      assert.equal(saved(), 'compact');
+      if (process.platform === 'win32') { return; }   // a signal ends a program there without a word
+      await session.type('/layout standard', KEYS.enter);
+      await session.shows(/│ Session/, 'the panel');
+      session.kill('SIGTERM');
+      assert.equal(await session.exited, 143);
+      assert.match(session.raw(), /\x1b\[\?1000l\x1b\[\?1049l\x1b\[\?25h[\s\S]*$/, 'ended from outside, it gives the terminal back');
+      assert.match(session.scrollback().join('\n'), /Layout: standard/);
     }),
 
     t.test('a new size draws the screen again, without the old input box', async t => {

@@ -392,6 +392,91 @@ test('the welcome screen and the shortcuts fit from 40 columns up', () => {
   }
 });
 
+test('the transcript as rows of a column: colours stay in their row, and what is new is added to what is there', () => {
+  const p = m.painter(true);
+  const text = `${p.red('one\ntwo')} three four five six\nplain\n\x1b[1;32mgreen and bold\n still\x1b[0m\n10%\r55%\r100%\npart`;
+  const rows = new m.ColumnRows(10, text);
+  assert.deepEqual(rows.view(20).map(m.stripAnsi), ['one', 'two three', 'four five', 'six', 'plain', 'green and', 'bold', ' still', '100%', 'part']);
+  assert.match(rows.view(20)[1], /^\x1b\[31mtwo\x1b\[39m/, 'the red that began a line earlier');
+  assert.match(rows.view(20)[7], /^\x1b\[1;32m still.*\x1b\[0m$/, 'and it ends with the row');
+  // The same whether the text comes at once or letter by letter.
+  const slowly = new m.ColumnRows(10);
+  for (const char of text) { slowly.append(char); }
+  assert.deepEqual(slowly.view(20).map(m.stripAnsi), rows.view(20).map(m.stripAnsi));
+  assert.deepEqual(rows.view(2, 3).map(m.stripAnsi), ['bold', ' still'].length ? rows.view(20).slice(-5, -3).map(m.stripAnsi) : []);
+  rows.append('ial line\n');
+  assert.deepEqual(rows.view(2).map(m.stripAnsi), ['partial', 'line']);
+});
+
+test('the side panel shares its height among the lists, and what is worked on stays in view', () => {
+  const opened = [];
+  const facts = { model: 'a-model', effort: 'high', mode: 'Agent mode', auto: false, folder: '/home/someone/deep/down/project', branch: 'main', context: { used: 24_000, window: 128_000 },
+    tokens: { in: 34_100, out: 2_300 }, costUsd: 0.021, requests: 3, tasks: Array.from({ length: 30 }, (_, i) => ({ status: i < 20 ? 'done' : i === 20 ? 'active' : 'pending', text: `task ${i + 1}` })),
+    changes: Array.from({ length: 12 }, (_, i) => ({ path: `src/components/some/folder/File${i + 1}.tsx`, added: i, removed: 1 })), openChange: file => opened.push(file), queued: ['/status'],
+    steps: [{ title: 'Read(a.txt)', state: 'done', seconds: 0.12, open: () => opened.push('step') }, { title: 'Bash(npm test)', state: 'running', seconds: 75, open: () => {} }], workedSeconds: 133, working: true };
+  const panel = new m.Sidebar(plain, () => m.panelSections(plain, facts));
+  for (const height of [6, 14, 24, 40, 80]) {
+    for (const width of [30, 36, 52]) {
+      const rows = panel.rows(height, width);
+      assert.ok(rows.length <= height, `${rows.length} rows in ${height}`);
+      assert.ok(rows.every(row => m.displayWidth(row) <= width), `at ${width} columns`);
+    }
+  }
+  const text = panel.rows(40, 36).join('\n');
+  assert.match(text, /^Session\n {2}a-model +high\n {2}Agent mode +main\n/);
+  assert.match(text, /context ██░░░░░░░░ 19% +24k of 128k/);
+  assert.match(panel.rows(40, 30).join('\n'), /context ██░░░░░░░░ 19%\n/, 'the numbers go first where room is short');
+  assert.match(text, /34k in · 2\.3k out +\$0\.02/);
+  assert.match(text, /3 requests +worked 2m 13s/);
+  assert.match(text, /Tasks +20 of 30\n[\s\S]*→ task 21[\s\S]*… \d+ more/, 'the task at work is among those shown');
+  assert.match(text, /…\/some\/folder\/File\d+\.tsx/, 'the end of a path');
+  assert.match(panel.rows(80, 36).join('\n'), /Waiting +1\n {2}\/status[\s\S]*Read\(a\.txt\) +0\.1s[\s\S]*Bash\(npm test\) +1m 15s/);
+  // With the keyboard, and with a click.
+  assert.equal(panel.focus(), true);
+  panel.key(undefined, { name: 'down' });
+  assert.match(panel.rows(80, 36).join('\n'), /\n[❯>] …\/some\/folder\/File2\.tsx/, 'the chosen one is marked');
+  panel.key(undefined, { name: 'return' });
+  assert.deepEqual(opened, ['src/components/some/folder/File2.tsx']);
+  const rows = panel.rows(80, 36);
+  assert.equal(panel.click(rows.findIndex(row => /Read\(a\.txt\)/.test(row))), true);
+  assert.equal(panel.click(0), false, 'a title leads nowhere');
+  assert.deepEqual(opened.slice(1), ['step']);
+  assert.equal(panel.key('h', { name: 'h' }), false, 'typing goes on in the box');
+  assert.equal(panel.focused, false);
+  // The same in full screen, where there is no room for a panel.
+  let next;
+  const view = open(m.overview(plain, () => m.panelSections(plain, facts), run => { next = run; }), { columns: 90, rows: 70 });
+  assert.match(view.screen().join('\n'), /Tasks[\s\S]*task 1\n[\s\S]*task 30\n[\s\S]*src\/components\/some\/folder\/File12\.tsx/, 'all of it');
+  view.press('tab', 'return');
+  next();
+  assert.equal(opened.at(-1), 'src/components/some/folder/File1.tsx');
+});
+
+test('clicks and the wheel are read as such, never typed', () => {
+  const input = new EventEmitter();
+  const typed = [];
+  input.on('keypress', text => typed.push(text));
+  const router = new m.KeyRouter(input, { line: '', cursor: 0 }, () => {});
+  const events = [];
+  router.mouse = event => events.push(event);
+  // As Node gives them: the start as one key, then each character.
+  const mouse = text => { input.emit('keypress', undefined, { name: 'undefined', sequence: '\x1b[<' }); for (const char of text) { input.emit('keypress', char, { name: char, sequence: char }); } };
+  mouse('64;20;5M');
+  mouse('65;20;5M');
+  mouse('0;110;7M');
+  mouse('0;110;7m');
+  mouse('2;1;1M');
+  input.emit('keypress', 'a', { name: 'a', sequence: 'a' });
+  assert.deepEqual(events, [{ kind: 'up', x: 20, y: 5 }, { kind: 'down', x: 20, y: 5 }, { kind: 'press', x: 110, y: 7 }]);
+  assert.deepEqual([typed, router.wasKey], [['a'], true]);
+  // A view that is open gets them, not the chat behind it.
+  router.blocked = () => true;
+  const seen = [];
+  router.source.on('mouse', event => seen.push(event.kind));
+  mouse('64;1;1M');
+  assert.deepEqual([seen, events.length], [['up'], 3]);
+});
+
 test('text for the clipboard goes through the system\'s tool, else through the terminal', async () => {
   const run = async (platform, env, works) => {
     const tried = [];

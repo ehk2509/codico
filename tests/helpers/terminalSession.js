@@ -5,10 +5,11 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
+const { Screen } = require('./screen.js');
 
 const CLI = path.join(__dirname, '..', '..', 'packages', 'cli', 'bin', 'codico.js');
 const PRELOAD = path.join(__dirname, 'fakeTerminal.js');
-const KEYS = { enter: '\r', esc: '\x1b', up: '\x1b[A', down: '\x1b[B', end: '\x1b[F', tab: '\t', shiftTab: '\x1b[Z' };
+const KEYS = { enter: '\r', esc: '\x1b', up: '\x1b[A', down: '\x1b[B', end: '\x1b[F', pageUp: '\x1b[5~', pageDown: '\x1b[6~', tab: '\t', shiftTab: '\x1b[Z' };
 const ctrl = letter => String.fromCharCode(letter.charCodeAt(0) - 96);
 const paste = text => `\x1b[200~${text}\x1b[201~`;
 
@@ -97,12 +98,29 @@ function start(t, { url, cwd, home, args, env = {}, columns = 80, rows = 24 }) {
   child.stdout.on('data', chunk => { output += chunk; });
   child.stderr.on('data', chunk => { output += chunk; });
   const exited = new Promise(resolve => child.on('exit', resolve));
+  const terminal = new Screen(columns, rows);
+  let drawn = 0;
+  const draw = () => { terminal.write(output.slice(drawn)); drawn = output.length; return terminal; };
   cleanUp(t, async () => { child.kill('SIGKILL'); await exited; });
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const session = {
     /** Everything shown so far, without colours and cursor movement. */
     text: () => plain(output),
     raw: () => output,
+    /** The rows on the screen now, as a terminal shows them. */
+    screen: () => draw().text(),
+    /** Everything on the terminal's own screen and above it (not what the wide layout or a view shows). */
+    scrollback: () => draw().scrollback(),
+    /** Wait until the screen shows something. */
+    async shows(pattern, what = String(pattern), ms = process.env.CI ? 20_000 : 8_000) {
+      const deadline = Date.now() + ms;
+      for (;;) {
+        const match = pattern.exec(draw().text().join('\n'));
+        if (match) { seen = plain(output).length; await pause(40); return match; }
+        if (Date.now() > deadline) { throw new Error(`The screen does not show ${what}:\n${terminal.text().join('\n')}`); }
+        await pause(25);
+      }
+    },
     /** Send keys as one piece of input (a key, or pasted text). */
     async send(keys) { child.stdin.write(keys); await pause(keys === KEYS.esc ? 150 : 60); },
     /** Type text one key at a time, then a key such as enter. */
@@ -121,8 +139,9 @@ function start(t, { url, cwd, home, args, env = {}, columns = 80, rows = 24 }) {
         await pause(25);
       }
     },
-    resize(size) { child.send(size); return pause(200); },
+    resize(size) { draw().resize(size.columns, size.rows); child.send(size); return pause(200); },
     exited,
+    kill: signal => child.kill(signal),
   };
   return session;
 }

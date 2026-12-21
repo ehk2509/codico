@@ -22,6 +22,9 @@ interface Out {
     columns?: number;
     on?(event: 'resize', listener: () => void): unknown;
     off?(event: 'resize', listener: () => void): unknown;
+    rows?: number;
+    /** Takes the rows of the menu instead of drawing at the cursor (undefined: it is closed). */
+    place?(lines: string[] | undefined): void;
 }
 
 export interface SelectOptions<T> {
@@ -91,7 +94,9 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
     if (!options.choices.length) { return Promise.resolve(undefined); }
     let query = '';
     let shown = options.choices;
-    const visibleRows = (): number => Math.max(1, Math.min(shown.length, options.maxVisible ?? 10));
+    /** As many as asked for, unless the terminal is too low for them with the title, the hints and the preview. */
+    const visibleRows = (): number => Math.max(1, Math.min(shown.length, options.maxVisible ?? 10, (out.rows || 24) - 4 - previewRows));
+    let previewRows = 0;
     let index = options.initial ?? Math.max(0, options.choices.findIndex(c => c.current));
     let top = Math.max(0, Math.min(index - visibleRows() + 1, shown.length - visibleRows()));
     /** The rows on the screen, to draw over them. */
@@ -100,13 +105,15 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
     const p = paint;
     /** Back to the first row of the menu; a terminal made narrower has wrapped rows onto more lines. */
     const erase = (): void => {
-        if (!drawn.length) { return; }
+        if (!drawn.length || out.place) { return; }
         const width = out.columns || 80;
         out.write(`\x1b[${drawn.reduce((sum, row) => sum + Math.max(1, Math.ceil(displayWidth(row) / width)), 0)}A\r\x1b[J`);
     };
 
     const render = (): void => {
         erase();
+        const preview = shown[index] ? options.preview?.(shown[index]) ?? [] : [];
+        previewRows = preview.length;
         const visible = visibleRows();
         if (index < top) { top = index; }
         if (index >= top + visible) { top = index - visible + 1; }
@@ -132,9 +139,10 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
             const fitted = truncate(row, width - displayWidth(c.tag) - 2);
             lines.push(fitted + ' '.repeat(Math.max(2, width - displayWidth(fitted) - displayWidth(c.tag))) + p.gray(c.tag));
         }
-        if (options.preview && shown[index]) { for (const line of options.preview(shown[index])) { lines.push(truncate(line, width)); } }
+        for (const line of preview) { lines.push(truncate(line, width)); }
         const more = shown.length > visible ? `${index + 1}/${shown.length} · ` : '';
         lines.push(truncate(p.gray(`  ${more}${options.footer ?? (many ? '↑↓ to move · space to mark · enter when done · esc to cancel' : '↑↓ to move · enter to choose · esc to cancel')}`), width));
+        if (out.place) { out.place(lines); return; }
         out.write(lines.join('\n') + '\n');
         drawn = lines;
     };
@@ -146,6 +154,7 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
             options.signal?.removeEventListener('abort', onAbort);
             // Collapse the menu to one summary line.
             erase();
+            out.place?.(undefined);
             if (!options.quiet) {
                 const said = chosen ? p.accent(chosen.map(c => c.label).join(', ')) : p.gray('cancelled');
                 const line = truncate(`${p.accent('?')} ${p.bold(options.title)} ${said}`, (out.columns || 80) - 1) + '\n';

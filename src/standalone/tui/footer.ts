@@ -13,8 +13,12 @@
  *
  * When the terminal changes size it re-wraps everything on it, the old footer included. Nothing on it
  * can then be found again, so the screen is drawn anew from a log of what was printed.
+ *
+ * That is the compact layout. In the wide one (fullScreen.ts) the same rows are the bottom of a column on a
+ * screen of its own, next to a side panel; what was printed goes to the terminal when that screen closes.
  */
 import { Paint, displayWidth, truncate } from './ansi';
+import { FullScreen } from './fullScreen';
 import { ScreenLog } from './screenLog';
 
 type Write = (chunk: string | Uint8Array, ...rest: unknown[]) => boolean;
@@ -31,6 +35,17 @@ const FIXED_ROWS = 4;
 const RESIZE_SETTLES_MS = 60;
 const SAVE = '\x1b7';
 const RESTORE = '\x1b8';
+
+/** The terminal for something that draws the whole of it. */
+export interface TerminalScreen {
+    write(text: string): void;
+    readonly columns: number;
+    readonly rows: number;
+    on(event: 'resize', listener: () => void): void;
+    off(event: 'resize', listener: () => void): void;
+    /** Where a menu cannot draw at the cursor: its rows, in place of the input box; undefined: it is closed. */
+    place?(lines: string[] | undefined): void;
+}
 
 /** Where the cursor goes in the input box, and the rows that show the input. */
 export interface InputLayout { rows: string[]; cursorRow: number; cursorColumn: number }
@@ -103,6 +118,14 @@ export class Footer {
     private repaintTimer: NodeJS.Timeout | undefined;
     /** Output kept back while a full-screen view is open. */
     private held: string[] | undefined;
+    /** The wide layout is chosen, its screen, and what was printed since it opened. */
+    private wide = false;
+    private readonly full: FullScreen;
+    private readonly since = new ScreenLog();
+    private menuRows: string[] | undefined;
+    /** A view has drawn over the wide layout, or its screen was left. */
+    private covered = false;
+    private drawTimer: NodeJS.Timeout | undefined;
     private prompt = '❯ ';
     private cursorAt = { row: 1, column: 1 };
     /** What the status line says on the left (mode, keys; `brief`: when room is short) and on the right (model, context…). */
@@ -116,17 +139,74 @@ export class Footer {
     todo: () => string[] = () => [];
     /** Rows above those (at most `rows`): the end of what a running command prints. */
     live: (rows: number, width: number) => string[] = () => [];
+    /** The side panel of the wide layout, at most `rows` rows. */
+    side: (rows: number, width: number) => string[] = () => [];
+    /** The wide layout reads clicks and the wheel (the terminal then selects text with shift held). */
+    mouse: () => boolean = () => true;
 
     constructor(
         private readonly out: NodeJS.WriteStream,
         private readonly err: NodeJS.WriteStream,
         private readonly paint: Paint,
         private readonly input: () => FooterInput,
-    ) { }
+    ) {
+        this.full = new FullScreen(text => this.raw(text), () => ({ columns: this.columns, rows: this.rows }), this.log, paint, () => this.mouse());
+    }
 
     get active(): boolean { return this.attached && this.suspended === 0; }
 
+    /** The wide layout is on the screen. */
+    get isWide(): boolean { return this.wide && this.full.active; }
+
+    /** Change to the wide layout, or back to the compact one. */
+    setWide(wide: boolean): void {
+        if (wide === this.wide) { return; }
+        if (!this.active) { this.wide = wide; return; }
+        this.settleResize();
+        this.unplace();
+        this.wide = wide;
+        this.place();
+    }
+
+    /** The side panel, where the terminal is wide enough for it. */
+    get panelShown(): boolean { return this.isWide && this.full.panelColumns > 0; }
+    get panelWanted(): boolean { return this.full.panel; }
+    set panelWanted(shown: boolean) { this.full.panel = shown; if (this.isWide) { this.full.invalidate(); this.render(); } }
+
+    /** Scroll the transcript of the wide layout (elsewhere the terminal does); false when there is nothing to do. */
+    scroll(to: 'up' | 'down' | 'pageup' | 'pagedown' | 'end', rows = 3): boolean {
+        if (!this.isWide) { return false; }
+        const page = Math.max(1, this.visible - 2);
+        if (to === 'end') { const moved = this.full.scrolledUp > 0; this.full.toEnd(); this.drawWide(); return moved; }
+        const moved = this.full.scroll(to === 'up' ? rows : to === 'down' ? -rows : to === 'pageup' ? page : -page, this.visible);
+        if (moved) { this.drawWide(); }
+        return moved;
+    }
+    /** Rows of the transcript on the screen of the wide layout. */
+    private visible = 10;
+
+    /** The row of the side panel at this place of the screen (both count from 1), or undefined. */
+    panelRow(x: number, y: number): number | undefined { return this.panelShown && x > this.full.width + 2 ? y - 1 : undefined; }
+
     private get rows(): number { return Math.max(FIXED_ROWS + 4, this.out.rows || 24); }
+
+    /** The terminal's own width. In the wide layout, what prints to the streams is told the width of its column. */
+    private get columns(): number { const known = this.widths.get(this.out); return (known ? known.own : this.out.columns) || 80; }
+    private readonly widths = new Map<NodeJS.WriteStream, { own: number | undefined }>();
+    private tellWidth(column: boolean): void {
+        for (const stream of [this.out, this.err]) {
+            const known = this.widths.get(stream);
+            if (column && !known) {
+                const width: { own: number | undefined } = { own: stream.columns };
+                this.widths.set(stream, width);
+                // Text is laid out for one column less than there are.
+                Object.defineProperty(stream, 'columns', { configurable: true, enumerable: true, get: () => this.full.width + 1, set: (value: number) => { width.own = value; } });
+            } else if (!column && known) {
+                this.widths.delete(stream);
+                Object.defineProperty(stream, 'columns', { configurable: true, enumerable: true, writable: true, value: known.own });
+            }
+        }
+    }
 
     attach(): void {
         if (this.attached) { return; }
@@ -166,7 +246,12 @@ export class Footer {
      */
     suspend(hold = false): void {
         if (!this.attached) { return; }
-        if (this.suspended++ === 0) { this.settleResize(); this.unplace(); }
+        if (this.suspended++ === 0) {
+            this.settleResize();
+            if (!this.wide) { this.unplace(); }
+            // A view or a menu is drawn on the wide layout's own screen; another program gets the terminal's.
+            else if (!hold) { this.full.leave(); this.covered = true; }
+        }
         if (hold) { this.held ??= []; }
     }
 
@@ -175,24 +260,51 @@ export class Footer {
         if (--this.suspended > 0) { return; }
         const held = this.held;
         this.held = undefined;
-        this.place();
+        this.menuRows = undefined;
+        if (!this.wide) { this.place(); }
+        else {
+            this.full.enter();
+            if (this.covered) { this.full.invalidate(); }
+            this.covered = false;
+        }
         if (held?.length) { this.above(held.join('')); }
+        if (this.wide) { this.render(); }
     }
 
     /** The terminal itself, for what draws the whole screen while the footer is suspended. */
-    get screen(): { write(text: string): void; columns: number; rows: number; on(event: 'resize', listener: () => void): void; off(event: 'resize', listener: () => void): void } {
-        const out = this.out;
+    get screen(): TerminalScreen {
+        const footer = this;
         return {
-            write: text => this.raw(text),
-            get columns() { return out.columns; },
-            get rows() { return out.rows; },
-            on: (event, listener) => { out.on(event, listener); },
-            off: (event, listener) => { out.off(event, listener); },
+            write: text => { this.covered = true; this.raw(text); },
+            get columns() { return footer.columns; },
+            get rows() { return footer.out.rows; },
+            on: (event, listener) => { this.out.on(event, listener); },
+            off: (event, listener) => { this.out.off(event, listener); },
+        };
+    }
+
+    /** The terminal for menus: at the cursor below the transcript, or in place of the input box in the wide layout. */
+    get menu(): TerminalScreen {
+        if (!this.isWide) { return this.screen; }
+        const footer = this;
+        return {
+            write: () => undefined,
+            get columns() { return footer.full.width + 1; },
+            get rows() { return footer.out.rows; },
+            on: (event, listener) => { this.out.on(event, listener); },
+            off: (event, listener) => { this.out.off(event, listener); },
+            place: lines => { this.menuRows = lines; this.drawWide(); },
         };
     }
 
     /** Text already on the screen that belongs to the transcript (printed before the footer, or by a picker). */
-    remember(text: string): void { this.log.append(text); }
+    remember(text: string): void { this.record(text); }
+
+    private record(text: string): void {
+        if (this.isWide) { this.full.append(text); }
+        if (this.wide) { this.since.append(text); }
+        this.log.append(text);
+    }
 
     /** Print to the transcript, also before the footer is there. */
     print(text: string): void {
@@ -204,7 +316,7 @@ export class Footer {
     gap(): void { if (!this.log.endsBlank) { this.above('\n'); } }
 
     /** Forget what was printed: other programs have written to the screen since (the shell, after Ctrl+Z). */
-    forget(): void { this.log.clear(); }
+    forget(): void { if (!this.wide) { this.log.clear(); } }
 
     setPrompt(prompt: string): void { this.prompt = prompt; this.render(); }
 
@@ -227,6 +339,7 @@ export class Footer {
         this.log.clear();
         clearTimeout(this.repaintTimer);
         this.repaintTimer = undefined;
+        if (this.wide) { this.since.clear(); this.full.reset(); this.full.invalidate(); this.render(); return; }
         this.raw('\x1b[r\x1b[2J\x1b[3J\x1b[H' + SAVE);
         this.placed = false;
         this.height = 0;
@@ -235,9 +348,11 @@ export class Footer {
 
     /** Print text in the scrolling area above the footer (partial lines are fine). */
     above(text: string): void {
+        if (this.held) { this.held.push(text); return; }
         if (!this.active) { this.raw(text); return; }
-        this.log.append(text);
+        this.record(text);
         if (this.repaintTimer) { return; }   // drawn with the rest of the screen in a moment
+        if (this.wide) { this.drawTimer ??= setTimeout(() => this.drawWide(), 16); return; }
         // Back to where output left off, write, remember the new position, return to the input box.
         this.raw('\x1b[?25l' + RESTORE + text + SAVE);
         this.placeCursor();
@@ -245,9 +360,39 @@ export class Footer {
 
     render(): void {
         if (!this.active || !this.placed) { return; }
-        const width = Math.max(20, (this.out.columns || 80) - 1);
-        const p = this.paint;
+        if (this.wide) { this.drawWide(); return; }
         const total = this.rows;
+        const { lines, cursor } = this.compose(Math.max(20, (this.out.columns || 80) - 1), total);
+        this.reserve(lines.length);
+        lines.length = Math.min(lines.length, this.height);
+        const top = total - this.height + 1;
+        let frame = '\x1b[?25l';
+        lines.forEach((text, i) => { frame += `\x1b[${top + i};1H\x1b[2K${text}`; });
+        this.raw(frame);
+        this.cursorAt = { row: top + cursor.row, column: cursor.column + 1 };
+        this.placeCursor();
+    }
+
+    /** The wide layout as it is now: with a menu, or the input box, at the bottom of the left column. */
+    private drawWide(): void {
+        clearTimeout(this.drawTimer);
+        this.drawTimer = undefined;
+        if (!this.isWide || (this.suspended && !this.menuRows)) { return; }
+        const width = this.full.width;
+        if (this.menuRows) {
+            const bottom = [this.paint.gray('─'.repeat(width)), ...this.menuRows];
+            this.visible = Math.max(1, this.rows - bottom.length);
+            this.full.draw({ bottom, side: this.side });
+            return;
+        }
+        const { lines, cursor } = this.compose(width, this.rows);
+        this.visible = Math.max(1, this.rows - lines.length);
+        this.full.draw({ bottom: lines, cursor, side: this.side });
+    }
+
+    /** The pinned rows for this many columns, and where the cursor stands in them. */
+    private compose(width: number, total: number): { lines: string[]; cursor: { row: number; column: number } } {
+        const p = this.paint;
         const { line, cursor } = this.input();
         const maxInput = Math.max(1, Math.min(10, Math.floor((total - FIXED_ROWS) / 3)));
         const layout = layoutInput(line, cursor, this.prompt, width, maxInput, p, this.placeholder(width - displayWidth(this.prompt)));
@@ -255,21 +400,14 @@ export class Footer {
         const panel = this.panel(maxPanel).slice(0, maxPanel).map(row => truncate(row, width));
         const rule = p.gray('─'.repeat(width));
         const bottom = panel.length ? panel : [this.statusLine(width)];
-        // The task list takes what room is left, at most a quarter of the screen.
-        const todo = this.todo().slice(0, Math.max(0, Math.min(8, Math.floor(total / 4) - 1))).map(row => truncate(row, width));
+        // The task list takes what room is left, at most a quarter of the screen. The side panel has it already.
+        const todo = this.panelShown ? [] : this.todo().slice(0, Math.max(0, Math.min(8, Math.floor(total / 4) - 1))).map(row => truncate(row, width));
         // What a running command prints takes the room the rest leaves, and never most of the screen.
         const spare = total - 6 - (todo.length + 3 + layout.rows.length + bottom.length);
         const live = this.live(Math.max(0, Math.min(6, Math.floor(total / 4), spare)), width);
         // In a very short terminal the panel rows go first; the input box always stays.
         const lines = [...live, ...todo, this.activity ? truncate(this.activity, width) : '', rule, ...layout.rows, rule, ...bottom];
-        this.reserve(lines.length);
-        lines.length = Math.min(lines.length, this.height);
-        const top = total - this.height + 1;
-        let frame = '\x1b[?25l';
-        lines.forEach((text, i) => { frame += `\x1b[${top + i};1H\x1b[2K${text}`; });
-        this.raw(frame);
-        this.cursorAt = { row: top + live.length + todo.length + 2 + layout.cursorRow, column: layout.cursorColumn + 1 };
-        this.placeCursor();
+        return { lines, cursor: { row: live.length + todo.length + 2 + layout.cursorRow, column: layout.cursorColumn } };
     }
 
     /** Left status, then the right one aligned to the edge when both fit. */
@@ -313,6 +451,14 @@ export class Footer {
 
     /** Reserve the bottom rows (scrolling the content up if needed), set the scroll region and draw. */
     private place(): void {
+        if (this.wide) {
+            this.since.clear();
+            this.tellWidth(true);
+            this.full.enter();
+            this.placed = true;
+            this.render();
+            return;
+        }
         const start = FIXED_ROWS + 1;
         // Newlines then back up: makes room under the output cursor without losing anything.
         this.raw('\n'.repeat(start) + `\x1b[${start}A` + SAVE);
@@ -326,6 +472,14 @@ export class Footer {
     /** Clear the footer rows, drop the scroll region and leave the cursor where output left off. */
     private unplace(): void {
         if (!this.placed) { return; }
+        if (this.wide) {
+            // Back to the terminal's own screen, where what was said meanwhile now goes.
+            this.full.leave();
+            this.tellWidth(false);
+            this.placed = false;
+            this.raw(this.since.all);
+            return;
+        }
         const total = this.rows;
         let frame = '';
         for (let row = total - this.height + 1; row <= total; row++) { frame += `\x1b[${row};1H\x1b[2K`; }
@@ -337,10 +491,17 @@ export class Footer {
     private raw(text: string): void { (this.originalOut ?? this.out.write.bind(this.out))(text); }
 
     private readonly onResize = (): void => {
-        if (!this.active) { return; }
+        if (!this.active) {
+            this.covered = true;
+            // A menu in the wide layout is part of the frame.
+            if (this.menuRows) { this.full.invalidate(); this.drawWide(); }
+            return;
+        }
         // Nothing is drawn at the old positions any more.
-        this.placed = false;
-        this.height = 0;
+        if (!this.wide) {
+            this.placed = false;
+            this.height = 0;
+        }
         clearTimeout(this.repaintTimer);
         this.repaintTimer = setTimeout(() => this.repaint(), RESIZE_SETTLES_MS);
     };
@@ -352,6 +513,7 @@ export class Footer {
     private repaint(): void {
         clearTimeout(this.repaintTimer);
         this.repaintTimer = undefined;
+        if (this.wide) { this.full.invalidate(); this.render(); return; }
         const total = this.rows;
         const height = FIXED_ROWS + 1;
         const area = total - height;

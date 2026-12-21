@@ -101,6 +101,7 @@ test('suggestions: commands at the start of the line, @agents and @files at the 
   const commands = m.suggest('/mo', 3, sources);
   assert.equal(commands.kind, 'command');
   assert.deepEqual(commands.items.map(i => i.label), ['/model', '/mode']);
+  assert.deepEqual(m.suggest('/mode', 5, sources).items.map(i => i.label), ['/mode', '/model'], 'what is typed in full comes first');
   assert.deepEqual(m.suggest('/re', 3, sources).items.map(i => i.label), ['/review', '/resume']);
   const plan = m.suggest('/pl', 3, sources);
   assert.deepEqual(m.applySuggestion('/pl', plan.items[0], plan), { line: '/plan ', cursor: 6 }, 'a command that needs a task leaves room for it');

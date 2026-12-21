@@ -4,7 +4,7 @@
  * comes from a PagerContent: the conversation, the changes, or plain text.
  */
 import { Paint, SYMBOLS, cutColumns, displayWidth, sanitize, stripAnsi, truncate, wrapStyled } from './ansi';
-import type { Key } from './keys';
+import type { Key, MouseEvent } from './keys';
 
 export interface PagerRow {
     /** Styled text that fits the width. */
@@ -33,7 +33,9 @@ export interface PagerContent {
 
 export interface KeyInput {
     on(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
+    on(event: 'mouse', listener: (event: MouseEvent) => void): unknown;
     off(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
+    off(event: 'mouse', listener: (event: MouseEvent) => void): unknown;
 }
 export interface PagerScreen {
     write(text: string): unknown;
@@ -51,6 +53,8 @@ export interface PagerOptions {
     end?: boolean;
     /** Start with this search, or with an empty one to type. */
     query?: string;
+    /** The screen is one of its own already: it is not left when the view closes. */
+    nested?: boolean;
 }
 
 /** The text with every place that matches marked: in reverse on the row the search is at, underlined on the others. */
@@ -133,9 +137,10 @@ export function page(input: KeyInput, out: PagerScreen, paint: Paint, content: P
         const close = (): void => {
             clearInterval(follow);
             input.off('keypress', onKey);
+            input.off('mouse', onMouse);
             out.off?.('resize', onResize);
             options.signal?.removeEventListener('abort', close);
-            out.write('\x1b[?1049l\x1b[?25h');
+            out.write((options.nested ? '' : '\x1b[?1049l') + '\x1b[?25h');
             resolve();
         };
         const onResize = (): void => {
@@ -153,6 +158,15 @@ export function page(input: KeyInput, out: PagerScreen, paint: Paint, content: P
             // From where the person is, else from the start.
             const next = found.find(row => row >= top) ?? found[0];
             if (next !== undefined) { goTo(next); } else { draw(); }
+        };
+        const onMouse = (event: MouseEvent): void => {
+            if (event.kind !== 'press') { scroll(top + (event.kind === 'up' ? -3 : 3)); return; }
+            const row = rows[top + event.y - 2];
+            // A click on a step or a file is Tab and Enter in one.
+            if (row?.item === undefined) { return; }
+            selected = row.item;
+            layout();
+            onKey(undefined, { name: 'return' });
         };
         const onKey = (text: string | undefined, raw: Key | undefined): void => {
             const key = raw ?? {};
@@ -218,9 +232,10 @@ export function page(input: KeyInput, out: PagerScreen, paint: Paint, content: P
         layout();
         if (options.end) { top = rows.length; }
         if (selected !== undefined) { top = Math.max(0, rows.findIndex(row => row.item === selected) - 1); }
-        out.write('\x1b[?1049h\x1b[2J');
+        out.write((options.nested ? '' : '\x1b[?1049h') + '\x1b[2J');
         if (query && !typing) { search(); } else { draw(); }
         input.on('keypress', onKey);
+        input.on('mouse', onMouse);
         out.on?.('resize', onResize);
         options.signal?.addEventListener('abort', close, { once: true });
     });

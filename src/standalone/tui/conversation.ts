@@ -12,7 +12,8 @@ export type Block =
     /** `place`: how many messages the model's history had before it (the request /rewind goes back to). */
     | { kind: 'you'; text: string; place?: number }
     | { kind: 'codico'; text: string }
-    | { kind: 'step'; title: string; summary: string; output: string; diff: boolean; failed: boolean; running?: boolean };
+    /** `at` and `seconds`: when it started, and how long it took. */
+    | { kind: 'step'; title: string; summary: string; output: string; diff: boolean; failed: boolean; running?: boolean; at?: number; seconds?: number };
 
 const MAX_BLOCKS = 3000;
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
