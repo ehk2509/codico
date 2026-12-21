@@ -24,8 +24,9 @@ Local or cloud. You approve every change, and you can undo it.</p>
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/.github/assets/codico-terminal.png" width="820" alt="An example session: asked to fix a leap year bug, Codico reads the file, shows the change as a diff to approve, runs the tests, and explains the fix" />
+  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/.github/assets/codico-terminal.png" width="820" alt="Codico fixing a leap year bug: it plans three tasks, reads the file, shows the change as a diff to approve, runs the tests after approval and explains the fix, with the model's context, the tasks and the changed file in a panel beside the conversation" />
 </p>
+<p align="center"><sub>The Standard layout, with tasks and changes beside the conversation. <code>/layout</code> switches; Compact is the default.</sub></p>
 
 ## Quick start
 
