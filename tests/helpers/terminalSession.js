@@ -25,7 +25,13 @@ function cleanUp(t, step) {
 
 function tempDir(t, prefix) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  cleanUp(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  cleanUp(t, async () => {
+    // On Windows a git process the CLI had started can keep the folder in use for a moment longer.
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); return; }
+      catch { await new Promise(resolve => setTimeout(resolve, 250)); }
+    }
+  });
   return dir;
 }
 
