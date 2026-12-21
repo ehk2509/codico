@@ -4,11 +4,13 @@
  *   codico mcp add <name> -- <command> [args…] [--env KEY=VALUE]…     a local server (stdio)
  *   codico mcp add <name> <https://url> [--header "Name: value"]…      a remote server (streamable HTTP)
  *   codico mcp remove <name>
- * Servers still start only with --allow-mcp, and each start and tool call asks first.
+ *   codico mcp login <name> / logout <name>                             sign in to a remote server (OAuth)
+ * Servers still start only with --allow-mcp (or from /mcp in the chat), and each start and tool call asks first.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { CommandContext } from './context';
+import { forgetToken, openInBrowser, probeChallenge, signIn, storedToken } from '../mcpAuth';
 
 type ServerEntry = { command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string> };
 
@@ -52,13 +54,30 @@ export async function mcpCommand(args: string[], ctx: CommandContext): Promise<n
         if (ctx.json) { out.write(JSON.stringify(Object.fromEntries(servers), null, 2) + '\n'); return 0; }
         if (!servers.length) { out.write(p.gray(`No MCP servers in ${path.basename(file)}. Add one with: codico mcp add <name> -- <command>`) + '\n'); return 0; }
         for (const [serverName, entry] of servers) {
-            out.write(`${p.bold(serverName.padEnd(16))} ${entry.url ? p.cyan(entry.url) + p.gray(' (http)') : [entry.command, ...(entry.args ?? [])].join(' ')}\n`);
+            const signedIn = entry.url && storedToken(entry.url) ? p.green(' · signed in') : '';
+            out.write(`${p.bold(serverName.padEnd(16))} ${entry.url ? p.cyan(entry.url) + p.gray(' (http)') + signedIn : [entry.command, ...(entry.args ?? [])].join(' ')}\n`);
         }
-        out.write(p.gray(`\n${file} · servers start with --allow-mcp`) + '\n');
+        out.write(p.gray(`\n${file} · servers start with --allow-mcp, or from /mcp in the chat`) + '\n');
         return 0;
     }
     if (!name || !/^[\w.-]{1,64}$/.test(name)) { throw new Error(`codico mcp ${action} needs a server name (letters, digits, . _ -)`); }
     const config = readConfig(file);
+    if (action === 'login' || action === 'logout') {
+        const url = config.mcpServers[name]?.url;
+        if (!url) { throw new Error(`${name} is not a remote (http) MCP server in ${path.basename(file)}`); }
+        if (action === 'logout') {
+            out.write(forgetToken(url) ? `${p.green('✓')} Signed out of ${name}\n` : p.gray(`Not signed in to ${name}.`) + '\n');
+            return 0;
+        }
+        const challenge = await probeChallenge(url);
+        if (challenge === undefined) { out.write(p.gray(`${name} answered without asking for a sign-in: nothing to do.`) + '\n'); return 0; }
+        await signIn(url, challenge, {
+            open: openInBrowser,
+            onUrl: link => out.write(`Opening the sign-in page in your browser. If it does not open, visit:\n  ${link}\n`),
+        });
+        out.write(`${p.green('✓')} Signed in to ${name}\n`);
+        return 0;
+    }
     if (action === 'remove') {
         if (!config.mcpServers[name]) { throw new Error(`No MCP server named ${name} in ${path.basename(file)}`); }
         delete config.mcpServers[name];
@@ -87,5 +106,5 @@ export async function mcpCommand(args: string[], ctx: CommandContext): Promise<n
         out.write(`${p.green('✓')} ${replaced ? 'Updated' : 'Added'} ${name} in ${path.basename(file)}. Start Codico with --allow-mcp to use it.\n`);
         return 0;
     }
-    throw new Error(`Unknown mcp action "${action}" (list, add, remove)`);
+    throw new Error(`Unknown mcp action "${action}" (list, add, remove, login, logout)`);
 }

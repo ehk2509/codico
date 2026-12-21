@@ -1,6 +1,17 @@
 /** Renders standalone agent events as a modern terminal transcript. */
 import type { FileDiff, StandaloneEvent } from '../agent';
-import { Paint, SYMBOLS, sanitize, truncate, terminalWidth } from './ansi';
+import { Paint, SYMBOLS, hyperlink, sanitize, truncate, terminalWidth } from './ansi';
+
+/** Tools whose argument is a path in the workspace (shown as a link to the file). */
+const PATH_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'list_directory']);
+
+/** A task list in one line: how far it is, and what is being done (or comes next). */
+export function todoSummary(items: { status: string; text: string }[]): string {
+    const done = items.filter(i => i.status === 'done').length;
+    const now = items.find(i => i.status === 'active') ?? items.find(i => i.status === 'pending');
+    const failed = items.filter(i => i.status === 'failed').length;
+    return `${done}/${items.length} done${failed ? ` · ${failed} failed` : ''}${now ? ` · ${now.status === 'active' ? 'now' : 'next'}: ${now.text.replace(/\s+/g, ' ').trim()}` : ''}`;
+}
 
 /** Spinner labels for the agent's own steps, sent as thinking events. */
 const STATUS_LABELS: Record<string, string> = {
@@ -185,6 +196,11 @@ export class TranscriptRenderer {
     private verification?: 'passed' | 'failed' | 'unverified';
     /** The next file change was just shown on an approval card: its result line skips the diff. */
     diffShown = false;
+    /** The task list is pinned above the input box: the transcript shows it in full once, then one line per update. */
+    compactTodos = false;
+    private todoShown = false;
+    /** A link for a workspace path (clickable in terminals that support links), or undefined for plain text. */
+    link: ((file: string) => string | undefined) | undefined;
     turn: TurnStats = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
     readonly totals = { promptTokens: 0, completionTokens: 0, turns: 0 };
 
@@ -220,6 +236,7 @@ export class TranscriptRenderer {
 
     beginTurn(): void {
         this.verification = undefined;
+        this.todoShown = false;
         this.turn = { tools: 0, failed: 0, promptTokens: 0, completionTokens: 0, started: Date.now() };
         this.streamed = false;
         this.spinner.detail = '';
@@ -283,6 +300,16 @@ export class TranscriptRenderer {
                 if (active) { this.spinner.start('Thinking'); }
                 break;
             }
+            case 'rule': {
+                // A rule for some files now applies: say which, and the file that brought it in.
+                const active = this.spinner.active;
+                this.spinner.stop();
+                this.closeStream();
+                const file = event.argument ? sanitize(event.argument) : '';
+                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray('Rule applied: ')}${sanitize(event.text ?? '')}${file ? p.gray(` (for ${file})`) : ''}\n`);
+                if (active) { this.spinner.start('Thinking'); }
+                break;
+            }
             case 'delta': {
                 if (!event.text) { break; }
                 this.thought = '';
@@ -313,13 +340,22 @@ export class TranscriptRenderer {
                 this.lastStarted = event.callId;
                 const label = p.bold(toolLabel(event.tool ?? 'tool'));
                 const width = terminalWidth(this.err);
-                this.err.write(`${p.accent(SYMBOLS.dot)} ${label}${arg ? p.gray('(') + truncate(arg, width - 20) + p.gray(')') : ''}\n`);
+                const shownArg = truncate(arg, width - 20);
+                const linked = arg && PATH_TOOLS.has(event.tool ?? '') ? hyperlink(shownArg, this.link?.(arg)) : shownArg;
+                this.err.write(`${p.accent(SYMBOLS.dot)} ${label}${arg ? p.gray('(') + linked + p.gray(')') : ''}\n`);
                 this.spinner.start(event.tool === 'run_terminal' ? 'Running' : event.tool === 'delegate' ? 'Delegating' : 'Working');
                 break;
             }
             case 'toolResult': {
                 this.spinner.stop();
                 if (event.items) {
+                    // Pinned above the input box: after the first full list, one line per update.
+                    if (this.compactTodos && this.todoShown) {
+                        this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray(truncate(sanitize(todoSummary(event.items)), terminalWidth(this.err) - 8))}\n`);
+                        this.spinner.start('Thinking');
+                        break;
+                    }
+                    this.todoShown = true;
                     const markers = { active: '→', done: '✓', pending: '○', failed: '✗' };
                     for (const item of event.items) {
                         const color = item.status === 'active' ? p.accent : item.status === 'failed' ? p.red : item.status === 'done' ? p.green : p.gray;
@@ -363,9 +399,10 @@ export class TranscriptRenderer {
         const p = this.paint;
         const width = terminalWidth(this.err);
         const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
-        const summary = diff.created ? `Created ${file} ${p.gray('·')} ${p.green(plural(diff.added, 'line'))}`
-            : !diff.added && !diff.removed ? `No changes to ${file}`
-            : `Updated ${file} ${p.gray('·')} ${p.green('+' + diff.added)} ${p.red('−' + diff.removed)}`;
+        const name = hyperlink(file, this.link?.(file));
+        const summary = diff.created ? `Created ${name} ${p.gray('·')} ${p.green(plural(diff.added, 'line'))}`
+            : !diff.added && !diff.removed ? `No changes to ${name}`
+            : `Updated ${name} ${p.gray('·')} ${p.green('+' + diff.added)} ${p.red('−' + diff.removed)}`;
         this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray(summary)}\n`);
         // The approval card has just shown this diff in full.
         if (this.diffShown) { this.diffShown = false; return; }

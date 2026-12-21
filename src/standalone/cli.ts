@@ -6,8 +6,13 @@ import * as readline from 'node:readline/promises';
 import { emitKeypressEvents } from 'node:readline';
 import { spawn, spawnSync, ChildProcess } from 'node:child_process';
 import { stdin, stdout, stderr } from 'node:process';
+import { pathToFileURL } from 'node:url';
 import { StandaloneAgent, StandaloneEvent } from './agent';
-import type { CliPermission } from './nodeWorkspace';
+import type { CliPermission, ReviewAnswer, ReviewRequest } from './nodeWorkspace';
+import { APPROVAL_KINDS, ApprovalKind, allowedBy, approvalKind, isApprovalKind } from './permissions';
+import { showNotification } from './notify';
+import { openInBrowser, storedToken, forgetToken } from './mcpAuth';
+import { readableTurns } from './commands/history';
 import type { ChatMessage } from '../openRouterClient';
 import { getNativeToolDefinitions } from '../nativeTools';
 import { SessionStore, SavedSession } from './sessions';
@@ -16,7 +21,7 @@ import { StdioMcp, loadMcpConfig } from './mcp';
 import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
-import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode } from './config';
+import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
 import { CUSTOM_MODEL, friendlyError, modelChoices, modelProblem } from './models';
 import { select, SelectOptions } from './tui/select';
 import { Footer } from './tui/footer';
@@ -36,8 +41,8 @@ import { suggest, applySuggestion, Suggestions, SuggestionSources } from './tui/
 import { isUserRequest, userRequestText } from '../historyCompaction';
 import { MAX_STEER_CHARS } from '../steering';
 import { cliVersion, formatDoctor, runDoctor } from './doctor';
-import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, terminalWidth, truncate } from './tui/ansi';
-import { TranscriptRenderer, colorDiff, formatTokens } from './tui/renderer';
+import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, terminalWidth, truncate, hyperlink } from './tui/ansi';
+import { TranscriptRenderer, colorDiff, formatTokens, todoSummary } from './tui/renderer';
 import { MutableOutput, FileIndex, appendHistory, attachMentions, loadHistory } from './tui/input';
 
 export const HELP = [
@@ -57,9 +62,10 @@ export const HELP = [
 '  codico jobs [list|show|stop] [id] Background jobs',
 '  codico schedule [list|add|remove|run]',
 '                                    Run tasks on a schedule (cron); codico schedule run is the scheduler',
-'  codico history [list|show|export|rename|delete] [id]',
+'  codico history [list|show|export|rename|star|search|delete] [id]',
 '                                    Saved conversations of this folder (export as HTML or Markdown)',
-'  codico mcp [list|add|remove]      MCP servers of this project (local commands or http URLs)',
+'  codico mcp [list|add|remove|login|logout]',
+'                                    MCP servers of this project (local commands or http URLs)',
 '  codico auth [list|set|remove]     Save provider API keys (~/.codico/credentials.json)',
 '  codico local [list|pull|rm|use]   Models on this computer (Ollama)',
 '  codico skill [list|add|remove]    Install skills from a git repository (owner/repo)',
@@ -70,6 +76,7 @@ export const HELP = [
 '  --cwd <directory>                 Workspace (default: current directory)',
 '  --model <id>                      ollama/model, direct:provider/model, OpenRouter,',
 '                                    claude-code/opus or chatgpt/model',
+'  --plan-model <id>                 Model that writes plans (Plan mode, /plan)',
 '  --ollama-url <url>                Local OpenAI-compatible endpoint',
 '  --allow-edits                     Ask before writing files',
 '  --allow-commands                  Ask before shell commands and diagnostics',
@@ -108,10 +115,10 @@ export const HELP = [
 '  ctrl+c                            Interrupt the agent; twice at the prompt to quit',
 '',
 'Chat commands:',
-'  /help /status /model [id] /mode [ask|plan|agent|auto] /cost /diff /compact /init',
-'  /undo /redo /checkpoints',
+'  /help /status /model [id|plan <id>] /mode [ask|plan|agent|auto] /cost /compact /init',
+'  /diff [last|git|--editor] /undo /redo /rewind /permissions /rules /newrule',
 '  /sessions /resume [id|last] /new /clear /skills /mcp /verbose',
-'  /plan <task> /review <task> /exit',
+'  /plan <task> /plan run [file] /review <task> /exit',
 '',
 'Project instructions: AGENTS.md, .codico/instructions.md and .codico/agents|skills.',
 'MCP startup and calls require approval, independent of file/shell permissions.',
@@ -131,6 +138,9 @@ export interface CliOptions {
     cwd:string;
     model:string;
     modelExplicit:boolean;
+    /** The model that writes plans (Plan mode and /plan); the main model does the rest. */
+    planModel?:string;
+    planModelExplicit:boolean;
     permissions:CliPermission;
     /** --allow-edits or --allow-commands was given. */
     permissionsExplicit:boolean;
@@ -188,7 +198,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
     if(['agent','chat','run','doctor','config',...SUBCOMMANDS].includes(first)){args.shift();}
     const opts:CliOptions={
         mode,prompt:'',cwd:process.cwd(),model:process.env.CODICO_MODEL||DEFAULT_MODEL,
-        modelExplicit:!!process.env.CODICO_MODEL,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,effort:'medium',effortExplicit:false,
+        modelExplicit:!!process.env.CODICO_MODEL,planModelExplicit:false,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,effort:'medium',effortExplicit:false,
         ollamaUrl:'http://localhost:11434',ollamaUrlExplicit:false,
         json:false,help:false,noSession:false,allowMcp:false,allowBrowser:false,allowWeb:false,browserLocal:false,
         verbose:false,args:[],compaction:'auto',allowHooks:false,worktree:false,background:false,noStdin:false,
@@ -219,6 +229,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
             case '-v':case '--version':opts.mode='version';break;
             case '--cwd':opts.cwd=path.resolve(value());break;
             case '--model':opts.model=value();opts.modelExplicit=true;break;
+            case '--plan-model':opts.planModel=value();opts.planModelExplicit=true;break;
             case '--ollama-url':opts.ollamaUrl=value();opts.ollamaUrlExplicit=true;break;
             case '--max-steps':{
                 const n=Number(value());
@@ -317,23 +328,76 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/mode',description:'Switch mode: Ask, Plan, Agent or Auto'},
     {name:'/plan',description:'Plan a task (read-only), then approve it to carry it out',arg:'What should be planned?'},
     {name:'/review',description:'Review code for bugs and risks',arg:'What should be reviewed?'},
-    {name:'/diff',description:'Show changes not yet committed (git)'},
+    {name:'/diff',description:'Review what changed in this session (last: the last request, git: uncommitted)'},
     {name:'/init',description:'Write an AGENTS.md that explains this project to agents'},
     {name:'/new',description:'Start a new conversation'},
     {name:'/resume',description:'Go back to an earlier conversation'},
     {name:'/undo',description:'Put files back as they were before the last request'},
     {name:'/redo',description:'Take back the last /undo'},
-    {name:'/checkpoints',description:'Go back to any earlier point of this session'},
+    {name:'/rewind',description:'Go back to before an earlier request: files, conversation or both (esc esc)'},
+    {name:'/permissions',description:'Choose what Codico may do without asking'},
+    {name:'/rules',description:'See the instruction and rule files, turn them on or off'},
+    {name:'/newrule',description:'Turn a correction or a preference into a rule file'},
     {name:'/compact',description:'Summarise this conversation to free up context'},
     {name:'/status',description:'Show model, mode, session and token use'},
     {name:'/cost',description:'Show tokens used in this session'},
     {name:'/skills',description:'List this project\'s agents and skills'},
-    {name:'/mcp',description:'List connected MCP tools'},
+    {name:'/mcp',description:'MCP servers: status, tools, log, restart, sign in, on or off'},
     {name:'/verbose',description:'Show or hide full tool output'},
     {name:'/help',description:'Show help'},
     {name:'/exit',description:'Quit Codico'},
 ];
-const CHAT_COMMANDS=[...COMMAND_INFO.map(c=>c.name),'/sessions','/clear','/quit'];
+/** Names that run a command of the list under another name. */
+const COMMAND_ALIASES:Record<string,string>={'/checkpoints':'/rewind','/quit':'/exit','/clear':'/new'};
+
+/** A request as the /rewind list names it: what was typed, or what Codico's own prompt was for. */
+export function requestLabel(prompt:string,typed?:string):string{
+    const own:[RegExp,string][]=[
+        [/^The user approved the plan/,'Carry out the plan'],[/^Continue the task from where/,'Keep going'],
+        [/^Revise the plan with this feedback/,'Revise the plan'],[/^You are a task planner/,'Plan'],
+        [/^You are performing a thorough code review/,'Review'],[/^Analyze this repository and create/,'Write AGENTS.md (/init)'],
+        [/^Carry out this plan \(saved in/,'Carry out a saved plan'],
+    ];
+    // eslint-disable-next-line no-control-regex
+    const text=(typed??own.find(([pattern])=>pattern.test(prompt.trimStart()))?.[1]??prompt).replace(/\s+/g,' ').replace(/[\x00-\x1f\x7f]/g,'').trim();
+    return text.length>100?text.slice(0,99)+'…':text;
+}
+
+/** The program on PATH (with Windows' .cmd and .exe), or undefined. */
+function onPath(name:string):string|undefined{
+    const names=process.platform==='win32'?[name+'.cmd',name+'.exe',name]:[name];
+    for(const dir of (process.env.PATH??'').split(path.delimiter)){
+        if(!dir){continue;}
+        for(const candidate of names){
+            const file=path.join(dir,candidate);
+            try{if(fs.statSync(file).isFile()){return file;}}catch{/* not here */}
+        }
+    }
+    return undefined;
+}
+
+/** Where a workspace path links to: VS Code (vscode://file/…) or the file itself (file://…). */
+export function fileLink(cwd:string,file:string,kind:'vscode'|'file'):string|undefined{
+    if(!file||/[\x00-\x1f]/.test(file)){return undefined;}
+    const absolute=path.resolve(cwd,file);
+    const inside=path.relative(cwd,absolute);
+    if(inside.startsWith('..')||path.isAbsolute(inside)){return undefined;}
+    return kind==='vscode'?'vscode://file/'+encodeURI(absolute.replace(/\\/g,'/')).replace(/#/g,'%23').replace(/\?/g,'%3F'):pathToFileURL(absolute).href;
+}
+
+const NEWRULE_SYSTEM='You write short rule files for a coding agent. You never call tools. You answer with the file only.';
+const newRulePrompt=(request:string,conversation:string):string=>`Write a rule file for this project from the request below and the conversation.
+A rule is a short instruction the coding agent follows in later conversations: say what to do (or never do) and why, in a few lines of markdown, with no preamble.
+If the rule only concerns some files, start the file with front matter giving their globs:
+---
+paths: ["src/api/**", "*.sql"]
+---
+The first line of your answer must be: name: <short-kebab-case-file-name>
+
+Request: ${request}
+
+Conversation (most recent last):
+${conversation||'(none yet)'}`;
 
 function chatHelp(p:Paint):string{
     const width=Math.max(...COMMAND_INFO.map(c=>c.name.length))+2;
@@ -348,11 +412,16 @@ function chatHelp(p:Paint):string{
         `  ${p.accent('!command'.padEnd(12))}run a command yourself; Codico sees the output`,
         `  ${p.accent('ctrl+j'.padEnd(12))}new line in the message (also \\ then enter); pasted text stays one message`,
         `  ${p.accent('?'.padEnd(12))}shortcuts, in the empty box`,
+        `  ${p.accent('esc esc'.padEnd(12))}go back to before an earlier request (/rewind), in the empty box`,
         '',
         p.bold('While Codico works'),
         `  ${p.accent('enter'.padEnd(12))}send a message: Codico reads it at its next step`,
         `  ${p.accent('esc'.padEnd(12))}stop it (ctrl+c too, once the box is empty)`,
         `  ${p.accent('ctrl+o'.padEnd(12))}full tool output on or off`,
+        `  ${p.accent('ctrl+t'.padEnd(12))}Codico's task list: one line or in full`,
+        '',
+        p.bold('Approving a change or a command'),
+        `  ${p.accent('enter'.padEnd(12))}approve · ${p.accent('esc')} deny · ${p.accent('tab')} deny and say why · ${p.accent('e')} edit it first · ${p.accent('a')} stop asking for that kind`,
         '',
         p.bold('Anywhere'),
         `  ${p.accent('shift+tab'.padEnd(12))}switch mode: Ask → Plan → Agent → Auto`,
@@ -519,6 +588,7 @@ export async function main(argv:string[]):Promise<number> {
     const {config,warning}=loadUserConfig();
     if(warning){stderr.write(pe.yellow('codico: '+warning)+'\n');}
     if(!opts.modelExplicit&&config.model){opts.model=config.model;}
+    if(!opts.planModelExplicit&&config.planModel){opts.planModel=config.planModel;}
     if(!opts.ollamaUrlExplicit&&config.ollamaUrl){opts.ollamaUrl=config.ollamaUrl;}
     if(!opts.maxStepsExplicit&&config.maxSteps){opts.maxSteps=config.maxSteps;}
     if(!opts.effortExplicit&&config.effort){opts.effort=config.effort;}
@@ -593,7 +663,14 @@ export async function main(argv:string[]):Promise<number> {
     const editable=terminal as unknown as EditableLine;
     const keys=interactive&&stdin.isTTY?new KeyRouter(stdin,editable,()=>footer.render()):undefined;
     const renderer=new TranscriptRenderer(stdout,stderr,pe,toolNames,opts.verbose);
-    const sessionAllow=new Set<'write'|'command'>();
+    // File paths in the transcript open the file when clicked (codico config set links vscode|file|off).
+    const legacyConsole=process.platform==='win32'&&!process.env.WT_SESSION&&!process.env.TERM_PROGRAM;
+    if(interactive&&stdout.isTTY&&pe.enabled&&!legacyConsole&&config.links!=='off'){
+        const kind=config.links??(process.env.TERM_PROGRAM==='vscode'||onPath('code')?'vscode':'file');
+        renderer.link=file=>fileLink(opts.cwd,file,kind);
+    }
+    /** Kinds of action approved without asking: saved for the folder (/permissions), or "a" on an approval. */
+    const approvals=new Set<ApprovalKind>((workspaceSettings(opts.cwd).approvals??[]).filter(isApprovalKind));
     let running:AbortController|undefined;
     /** Prompt size of the last model request, for the context-use figure in the status line. */
     let lastPromptTokens=0;
@@ -614,48 +691,112 @@ export async function main(argv:string[]):Promise<number> {
         if(!interactive||!stdout.isTTY||!supportsProgress){return;}
         footer.control(`\x1b]9;4;${{off:0,busy:3,error:2,waiting:4}[state]};0\x07`);
     };
-    /** The terminal bell, when the user asked for it (codico config set notify true). */
+    /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
     const notifyEnabled=!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
     const releaseTerminal=():void=>{
         if(interactive&&stdout.isTTY){footer.control('\x1b[?2004l');terminalProgress('off');}
         footer.detach();
     };
-    const notify=():void=>{if(interactive&&stdout.isTTY&&notifyEnabled){footer.control('\x07');}};
+    const notify=(title:string,body:string):void=>{
+        if(!interactive||!stdout.isTTY||!notifyEnabled){return;}
+        footer.control('\x07');
+        showNotification(title,body,sequence=>footer.control(sequence));
+    };
 
-    const approve=async(kind:'write'|'command',description:string,always=false):Promise<boolean>=>{
-        if(!always&&(opts.yes||opts.auto||sessionAllow.has(kind))){return true;}
-        if(!stdin.isTTY){return false;}
+    /** A line typed in the box for an approval (a reason, an edited command); Esc gives undefined. */
+    let lineReader:((text:string|undefined)=>void)|undefined;
+    /** What the status line says while the box takes such a line, or while an approval card waits. */
+    let lineHint='';
+    let approvalHint='';
+    const readLine=(label:string,hint:string,prefill=''):Promise<string|undefined>=>new Promise(resolve=>{
+        // Whatever was being typed waits, and comes back afterwards.
+        const draft={line:terminal.line,cursor:terminal.cursor};
+        editable.line=prefill;editable.cursor=prefill.length;
+        lineHint=hint;
+        footer.setPrompt(label);
+        // Stopping Codico (esc, ctrl+c) also ends the question.
+        const signal=running?.signal;
+        const onAbort=():void=>lineReader?.(undefined);
+        lineReader=text=>{
+            lineReader=undefined;lineHint='';
+            signal?.removeEventListener('abort',onAbort);
+            editable.line=draft.line;editable.cursor=draft.cursor;
+            footer.setPrompt(currentPrompt());
+            footer.render();
+            resolve(text);
+        };
+        if(signal?.aborted){lineReader(undefined);return;}
+        signal?.addEventListener('abort',onAbort,{once:true});
+        footer.render();
+    });
+    /** The prompt label of the box (set once the chat starts). */
+    let currentPrompt=():string=>p.accent(SYMBOLS.prompt)+' ';
+
+    /** Open the proposed file in an editor; the saved text is the person's version. */
+    const editInEditor=(file:string,content:string):{content?:string;error?:string}=>{
+        const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codico-edit-'));
+        const target=path.join(dir,path.basename(file)||'file.txt');
+        const editor=process.env.VISUAL||process.env.EDITOR||(onPath('code')?'code --wait':process.platform==='win32'?'notepad':'vi');
+        const raw=stdin.isTTY&&stdin.isRaw;
+        footer.suspend();
+        try{
+            fs.writeFileSync(target,content);
+            stderr.write(pe.gray(`  Opening ${path.basename(file)} in ${editor.split(' ')[0]}: save and close it to use your version.`)+'\n');
+            if(raw){stdin.setRawMode(false);}
+            const ran=spawnSync(`${editor} "${target}"`,{stdio:'inherit',shell:true,windowsHide:false});
+            if(ran.error||ran.status!==0){return {error:`The editor did not run (${editor}): ${ran.error?.message??'exit code '+ran.status}. Set EDITOR to the editor you use.`};}
+            return {content:fs.readFileSync(target,'utf8')};
+        }catch(error){return {error:(error as Error).message};}
+        finally{
+            if(raw){stdin.setRawMode(true);}
+            footer.resume();
+            fs.rmSync(dir,{recursive:true,force:true});
+        }
+    };
+
+    const KIND_NAME:Record<ApprovalKind,string>={edits:'edits','read-commands':'read-only commands',commands:'commands',mcp:'MCP tools',browser:'browser actions',web:'web pages'};
+    /**
+     * The approval card: one keypress decides. Enter approves, Esc denies, `a` approves this kind of action
+     * for the session; with `review`, Tab denies with a reason and `e` edits the change or command first.
+     */
+    const card=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean}):Promise<'y'|'a'|'n'|'why'|'edit'>=>{
         // An approval takes the keyboard (the key router keeps its keys out of the box; a draft stays put).
         approving=true;
-        footer.render();
         terminalProgress('waiting');
         terminalTitle(`Codico · approval needed · ${path.basename(opts.cwd)}`);
-        notify();
         const spinning=renderer.spinner.active;
         renderer.spinner.stop();
         const [head,...rest]=sanitize(description.slice(0,8000)).split('\n');
+        notify('Codico needs your approval',head);
         const e=pe;
         const lines=['',`${e.yellow('?')} ${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,`  ${e.bold(head)}`];
         if(rest.length){lines.push(colorDiff(rest.join('\n'),e,Math.max(20,(stdout.rows||40)-12)));}
-        lines.push(`  ${e.green('enter')} approve   ${e.red('esc')} deny   ${e.accent('a')} approve, and don't ask again for ${kind==='write'?'edits':'commands'} this session`);
+        const keysLine=[`${e.green('enter')} approve`,`${e.red('esc')} deny`];
+        if(review.why){keysLine.push(`${e.accent('tab')} deny and say why`);}
+        if(review.edit){keysLine.push(`${e.accent('e')} edit it first`);}
+        if(category){keysLine.push(`${e.accent('a')} allow all ${KIND_NAME[category]} this session`);}
+        lines.push('  '+keysLine.join('   '));
         stderr.write(lines.join('\n')+'\n');
-        // One keypress decides. Only keys pressed after the card is shown count, so text typed
-        // ahead during the turn can never answer an approval by accident.
+        approvalHint=['enter approve','esc deny',...(review.why?['tab say why']:[]),...(review.edit?['e edit']:[]),...(category?['a always']:[])].join(' · ');
+        footer.render();
+        // Only keys pressed after the card is shown count, so text typed ahead during the turn can never answer it by accident.
         const wasMuted=output.muted;
         output.muted=true;
         const signal=running?.signal;
-        const answer=await new Promise<'y'|'a'|'n'>(resolve=>{
-            const finish=(value:'y'|'a'|'n'):void=>{
+        const answer=await new Promise<'y'|'a'|'n'|'why'|'edit'>(resolve=>{
+            const finish=(value:'y'|'a'|'n'|'why'|'edit'):void=>{
                 stdin.off('keypress',onKey);
                 signal?.removeEventListener('abort',onAbort);
                 resolve(value);
             };
-            const onKey=(text:string|undefined,key:{name?:string;ctrl?:boolean}|undefined):void=>{
+            const onKey=(text:string|undefined,key:{name?:string;ctrl?:boolean;shift?:boolean}|undefined):void=>{
                 const ch=(text??'').toLowerCase();
                 if(ch==='y'||key?.name==='return'||key?.name==='enter'){finish('y');}
-                else if(ch==='a'){finish('a');}
+                else if(ch==='a'&&category){finish('a');}
                 else if(ch==='n'||key?.name==='escape'){finish('n');}
+                else if(key?.name==='tab'&&!key.shift&&review.why){finish('why');}
+                else if(ch==='e'&&review.edit){finish('edit');}
             };
             const onAbort=():void=>finish('n');
             if(signal?.aborted){resolve('n');return;}
@@ -663,17 +804,57 @@ export async function main(argv:string[]):Promise<number> {
             signal?.addEventListener('abort',onAbort,{once:true});
         });
         approving=false;
+        approvalHint='';
         footer.render();
         output.muted=wasMuted;
         if(running){terminalProgress('busy');terminalTitle(`Codico · working · ${path.basename(opts.cwd)}`);}
-        const allowed=answer!=='n';
-        if(answer==='a'){sessionAllow.add(kind);}
+        if(answer==='a'&&category){approvals.add(category);}
         // The card has just shown this change: its result line need not show the diff again.
-        if(allowed&&kind==='write'&&rest.length){renderer.diffShown=true;}
-        stderr.write(allowed?e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${kind==='write'?'edits':'commands'} auto-approved for this session`:''}\n`)
-            :e.yellow('  denied')+e.gray(' · to tell Codico what to do instead, type it in the box and press enter')+'\n');
-        if(spinning&&running&&!running.signal.aborted){renderer.spinner.start('Running');}
-        return allowed;
+        if((answer==='y'||answer==='a')&&kind==='write'&&rest.length){renderer.diffShown=true;}
+        if(answer==='y'||answer==='a'){stderr.write(e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${KIND_NAME[category!]} approved for this session (/permissions)`:''}`)+'\n');}
+        else if(answer==='n'){stderr.write(e.yellow('  denied')+e.gray(' · to tell Codico what to do instead, type it in the box and press enter')+'\n');}
+        // Saying why or editing still waits for the person: the spinner comes back once Codico works again.
+        if(spinning&&running&&!running.signal.aborted&&answer!=='why'&&answer!=='edit'){renderer.spinner.start('Running');}
+        return answer;
+    };
+
+    /** Approvals of MCP, browser, web and hook actions: yes or no. `always`: asked even when that kind is allowed. */
+    const approve=async(kind:'write'|'command',description:string,always=false):Promise<boolean>=>{
+        const category=always?undefined:approvalKind(kind,description);
+        if(!always&&(opts.yes||opts.auto||allowedBy(approvals,category))){return true;}
+        if(!stdin.isTTY){return false;}
+        const answer=await card(kind,description,category,{why:false,edit:false});
+        return answer==='y'||answer==='a';
+    };
+
+    /** Approvals of edits and commands: also a refusal with a reason, or the person's own version. */
+    const review=async(kind:'write'|'command',description:string,request:ReviewRequest):Promise<ReviewAnswer>=>{
+        const category=approvalKind(kind,description);
+        if(opts.yes||opts.auto||allowedBy(approvals,category)){return {approved:true};}
+        if(!stdin.isTTY){return {approved:false};}
+        const canEdit=request.command!==undefined||(request.proposed!==undefined&&!!request.filepath);
+        for(;;){
+            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys});
+            if(answer==='y'||answer==='a'){return {approved:true};}
+            if(answer==='n'){return {approved:false};}
+            if(answer==='why'){
+                const reason=await readLine(pe.yellow('why? '),'tell Codico what to do instead · enter sends · esc denies without a reason');
+                stderr.write(pe.yellow('  denied')+(reason?.trim()?pe.gray(` · Codico reads: ${truncate(reason.replace(/\s+/g,' ').trim(),80)}`):'')+'\n');
+                return {approved:false,reason:reason?.trim()||undefined};
+            }
+            if(request.command!==undefined){
+                const edited=await readLine(pe.yellow('run: '),'edit the command · enter runs it · esc goes back to the approval',request.command);
+                if(edited===undefined){continue;}
+                if(!edited.trim()){stderr.write(pe.yellow('  denied')+pe.gray(' · the command was emptied')+'\n');return {approved:false};}
+                stderr.write(pe.green(`  ${SYMBOLS.check} approved`)+pe.gray(edited.trim()===request.command.trim()?'':` · runs your version: ${truncate(edited.trim(),80)}`)+'\n');
+                return {approved:true,content:edited.trim()};
+            }
+            const edited=editInEditor(request.filepath!,request.proposed!);
+            if(edited.error){stderr.write(pe.red(`  ${edited.error}`)+'\n');continue;}
+            if(edited.content===undefined||edited.content===request.proposed){stderr.write(pe.gray('  No change was saved in the editor: approve or deny the proposal as it is.')+'\n');continue;}
+            stderr.write(pe.green(`  ${SYMBOLS.check} approved with your changes`)+'\n');
+            return {approved:true,content:edited.content};
+        }
     };
 
     // A picker is open: it reads keys itself (Esc / Ctrl+C cancel it).
@@ -716,6 +897,18 @@ export async function main(argv:string[]):Promise<number> {
     let contextWindowTokens:number|undefined;
     const refreshContextWindow=():void=>{void agent?.contextWindow().then(w=>{contextWindowTokens=w;footer.render();},()=>undefined);};
     let branch=interactive?gitBranch(opts.cwd):'';
+    /** The agent's task list (update_todo), pinned above the input box while it works; ctrl+t shows all of it. */
+    let todoItems:NonNullable<StandaloneEvent['items']>|undefined;
+    let todoExpanded=false;
+    /**
+     * Each request of the conversation, for /rewind: what was typed, where the conversation stood before it,
+     * and the checkpoint of the files taken before it (Agent and Auto modes).
+     */
+    const marks:{label:string;typed?:string;history?:number;snapshot?:string;at:number}[]=[];
+    /** Tool results this turn that may have changed files (edits, commands): only then are the changes counted. */
+    let turnChanges=0;
+    /** A command that runs for 30 seconds gets a notification (codico config set notify true). */
+    let commandTimer:NodeJS.Timeout|undefined;
     const plainEvent=(e:StandaloneEvent):void=>{
         if(opts.json){if(e.type!=='delta'){stdout.write(JSON.stringify(e)+'\n');}return;}
         if(e.type==='text'){stdout.write('\n'+(e.text??'')+'\n');}
@@ -732,6 +925,17 @@ export async function main(argv:string[]):Promise<number> {
             if(e.costUsd){usage.costUsd+=e.costUsd;}
         }
         if(e.type==='compacted'&&e.ok&&e.completionTokens){lastPromptTokens=e.completionTokens;}
+        // A compacted conversation has no earlier positions to go back to (the files still have theirs).
+        if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}}
+        if(e.type==='toolResult'&&e.items){todoItems=e.items;footer.render();}
+        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal')){turnChanges++;}
+        if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled){
+            const command=e.text??'';
+            if(commandTimer){clearTimeout(commandTimer);}
+            commandTimer=setTimeout(()=>notify('A command is still running (30 s)',command),30_000);
+            commandTimer.unref?.();
+        }
+        if(e.type==='toolResult'&&commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
         if(!rich){plainEvent(e);return;}
         if(e.type==='text'&&/^Stopped after \d+ model requests/.test(e.text??'')){return;}
         renderer.handle(e);
@@ -756,19 +960,25 @@ export async function main(argv:string[]):Promise<number> {
         const checkpoints=new Checkpoints(opts.cwd);
         if(interactive){void checkpoints.prune();}
         if(opts.allowMcp){
-            mcp=new StdioMcp(opts.cwd,approve);
+            // Servers turned off for this folder (/mcp) are listed but not started.
+            mcp=new StdioMcp(opts.cwd,approve,new Set(workspaceSettings(opts.cwd).disabledMcp??[]));
             const issues=await mcp.connect(loadMcpConfig(opts.cwd,opts.mcpConfig));
             for(const issue of issues){stderr.write(pe.yellow('codico: '+issue)+'\n');}
         }
         if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal);}
         if(opts.allowWeb){web=new CliWeb(approve);}
+        /** A plan is being written: the plan model, if one is set, does it. */
+        let planning=opts.mode==='agent'&&opts.plan;
+        const currentModel=():string=>planning&&opts.planModel?opts.planModel:opts.model;
         const makeAgent=(history:ChatMessage[]):StandaloneAgent=>{
             const instance=new StandaloneAgent({
-                cwd:opts.cwd,model:opts.model,permissions:opts.permissions,approve,
+                cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
                 maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,hooks:hooks.hooks.length?hooks:undefined,
             });
             instance.history.push(...history);
+            // The same conversation in a new mode or with another model: its files' rules still apply.
+            if(agent){instance.carryOver(agent);}
             files.current=new FileIndex(instance.workspace);
             return instance;
         };
@@ -792,8 +1002,6 @@ export async function main(argv:string[]):Promise<number> {
             opts.auto=next==='auto';
             opts.plan=next==='plan';
             opts.permissions=MODE_PERMISSION[next];
-            if(opts.permissions==='read'){sessionAllow.clear();}
-            if(next==='edits'){sessionAllow.delete('command');}
             agent=makeAgent(agent!.history);
             if(next!=='plan'){planReady=false;}
             if(interactive){rememberWorkspaceMode(opts.cwd,next);}
@@ -805,8 +1013,19 @@ export async function main(argv:string[]):Promise<number> {
 
         /** The last answer of a turn, for --json's run_result. */
         let lastAnswer='';
+        /** What the user typed for the request about to run (the line, as typed), for /rewind. */
+        let pendingTyped:string|undefined;
+        /** The checkpoint before the first request of the conversation that could change files: /diff compares with it. */
+        let sessionSnapshot:string|undefined;
+        /** What changed in the files since the session's first checkpoint, for the status line. */
+        let sessionStats:{files:number;added:number;removed:number}|undefined;
         const run=async(prompt:string):Promise<boolean>=>{
             lastFailure=undefined;
+            const typed=pendingTyped;
+            pendingTyped=undefined;
+            const label=requestLabel(prompt,typed);
+            todoItems=undefined;
+            turnChanges=0;
             const controller=new AbortController();
             let timedOut=false;
             const limit=opts.timeoutSeconds?setTimeout(()=>{timedOut=true;controller.abort();},opts.timeoutSeconds*1000):undefined;
@@ -820,13 +1039,17 @@ export async function main(argv:string[]):Promise<number> {
             let outcome:'done'|'stopped'|'failed'='done';
             let message:string|undefined;
             let hint:string|undefined;
+            // Where the conversation stands before this request: /rewind can go back to here.
+            const mark:typeof marks[number]={label,typed,history:agent!.history.length,at:Date.now()};
+            if(interactive){marks.push(mark);}
             try{
                 let task=prompt;
                 let images:string[]=[];
                 if(interactive&&opts.permissions!=='read'){
-                    // A checkpoint before a request that may change files: /undo puts them back.
+                    // A checkpoint before a request that may change files: /undo and /rewind put them back.
                     renderer.spinner.setLabel('Saving a checkpoint');
-                    await checkpoints.snapshot(prompt.replace(/\s+/g,' ').trim().slice(0,100));
+                    mark.snapshot=await checkpoints.snapshot(label);
+                    if(mark.snapshot){sessionSnapshot??=mark.snapshot;}
                     renderer.spinner.setLabel('Thinking');
                 }
                 if(interactive){
@@ -851,7 +1074,7 @@ export async function main(argv:string[]):Promise<number> {
                         :'[This request failed before it was finished: '+(message??'').slice(0,300)+']'});
                 }
                 if(outcome==='failed'&&rich){
-                    const friendly=friendlyError(message??'',opts.model,opts.ollamaUrl);
+                    const friendly=friendlyError(message??'',currentModel(),opts.ollamaUrl);
                     lastFailure={modelIssue:!!friendly.modelIssue,stepLimit:!!friendly.stepLimit,prompt};
                     message=friendly.title;hint=interactive&&friendly.stepLimit?undefined:friendly.hint;
                 }
@@ -871,17 +1094,44 @@ export async function main(argv:string[]):Promise<number> {
                     else{queuedInputs.push(text);}
                 }
                 persist();
+                if(commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
+                // The task list belongs to this request: the box stops showing it.
+                todoItems=undefined;todoExpanded=false;
                 if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint);}
                 if(interactive){
                     terminalProgress('off');
                     terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
                     branch=gitBranch(opts.cwd);
-                    // Long tasks ring the bell when they end (codico config set notify true).
-                    if(Date.now()-started>15_000){notify();}
+                    // What this request changed in the files, counted when it edited files or ran commands.
+                    if(mark.snapshot&&turnChanges){await reportChanges(mark.snapshot);}
+                    // Long tasks notify when they end (codico config set notify true).
+                    if(Date.now()-started>15_000){
+                        const said=(outcome==='done'?lastAnswer:message??'').replace(/\s+/g,' ').trim();
+                        notify(outcome==='done'?'Codico finished':outcome==='stopped'?'Codico stopped':'Codico could not finish',said.slice(0,160)||label);
+                    }
                     footer.render();
                 }
             }
             return outcome==='done';
+        };
+
+        /** What this session changed in the files so far, for the status line. `now`: a state already recorded. */
+        const updateSessionStats=async(now?:string):Promise<void>=>{
+            const current=now??(sessionSnapshot?await checkpoints.now().catch(()=>undefined):undefined);
+            const total=sessionSnapshot&&current?await checkpoints.statsSince(sessionSnapshot,[],current):undefined;
+            sessionStats=total?{files:total.files.length,added:total.added,removed:total.removed}:undefined;
+            footer.render();
+        };
+        /** After a request that changed files: how many and how many lines, with what to do about them. */
+        const reportChanges=async(since:string):Promise<void>=>{
+            const now=await checkpoints.now().catch(()=>undefined);
+            if(!now){return;}
+            const turn=await checkpoints.statsSince(since,[],now);
+            await updateSessionStats(now);
+            if(!turn?.files.length){return;}
+            const count=turn.files.length;
+            stderr.write(pe.gray(`  ${count} file${count===1?'':'s'} changed · `)+pe.green('+'+turn.added)+' '+pe.red('−'+turn.removed)
+                +pe.gray(' · ')+pe.accent('/diff last')+pe.gray(' to review · ')+pe.accent('/undo')+pe.gray(` to put ${count===1?'it':'them'} back`)+'\n');
         };
 
         if(opts.mode==='agent'){
@@ -889,7 +1139,7 @@ export async function main(argv:string[]):Promise<number> {
             const result=(ok:boolean,error?:string):void=>{
                 if(!opts.json){return;}
                 stdout.write(JSON.stringify({type:'run_result',ok,text:lastAnswer,...(error?{error}:{}),durationMs:Date.now()-started,
-                    model:opts.model,session:session?.id,verification:agent?.lastVerification?.status,
+                    model:currentModel(),session:session?.id,verification:agent?.lastVerification?.status,
                     usage:{promptTokens:usage.promptTokens,completionTokens:usage.completionTokens,...(usage.costUsd?{costUsd:usage.costUsd}:{})}})+'\n');
             };
             try{await run(opts.plan?PLAN_PROMPT+opts.prompt:opts.prompt);}
@@ -900,11 +1150,17 @@ export async function main(argv:string[]):Promise<number> {
         }
         if(!stdin.isTTY){stderr.write('codico: chat requires a TTY; use codico agent "<task>" for scripts\n');return 64;}
 
+        /** Text put back in the box for the next prompt (a request /rewind took back, to edit and send again). */
+        let prefill:string|undefined;
+        /** A command a shortcut runs at the prompt (esc esc: /rewind), as if typed. */
+        let injected:string|undefined;
+        let fromShortcut=false;
         const ask=async(promptText:string):Promise<string|undefined>=>{
             idlePrompt=new AbortController();
             footer.setPrompt(promptText);
             try{
                 const pending=terminal.question(promptText,{signal:idlePrompt.signal});
+                if(prefill!==undefined){editable.line=prefill;prefill=undefined;}
                 // readline starts the cursor at the beginning of text typed ahead; it belongs at the end.
                 editable.cursor=terminal.line.length;
                 footer.render();
@@ -914,15 +1170,23 @@ export async function main(argv:string[]):Promise<number> {
                 if(footer.active){footer.above(promptText+answer.split('\n').join('\n'+' '.repeat(displayWidth(promptText)))+'\n');}
                 return answer;
             }
-            catch{return undefined;}
+            catch{
+                // A shortcut asked for a command: it runs as if it had been typed (not kept in the history).
+                if(injected!==undefined){const command=injected;injected=undefined;fromShortcut=true;return command;}
+                return undefined;
+            }
             finally{idlePrompt=undefined;}
         };
         const promptLabel=():string=>(opts.auto?p.yellow(MODE_TAG.auto+' '):opts.plan?p.cyan(MODE_TAG.plan+' '):p.gray(MODE_TAG[modeOf(opts)]+' '))+p.accent(SYMBOLS.prompt)+' ';
+        currentPrompt=promptLabel;
 
-        /** Let the user pick a model that works on this machine; returns true when the model changed. */
-        const chooseModel=async(title:string,save:boolean):Promise<boolean>=>{
+        /**
+         * Let the user pick a model that works on this machine; returns true when the model changed.
+         * `target: 'plan'`: the model that writes plans.
+         */
+        const chooseModel=async(title:string,save:boolean,target:'model'|'plan'='model'):Promise<boolean>=>{
             renderer.spinner.start('Looking for models');
-            const choices=await modelChoices(opts.model,opts.ollamaUrl);
+            const choices=await modelChoices(target==='plan'?opts.planModel??opts.model:opts.model,opts.ollamaUrl);
             renderer.spinner.stop();
             if(choices.length===1){
                 stdout.write([
@@ -937,9 +1201,17 @@ export async function main(argv:string[]):Promise<number> {
                 const typed=(await ask(p.gray('  Model ID (e.g. ollama/llama3.2, direct:openai/gpt-5, anthropic/claude-sonnet-4.5): ')))?.trim();
                 chosen=typed||undefined;
             }
-            if(!chosen||chosen===opts.model){return false;}
+            if(!chosen||chosen===(target==='plan'?opts.planModel:opts.model)){return false;}
             const problem=await modelProblem(chosen,opts.ollamaUrl);
             if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
+            if(target==='plan'){
+                opts.planModel=chosen;
+                if(save){
+                    try{setUserConfig('planModel',chosen);stdout.write(p.gray(`  Plans are written by ${chosen} from now on (/model plan off goes back to one model).`)+'\n');}
+                    catch{/* the session still uses it */}
+                }
+                return true;
+            }
             persist();
             opts.model=chosen;
             agent=makeAgent(agent!.history);
@@ -1031,16 +1303,26 @@ export async function main(argv:string[]):Promise<number> {
         const planFlow=async(request:string):Promise<void>=>{
             const before=modeOf(opts);
             const readOnlyNow=opts.permissions!=='read';
-            if(readOnlyNow){opts.permissions='read';agent=makeAgent(agent!.history);}
+            // The plan model (if one is set) writes the plan; the main model carries it out.
+            const otherModel=!!opts.planModel&&opts.planModel!==opts.model;
+            if(readOnlyNow){opts.permissions='read';}
+            planning=true;
+            if(readOnlyNow||otherModel){agent=makeAgent(agent!.history);refreshContextWindow();}
             let ok:boolean;
             try{ok=await recover(await run((planReady?REVISE_PLAN_PREFIX:PLAN_PROMPT)+request));}
-            finally{if(readOnlyNow){opts.permissions=MODE_PERMISSION[before];agent=makeAgent(agent!.history);}}
+            finally{
+                planning=false;
+                if(readOnlyNow){opts.permissions=MODE_PERMISSION[before];}
+                if(readOnlyNow||otherModel){agent=makeAgent(agent!.history);refreshContextWindow();}
+            }
             if(!ok){return;}
-            const choice=await pick<'agent'|'auto'|'revise'>({
+            const plan=lastAnswer;
+            const choice=await pick<'agent'|'auto'|'save'|'revise'>({
                 title:'Carry out this plan?',
                 choices:[
                     {value:'agent',label:'Yes, with Agent',hint:'asks before each change'},
                     {value:'auto',label:'Yes, with Auto',hint:'no approvals'},
+                    {value:'save',label:'Save it as a file',hint:'.codico/plans/ · carry it out later with /plan run'},
                     {value:'revise',label:'No, keep planning',hint:'then type what to change'},
                 ],
                 initial:before==='auto'?1:0,
@@ -1051,9 +1333,61 @@ export async function main(argv:string[]):Promise<number> {
                 await recover(await run(EXECUTE_PLAN_PROMPT));
                 return;
             }
+            if(choice==='save'){
+                const saved=savePlan(request,plan);
+                if(saved){stdout.write(`${p.green(SYMBOLS.check)} Saved ${hyperlink(saved,renderer.link?.(saved))} ${p.gray(`· carry it out with /plan run ${saved}`)}\n`);}
+                planReady=false;
+                return;
+            }
             if(!opts.plan){applyMode('plan');}
             planReady=true;
             stdout.write(p.gray('  Type what to change in the plan, or press shift+tab to switch mode.')+'\n');
+        };
+
+        /** Carry out a plan saved with "Save it as a file" (or any markdown plan): the file, or one chosen from .codico/plans. */
+        const runSavedPlan=async(file:string):Promise<void>=>{
+            let chosen=file;
+            if(!chosen){
+                const dir=path.join(opts.cwd,'.codico','plans');
+                let saved:{name:string;at:number}[]=[];
+                try{saved=fs.readdirSync(dir).filter(f=>f.endsWith('.md')).map(name=>({name,at:fs.statSync(path.join(dir,name)).mtimeMs})).sort((a,b)=>b.at-a.at);}catch{/* none yet */}
+                if(!saved.length){stdout.write(p.gray('  No saved plans in .codico/plans yet: after a plan, choose "Save it as a file".')+'\n');return;}
+                const picked=await pick({title:'Carry out which plan?',maxVisible:12,filter:saved.length>9,
+                    choices:saved.map(s=>({value:s.name,label:s.name.replace(/\.md$/,''),hint:timeAgo(new Date(s.at).toISOString())}))});
+                if(!picked){return;}
+                chosen=`.codico/plans/${picked}`;
+            }
+            const absolute=path.resolve(opts.cwd,chosen);
+            const inside=path.relative(opts.cwd,absolute);
+            if(inside.startsWith('..')||path.isAbsolute(inside)){stderr.write(pe.yellow('  The plan must be a file in this folder.')+'\n');return;}
+            let content:string;
+            try{
+                if(fs.statSync(absolute).size>200_000){stderr.write(pe.yellow('  That file is too large to be a plan (200 kB at most).')+'\n');return;}
+                content=fs.readFileSync(absolute,'utf8');
+            }catch{stderr.write(pe.yellow(`  No plan at ${chosen}.`)+'\n');return;}
+            // Plans are carried out in Agent or Auto: from Ask or Plan, choose which.
+            if(opts.permissions==='read'){
+                const next=await pick<'agent'|'auto'>({title:'Carry out the plan with:',choices:[
+                    {value:'agent',label:'Agent',hint:'asks before each change'},{value:'auto',label:'Auto',hint:'no approvals'}]});
+                if(!next){return;}
+                applyMode(next);
+                footer.setPrompt(promptLabel());
+            }
+            const shown=inside.replace(/\\/g,'/');
+            await recover(await run(`Carry out this plan (saved in ${shown}). Make the changes step by step, then verify them (run the tests or the program when there are any). Do not re-plan; if a step no longer fits the code, say so and adapt it.\n\n${content.trim()}`));
+        };
+
+        /** Write a plan to .codico/plans/<date>-<words of the request>.md; returns its workspace path. */
+        const savePlan=(request:string,plan:string):string|undefined=>{
+            try{
+                const slug=request.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,40)||'plan';
+                const dir=path.join(opts.cwd,'.codico','plans');
+                fs.mkdirSync(dir,{recursive:true});
+                let name=`${new Date().toISOString().slice(0,10)}-${slug}.md`;
+                for(let n=2;fs.existsSync(path.join(dir,name));n++){name=`${new Date().toISOString().slice(0,10)}-${slug}-${n}.md`;}
+                fs.writeFileSync(path.join(dir,name),`# Plan: ${request.replace(/\s+/g,' ').trim().slice(0,200)}\n\n${plan.trim()}\n`);
+                return `.codico/plans/${name}`;
+            }catch(error){stderr.write(pe.red(`  Could not save the plan: ${(error as Error).message}`)+'\n');return undefined;}
         };
 
         const runShell=(command:string,duringTurn=false):Promise<void>=>new Promise(resolve=>{
@@ -1086,10 +1420,162 @@ export async function main(argv:string[]):Promise<number> {
             child.on('close',code=>finish(code));
         });
 
+        /** Files a checkpoint would put back, as /undo and /rewind list them. */
+        const describeChanges=(changes:{status:string;path:string}[]):string=>changes.slice(0,12).map(c=>
+            `    ${c.status==='added'?p.red('delete '):c.status==='deleted'?p.green('restore'):p.yellow('revert ')} ${hyperlink(sanitize(c.path),renderer.link?.(c.path))}`).join('\n')
+            +(changes.length>12?p.gray(`\n    … ${changes.length-12} more`):'');
+
+        /** Open changed files side by side in VS Code: each as it was at the checkpoint, and as it is now. */
+        const openDiffs=async(base:string,changed:string[]):Promise<void>=>{
+            const code=onPath('code');
+            if(!code){stderr.write(pe.yellow('  /diff --editor needs VS Code\'s "code" command (in VS Code: "Shell Command: Install \'code\' command in PATH").')+'\n');return;}
+            const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codico-diff-'));
+            const shown=changed.slice(0,10);
+            for(const file of shown){
+                // The copies keep the file's name, so the editor colours them as it would the file.
+                const left=path.join(dir,'before',file);
+                fs.mkdirSync(path.dirname(left),{recursive:true});
+                fs.writeFileSync(left,await checkpoints.fileAt(base,file)??'');
+                let right=path.join(opts.cwd,file);
+                if(!fs.existsSync(right)){right=path.join(dir,'deleted',file);fs.mkdirSync(path.dirname(right),{recursive:true});fs.writeFileSync(right,'');}
+                const child=process.platform==='win32'
+                    ?spawn(`"${code}" --diff "${left}" "${right}"`,{shell:true,detached:true,stdio:'ignore',windowsHide:true})
+                    :spawn(code,['--diff',left,right],{detached:true,stdio:'ignore'});
+                child.on('error',()=>undefined);
+                child.unref();
+            }
+            stdout.write(p.gray(`  Opened ${shown.length} file${shown.length===1?'':'s'} in VS Code, before on the left and now on the right`+(changed.length>shown.length?` (the first ${shown.length} of ${changed.length})`:'')+'.')+'\n');
+        };
+
+        /** A unified diff for the transcript: headers, hunks, added and removed lines in their colours. */
+        const printDiff=(text:string,maxLines=1500):void=>{
+            const lines=sanitize(text).split('\n');
+            const colored=lines.slice(0,maxLines).map(line=>line.startsWith('diff --git')?'\n'+p.bold(line)
+                :/^(?:\+\+\+|---|index |new file|deleted file|similarity|rename |Binary files)/.test(line)?p.gray(line)
+                :line.startsWith('@@')?p.cyan(line):line.startsWith('+')?p.green(line):line.startsWith('-')?p.red(line):line);
+            stdout.write(colored.join('\n')+'\n');
+            if(lines.length>maxLines){stdout.write(p.gray(`  … ${lines.length-maxLines} more lines: /diff --editor shows them side by side`)+'\n');}
+        };
+
+        /** Another conversation: its requests are the ones /rewind and /diff know about. */
+        const newConversation=():void=>{
+            marks.length=0;
+            sessionSnapshot=undefined;sessionStats=undefined;
+            todoItems=undefined;planReady=false;
+            footer.render();
+        };
+
+        /** /mcp: each configured server, how it is doing, and what to do with it. */
+        const mcpMenu=async():Promise<void>=>{
+            let configs:ReturnType<typeof loadMcpConfig>;
+            try{configs=loadMcpConfig(opts.cwd,opts.mcpConfig);}
+            catch(error){stderr.write(pe.red(`  MCP configuration: ${(error as Error).message}`)+'\n');return;}
+            if(!configs.length){
+                stdout.write(p.gray('  No MCP servers for this folder. Add one with ')+p.accent('codico mcp add <name> -- <command>')
+                    +p.gray(' (or --url <address> for a remote one), or write .mcp.json.')+'\n');
+                return;
+            }
+            const refreshTools=():void=>{agent=makeAgent(agent!.history);};
+            if(!mcp){
+                // Started without --allow-mcp: the servers can start from here, each after its approval.
+                const start=await pick({title:`${configs.length} MCP server${configs.length===1?' is':'s are'} configured here but not started. Start ${configs.length===1?'it':'them'}?`,
+                    choices:[{value:true,label:'Yes, start them',hint:'each one asks first; those turned off here stay off'},{value:false,label:'No'}]});
+                if(!start){return;}
+                mcp=new StdioMcp(opts.cwd,approve,new Set(workspaceSettings(opts.cwd).disabledMcp??[]));
+                stdout.write(p.gray('  Starting MCP servers…')+'\n');
+                for(const issue of await mcp.connect(configs)){stderr.write(pe.yellow('  '+issue)+'\n');}
+                refreshTools();
+            }
+            const server=mcp;
+            const STATE:Record<string,string>={connected:p.green('connected'),failed:p.red('failed'),denied:p.yellow('not approved'),off:p.gray('off'),'sign-in':p.yellow('needs sign-in')};
+            let index=0;
+            for(;;){
+                const statuses=server.statuses;
+                const fresh=configs.filter(c=>!statuses.some(s=>s.name===c.name));
+                const rows=[
+                    ...statuses.map(s=>({value:s.name,label:s.name,hint:`${STATE[s.state]} · ${s.state==='connected'?`${s.tools} tool${s.tools===1?'':'s'} · `:''}${truncate(s.target,40)}${s.state==='failed'&&s.error?' · '+truncate(s.error,50):''}`})),
+                    ...fresh.map(c=>({value:c.name,label:c.name,hint:`new · not started · ${truncate(c.url??c.command,40)}`})),
+                ];
+                const name=await pick<string>({title:'MCP servers',choices:[...rows,{value:'',label:'Done'}],maxVisible:12,initial:index,
+                    footer:'enter for what to do with a server · esc when done'});
+                if(!name){break;}
+                index=Math.max(0,rows.findIndex(r=>r.value===name));
+                const status=statuses.find(s=>s.name===name);
+                const cfg=configs.find(c=>c.name===name);
+                const turnedOff=new Set(workspaceSettings(opts.cwd).disabledMcp??[]);
+                const signedIn=!!status?.remote&&!!storedToken(status.target);
+                type Action='tools'|'signin'|'signout'|'log'|'restart'|'start'|'off'|'on'|'back';
+                const actions:{value:Action;label:string;hint?:string}[]=[];
+                if(status?.state==='connected'){actions.push({value:'tools',label:'See its tools'});}
+                if(status?.remote&&(status.state==='sign-in'||!signedIn)){actions.push({value:'signin',label:'Sign in',hint:'in the browser'});}
+                if(signedIn){actions.push({value:'signout',label:'Sign out',hint:'forget its tokens'});}
+                actions.push({value:'log',label:'See its log'});
+                actions.push(status?.state==='connected'?{value:'restart',label:'Restart'}:{value:'start',label:'Start it now'});
+                actions.push(turnedOff.has(name)
+                    ?{value:'on',label:'Turn on in this folder',hint:'it starts with each session here again'}
+                    :{value:'off',label:'Turn off in this folder',hint:'stops it; it no longer starts here'});
+                actions.push({value:'back',label:'Back'});
+                const action=await pick<Action>({title:name,choices:actions});
+                if(!action||action==='back'){continue;}
+                if(action==='tools'){
+                    const tools=server.tools.filter(t=>t.server===name);
+                    stdout.write(tools.map(t=>`  ${p.bold(t.name)}  ${p.gray(truncate(t.description.replace(/\s+/g,' '),100))}`).join('\n')+'\n');
+                    continue;
+                }
+                if(action==='log'){
+                    const lines=server.log(name).slice(-40);
+                    stdout.write((lines.length?lines.map(l=>'  '+p.gray(sanitize(l))).join('\n'):p.gray('  Nothing logged yet.'))+'\n');
+                    continue;
+                }
+                if(action==='signin'){
+                    // The browser does the sign-in; esc (or ctrl+c) stops waiting for it.
+                    const controller=new AbortController();
+                    running=controller;
+                    stdout.write(p.gray('  Opening the sign-in page in your browser… (esc stops waiting)')+'\n');
+                    try{
+                        const issue=await server.signIn(name,{open:openInBrowser,signal:controller.signal,
+                            onUrl:url=>stdout.write(p.gray('  If no browser opened, go to: ')+url+'\n')});
+                        if(issue){stderr.write(pe.yellow('  '+issue)+'\n');}
+                        else{stdout.write(`${p.green(SYMBOLS.check)} Signed in to ${name}`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`)+'\n');}
+                    }catch(error){stderr.write((controller.signal.aborted?pe.yellow('  Sign-in stopped'):pe.red(`  Sign-in failed: ${(error as Error).message}`))+'\n');}
+                    finally{running=undefined;}
+                    refreshTools();
+                    continue;
+                }
+                if(action==='signout'){
+                    forgetToken(status!.target);
+                    await server.stop(name,'sign-in');
+                    refreshTools();
+                    stdout.write(`${p.green(SYMBOLS.check)} Signed out of ${name}`+p.gray(' · its tokens are deleted')+'\n');
+                    continue;
+                }
+                if(action==='off'){
+                    await server.stop(name,'off');
+                    updateWorkspaceSettings(opts.cwd,{disabledMcp:[...turnedOff,name]});
+                    refreshTools();
+                    stdout.write(`${p.green(SYMBOLS.check)} ${name} is off in ${tildify(opts.cwd)}`+p.gray(' · /mcp turns it on again')+'\n');
+                    continue;
+                }
+                if(action==='on'){
+                    turnedOff.delete(name);
+                    updateWorkspaceSettings(opts.cwd,{disabledMcp:[...turnedOff]});
+                }
+                // Start, restart, or turned on: (re)connect now.
+                if(!cfg){stderr.write(pe.yellow(`  ${name} is no longer in the MCP configuration.`)+'\n');continue;}
+                stdout.write(p.gray(`  Starting ${name}…`)+'\n');
+                const issue=action==='restart'?await server.restart(name):(await server.connect([cfg],true))[0];
+                refreshTools();
+                if(issue){stderr.write(pe.yellow('  '+issue)+'\n');}
+                else{stdout.write(`${p.green(SYMBOLS.check)} ${name} connected`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`)+'\n');}
+            }
+        };
+
         const status=():void=>{
             const rows:[string,string][]=[
-                ['version',version],['model',opts.model],['mode',MODE_LABEL[modeOf(opts)]+(sessionAllow.size?` · auto-approving ${[...sessionAllow].join(', ')}`:'')],
+                ['version',version],['model',opts.model],['plan model',opts.planModel??'(the same)'],['mode',MODE_LABEL[modeOf(opts)]],
+                ['no asking',approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', ')+' (/permissions)':'nothing (/permissions)'],
                 ['cwd',tildify(opts.cwd)],['session',session?.id??'(not saved)'],
+                ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
                 ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
@@ -1150,7 +1636,7 @@ export async function main(argv:string[]):Promise<number> {
         /** Esc hides the suggestions until the line changes. */
         let dismissedFor:string|undefined;
         const currentSuggestions=():Suggestions|undefined=>{
-            if(!footer.active||modal||approving||shortcutsOpen){return undefined;}
+            if(!footer.active||modal||approving||shortcutsOpen||lineReader){return undefined;}
             const line=terminal.line;
             if(dismissedFor!==undefined){
                 if(dismissedFor===line){return undefined;}
@@ -1168,6 +1654,7 @@ export async function main(argv:string[]):Promise<number> {
             ['/','commands'],['@','attach a file'],
             ['!','run a shell command'],['shift+tab','switch mode'],
             ['esc','stop Codico'],['ctrl+c','clear the box, stop, quit'],
+            ['esc esc','go back to an earlier message'],['ctrl+t','the whole task list'],
             ['ctrl+o','full tool output on/off'],['ctrl+l','clear the screen'],
             ['↑ ↓','history, lines of a message'],['ctrl+d','quit'],
         ];
@@ -1191,7 +1678,8 @@ export async function main(argv:string[]):Promise<number> {
             const mode=modeOf(opts);
             const tag=mode==='auto'?p.yellow('⏵⏵ auto mode'):mode==='plan'?p.cyan('⏸ plan mode'):p.gray(MODE_TAG[mode]+' mode');
             if(flash){return `  ${tag} ${p.gray('·')} ${flash}`;}
-            const hint=approving?'enter approve · esc deny · a approve for the session'
+            const hint=lineReader?lineHint
+                :approving?approvalHint
                 :running?'enter sends a message · esc stops'
                 :'? for shortcuts · shift+tab to switch mode';
             return `  ${tag} ${p.gray('· '+hint)}`;
@@ -1200,10 +1688,12 @@ export async function main(argv:string[]):Promise<number> {
             // Most useful first; the least useful parts go when the line is short of room.
             const parts:{text:string;keep:number}[]=[];
             if(queuedInputs.length){parts.push({text:p.yellow(`${queuedInputs.length} queued`),keep:0});}
+            // What this session changed in the files so far (/diff shows it).
+            if(sessionStats?.files){parts.push({text:p.green('+'+sessionStats.added)+' '+p.red('−'+sessionStats.removed),keep:1});}
             const context=contextUse();
             if(context){parts.push({text:context,keep:1});}
             if(usage.costUsd){parts.push({text:p.gray(`$${usage.costUsd<0.01?usage.costUsd.toFixed(4):usage.costUsd.toFixed(2)}`),keep:1});}
-            parts.push({text:p.gray(shortModel(opts.model)),keep:2});
+            parts.push({text:p.gray(shortModel(currentModel())),keep:2});
             if(branch){parts.push({text:p.gray('git:'+branch),keep:3});}
             for(;;){
                 const text=parts.map(part=>part.text).join(p.gray(' · '))+' ';
@@ -1211,15 +1701,52 @@ export async function main(argv:string[]):Promise<number> {
                 parts.splice(parts.reduce((worst,part,i)=>part.keep>parts[worst].keep?i:worst,0),1);
             }
         };
-        footer.placeholder=():string=>running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
+        footer.placeholder=():string=>lineReader?'':running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
+        // The task list stays pinned above the box while Codico works: one line, or all of it (ctrl+t).
+        footer.todo=():string[]=>{
+            if(!running||!todoItems?.length){return [];}
+            const label=p.accent('☰ ')+p.bold('Tasks')+' ';
+            if(!todoExpanded){return [label+p.gray(todoSummary(todoItems)+' · ctrl+t to see all')];}
+            const markers={active:'→',done:'✓',pending:'○',failed:'✗'};
+            return [label+p.gray('ctrl+t to fold'),...todoItems.map(item=>{
+                const color=item.status==='active'?p.accent:item.status==='failed'?p.red:item.status==='done'?p.green:p.gray;
+                return '    '+color(markers[item.status]+' '+sanitize(item.text).replace(/\s+/g,' '));
+            })];
+        };
 
         const cycleMode=():void=>{
             applyMode(MODE_ORDER[(MODE_ORDER.indexOf(modeOf(opts))+1)%MODE_ORDER.length]);
             footer.setPrompt(promptLabel());
         };
+        /** When Esc was last pressed in the idle box: a second one soon after opens /rewind. */
+        let lastEscape=0;
         keys?.use((text,key)=>{
             // The menu or the approval card reads its own keys; none of them land in the box.
             if(modal||approving){return true;}
+            // A line an approval asked for (a reason, the command to run): esc leaves it, enter gives it.
+            if(lineReader){
+                if(key.name==='escape'){lineReader(undefined);return true;}
+                if(key.name==='tab'||key.name==='enter'||(key.name==='return'&&key.meta)){return true;}
+                return false;
+            }
+            if(key.ctrl&&key.name==='t'){
+                if(!todoItems?.length){showFlash('Codico has no task list in this request');return true;}
+                todoExpanded=!todoExpanded;footer.render();return true;
+            }
+            // Esc twice in the idle box: go back to an earlier request (with text in the box, the first Esc clears it).
+            if(key.name==='escape'&&!running&&idlePrompt&&!shortcutsOpen&&!currentSuggestions()){
+                const now=Date.now();
+                const again=now-lastEscape<800;
+                lastEscape=again?0:now;
+                if(terminal.line){
+                    if(again){editable.line='';editable.cursor=0;footer.render();}
+                    else{showFlash('esc again to clear the box');}
+                    return true;
+                }
+                if(again){injected='/rewind';idlePrompt.abort();return true;}
+                showFlash('esc again to go back to an earlier request');
+                return true;
+            }
             // The shortcuts list closes on any key (Esc and ? only close it).
             if(shortcutsOpen){
                 shortcutsOpen=false;footer.render();
@@ -1274,6 +1801,13 @@ export async function main(argv:string[]):Promise<number> {
         });
         // Enter while Codico works: a message joins the running turn, !command runs now, /command runs after.
         terminal.on('line',(raw:string)=>{
+            if(lineReader){
+                // An answer to an approval is not a message: it stays out of the history.
+                const history=(terminal as unknown as {history?:string[]}).history;
+                if(history?.[0]===raw){history.shift();}
+                lineReader(raw.replace(/\r/g,'\n'));
+                return;
+            }
             if(!running||approving){return;}   // otherwise the prompt (or an approval) handles it
             const text=raw.replace(/\r/g,'\n').trim();
             if(!text){return;}
@@ -1295,6 +1829,8 @@ export async function main(argv:string[]):Promise<number> {
         if(stdout.isTTY){
             output.forceMute=true;
             footer.attach();
+            // The box shows the task list, so the transcript shows it once and then one line per update.
+            renderer.compactTodos=true;
             // Bracketed paste: terminals that support it mark pasted text, so it stays one message.
             footer.control('\x1b[?2004h');
             terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
@@ -1325,15 +1861,18 @@ export async function main(argv:string[]):Promise<number> {
                     prompt+=' '+value;
                 }
             }
-            appendHistory(prompt);
-            const [command,...restWords]=prompt.split(/\s+/);
-            const rest=prompt.slice(command.length).trim();
+            if(fromShortcut){fromShortcut=false;}else{appendHistory(prompt);}
+            const [typedCommand,...restWords]=prompt.split(/\s+/);
+            const command=COMMAND_ALIASES[typedCommand]??typedCommand;
+            const rest=prompt.slice(typedCommand.length).trim();
+            // A request started from here is named in /rewind by what was typed (and goes back in the box).
+            pendingTyped=prompt;
             if(prompt.startsWith('!')){
                 const cmd=prompt.slice(1).trim();
                 if(cmd){await runShell(cmd);}
                 continue;
             }
-            if(command==='/exit'||command==='/quit'||/^(exit|quit|bye|:q)$/i.test(prompt)){break;}
+            if(command==='/exit'||/^(exit|quit|bye|:q)$/i.test(prompt)){break;}
             if(command==='/help'){stdout.write(chatHelp(p));continue;}
             if(command==='/status'){status();continue;}
             if(command==='/verbose'){opts.verbose=!opts.verbose;renderer.verbose=opts.verbose;stdout.write(`  Verbose tool output ${opts.verbose?'on':'off'}\n`);continue;}
@@ -1342,29 +1881,20 @@ export async function main(argv:string[]):Promise<number> {
                 stdout.write(`  ${formatTokens(renderer.totals.promptTokens)} input · ${formatTokens(renderer.totals.completionTokens)} output tokens over ${renderer.totals.turns} turn${renderer.totals.turns===1?'':'s'} · ${cost}\n`);
                 continue;
             }
-            if(command==='/undo'||command==='/checkpoints'||command==='/redo'){
-                const describe=(changes:{status:string;path:string}[]):string=>changes.slice(0,12).map(c=>
-                    `    ${c.status==='added'?p.red('delete '):c.status==='deleted'?p.green('restore'):p.yellow('revert ')} ${c.path}`).join('\n')
-                    +(changes.length>12?p.gray(`\n    … ${changes.length-12} more`):'');
+            if(command==='/undo'||command==='/redo'){
                 let result;
                 if(command==='/redo'){
                     renderer.spinner.start('Redoing');
                     result=await checkpoints.redo().finally(()=>renderer.spinner.stop());
                 }else{
                     if(!checkpoints.list.length){stdout.write(p.gray('  No checkpoint yet: one is saved before each request that may change files (Agent and Auto modes).')+'\n');continue;}
-                    let index=checkpoints.list.length-1;
-                    if(command==='/checkpoints'){
-                        const chosen=await pick({title:'Go back to before which request?',maxVisible:12,
-                            choices:checkpoints.list.map((c,i)=>({value:i,label:c.label||'(request)',hint:timeAgo(new Date(c.at).toISOString())})).reverse()});
-                        if(chosen===undefined){continue;}
-                        index=chosen;
-                    }
+                    const index=checkpoints.list.length-1;
                     const target=checkpoints.list[index];
                     renderer.spinner.start('Comparing with the checkpoint');
                     const changes=await checkpoints.changesSince(index).finally(()=>renderer.spinner.stop());
                     if(!changes){stderr.write(pe.red('  Could not compare with the checkpoint (is git installed?)')+'\n');continue;}
                     if(!changes.length){stdout.write(p.gray(`  No file has changed since before "${target.label}".`)+'\n');continue;}
-                    stdout.write(`  Going back to before "${target.label}" changes:\n${describe(changes)}\n`);
+                    stdout.write(`  Going back to before "${target.label}" changes:\n${describeChanges(changes)}\n`);
                     const sure=await pick({title:'Put these files back?',choices:[{value:true,label:'Yes, put them back'},{value:false,label:'No'}]});
                     if(!sure){continue;}
                     renderer.spinner.start('Putting the files back');
@@ -1376,19 +1906,222 @@ export async function main(argv:string[]):Promise<number> {
                     +p.gray(command==='/redo'?'':' · /redo takes it back')+'\n');
                 // The model is told, so it does not rely on changes that are gone.
                 if(files.length){shellContext=(shellContext?shellContext+'\n\n':'')+`[The user ${command==='/redo'?'redid':'undid'} the file changes of the request "${result.label}". Files now as they were ${command==='/redo'?'after':'before'} it: ${files.slice(0,40).join(', ')}]`;}
+                await updateSessionStats();
+                continue;
+            }
+            if(command==='/rewind'){
+                if(!marks.length){stdout.write(p.gray('  Nothing to go back to yet: each request you send in this conversation can be gone back to.')+'\n');continue;}
+                const chosen=await pick({title:'Go back to before which request?',maxVisible:12,filter:true,
+                    choices:marks.map((m,i)=>({value:i,label:m.label||'(request)',
+                        hint:timeAgo(new Date(m.at).toISOString())+(m.history===undefined?' · before the summary':'')})).reverse(),
+                    footer:'↑↓ to move · type to filter · enter to choose · esc to cancel'});
+                if(chosen===undefined){continue;}
+                const mark=marks[chosen];
+                // Files: as they were before the first request from there on that could change them.
+                const fileMark=marks.slice(chosen).find(m=>m.snapshot);
+                let changes:Awaited<ReturnType<typeof checkpoints.changesSinceId>>;
+                if(fileMark){
+                    renderer.spinner.start('Comparing with the checkpoint');
+                    changes=await checkpoints.changesSinceId(fileMark.snapshot!).finally(()=>renderer.spinner.stop());
+                }
+                const fileCount=changes?.length??0;
+                const canConversation=mark.history!==undefined&&mark.history<=agent!.history.length;
+                const choices:{value:'both'|'conversation'|'files'|'cancel';label:string;hint?:string}[]=[];
+                const filesHint=`put back ${fileCount} file${fileCount===1?'':'s'}`;
+                if(canConversation&&fileCount){choices.push({value:'both',label:'Files and conversation',hint:`${filesHint}, forget the messages from there on`});}
+                if(canConversation){choices.push({value:'conversation',label:'Conversation only',hint:fileCount?'the files stay as they are now':'no file has changed since'});}
+                if(fileCount){choices.push({value:'files',label:'Files only',hint:`${filesHint}, the conversation stays`});}
+                if(!choices.length){
+                    stdout.write(p.gray(fileMark&&!changes?'  Could not compare with the checkpoint (is git installed?).':'  No file has changed since then, and the conversation was summarised since (/compact), so it has nothing to go back to.')+'\n');
+                    continue;
+                }
+                choices.push({value:'cancel',label:'Cancel'});
+                if(fileCount){stdout.write(`  Since before "${mark.label}":\n${describeChanges(changes!)}\n`);}
+                const what=await pick({title:`Go back to before "${truncate(mark.label,60)}"?`,choices,footer:'enter to choose · esc to cancel'});
+                if(!what||what==='cancel'){continue;}
+                if(what==='both'||what==='files'){
+                    renderer.spinner.start('Putting the files back');
+                    const result=await checkpoints.restore(fileMark!.snapshot!,mark.label).finally(()=>renderer.spinner.stop());
+                    if('error' in result){stderr.write(pe.red(`  ${result.error}`)+'\n');continue;}
+                    stdout.write(`${p.green(SYMBOLS.check)} Put back ${result.restored.length} file${result.restored.length===1?'':'s'} as they were before "${mark.label}"`+p.gray(' · /redo takes it back')+'\n');
+                }
+                if(what==='both'||what==='conversation'){
+                    agent=makeAgent(agent!.history.slice(0,mark.history));
+                    marks.splice(chosen);
+                    planReady=false;
+                    persist();
+                    // The request goes back in the box, to change and send again.
+                    prefill=mark.typed;
+                    stdout.write(`${p.green(SYMBOLS.check)} Back to before "${mark.label}"`+p.gray(mark.typed?' · it is in the box: change it and press enter, or clear it':'')+'\n');
+                    if(what==='conversation'&&fileCount){shellContext=(shellContext?shellContext+'\n\n':'')+'[The user went back in this conversation but kept the file changes made since: read files again before relying on what the conversation says about them.]';}
+                }else{
+                    shellContext=(shellContext?shellContext+'\n\n':'')+`[The user put the files back as they were before the request "${mark.label}"; the conversation is unchanged. Read files again before relying on them: ${(changes??[]).slice(0,40).map(c=>c.path).join(', ')}]`;
+                }
+                await updateSessionStats();
                 continue;
             }
             if(command==='/diff'){
-                const git=(args:string[])=>spawnSync('git',args,{cwd:opts.cwd,encoding:'utf8',windowsHide:true,maxBuffer:16*1024*1024});
-                const inside=git(['rev-parse','--is-inside-work-tree']);
-                if(inside.status!==0){stderr.write(pe.yellow('  '+(inside.error?'git is not installed':'Not a git repository; /diff needs git'))+'\n');continue;}
-                const diff=git(['--no-pager','diff',...(p.enabled?['--color=always']:[]),...restWords]);
-                const stat=git(['--no-pager','diff','--stat',...restWords]);
-                const untracked=git(['ls-files','--others','--exclude-standard',...restWords]).stdout.split('\n').filter(Boolean);
-                if(diff.status!==0){stderr.write(pe.red('  git diff failed: '+(diff.stderr.split('\n')[0]||'').trim())+'\n');continue;}
-                if(!diff.stdout.trim()&&!untracked.length){stdout.write(p.gray('  No uncommitted changes.')+'\n');continue;}
-                if(diff.stdout.trim()){stdout.write(diff.stdout+'\n'+stat.stdout);}
-                if(untracked.length){stdout.write(p.gray(`  ${untracked.length} untracked file${untracked.length===1?'':'s'}: `)+untracked.slice(0,20).join(', ')+(untracked.length>20?' …':'')+'\n');}
+                // /diff: this conversation's changes · /diff last: the last request's · /diff git: all uncommitted ones.
+                // Paths narrow it; --editor opens the files side by side in VS Code.
+                const words=restWords.filter(Boolean);
+                const inEditor=words.includes('--editor');
+                const which=words[0]==='git'||words[0]==='last'?words[0]:'session';
+                const paths=words.filter((w,i)=>w!=='--editor'&&!(i===0&&which!=='session'));
+                if(which==='git'){
+                    const git=(args:string[])=>spawnSync('git',args,{cwd:opts.cwd,encoding:'utf8',windowsHide:true,maxBuffer:16*1024*1024});
+                    const inside=git(['rev-parse','--is-inside-work-tree']);
+                    if(inside.status!==0){stderr.write(pe.yellow('  '+(inside.error?'git is not installed':'Not a git repository: /diff git needs one (/diff shows what Codico changed)'))+'\n');continue;}
+                    const diff=git(['--no-pager','diff',...(p.enabled?['--color=always']:[]),'--',...paths]);
+                    const stat=git(['--no-pager','diff','--stat','--',...paths]);
+                    const untracked=git(['ls-files','--others','--exclude-standard','--',...paths]).stdout.split('\n').filter(Boolean);
+                    if(diff.status!==0){stderr.write(pe.red('  git diff failed: '+(diff.stderr.split('\n')[0]||'').trim())+'\n');continue;}
+                    if(!diff.stdout.trim()&&!untracked.length){stdout.write(p.gray('  No uncommitted changes.')+'\n');continue;}
+                    if(inEditor){
+                        const head=git(['rev-parse','HEAD']).stdout.trim();
+                        const changed=git(['diff','--name-only','--',...paths]).stdout.split('\n').filter(Boolean);
+                        if(!head||!changed.length){stdout.write(p.gray('  Only untracked files: nothing to compare with.')+'\n');continue;}
+                        const code=onPath('code');
+                        if(!code){stderr.write(pe.yellow('  /diff --editor needs VS Code\'s "code" command on PATH.')+'\n');continue;}
+                        const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codico-diff-'));
+                        for(const file of changed.slice(0,10)){
+                            const left=path.join(dir,'HEAD',file);
+                            fs.mkdirSync(path.dirname(left),{recursive:true});
+                            const shown=spawnSync('git',['show',`HEAD:${file}`],{cwd:opts.cwd,windowsHide:true,maxBuffer:32*1024*1024});
+                            fs.writeFileSync(left,shown.status===0?shown.stdout:'');
+                            let right=path.join(opts.cwd,file);
+                            if(!fs.existsSync(right)){right=path.join(dir,'deleted',file);fs.mkdirSync(path.dirname(right),{recursive:true});fs.writeFileSync(right,'');}
+                            const child=process.platform==='win32'
+                                ?spawn(`"${code}" --diff "${left}" "${right}"`,{shell:true,detached:true,stdio:'ignore',windowsHide:true})
+                                :spawn(code,['--diff',left,right],{detached:true,stdio:'ignore'});
+                            child.on('error',()=>undefined);child.unref();
+                        }
+                        stdout.write(p.gray(`  Opened ${Math.min(10,changed.length)} file${changed.length===1?'':'s'} in VS Code: the last commit on the left, now on the right.`)+'\n');
+                        continue;
+                    }
+                    if(diff.stdout.trim()){stdout.write(diff.stdout+'\n'+stat.stdout);}
+                    if(untracked.length){stdout.write(p.gray(`  ${untracked.length} untracked file${untracked.length===1?'':'s'}: `)+untracked.slice(0,20).join(', ')+(untracked.length>20?' …':'')+'\n');}
+                    continue;
+                }
+                const lastMark=[...marks].reverse().find(m=>m.snapshot);
+                const base=which==='last'?lastMark?.snapshot:sessionSnapshot;
+                if(!base){
+                    stdout.write(p.gray(`  Codico has not changed files in this conversation${opts.permissions==='read'?' (it does not in Ask and Plan modes)':''}. `)
+                        +p.accent('/diff git')+p.gray(' shows all uncommitted changes.')+'\n');
+                    continue;
+                }
+                renderer.spinner.start('Comparing');
+                const now=await checkpoints.now().catch(()=>undefined);
+                const stats=now?await checkpoints.statsSince(base,paths,now):undefined;
+                const text=now&&stats?.files.length&&!inEditor?await checkpoints.diffSince(base,paths,now):'';
+                renderer.spinner.stop();
+                if(!stats||text===undefined){stderr.write(pe.red('  Could not compare with the checkpoint (is git installed?)')+'\n');continue;}
+                const since=which==='last'?`before "${lastMark!.label}"`:'the start of this conversation';
+                if(!stats.files.length){stdout.write(p.gray(`  No file differs from ${since}.`)+'\n');continue;}
+                if(inEditor){await openDiffs(base,stats.files.map(f=>f.path));continue;}
+                printDiff(text);
+                stdout.write('\n'+stats.files.slice(0,30).map(f=>`  ${p.green(('+'+f.added).padStart(6))} ${p.red(('−'+f.removed).padEnd(6))} ${hyperlink(sanitize(f.path),renderer.link?.(f.path))}`).join('\n')
+                    +(stats.files.length>30?p.gray(`\n  … ${stats.files.length-30} more`):'')+'\n');
+                stdout.write(p.gray(`  ${stats.files.length} file${stats.files.length===1?'':'s'} changed since ${since} · `)+p.green('+'+stats.added)+' '+p.red('−'+stats.removed)
+                    +p.gray(' · ')+p.accent('/diff --editor')+p.gray(' side by side · ')+p.accent('/rewind')+p.gray(' goes back')+'\n');
+                continue;
+            }
+            if(command==='/permissions'){
+                // Kinds of action approved without asking, for this session; saved, for each session in this folder.
+                let index=0;
+                for(;;){
+                    const saved=new Set((workspaceSettings(opts.cwd).approvals??[]).filter(isApprovalKind));
+                    const choice=await pick<ApprovalKind|'save'|'done'>({
+                        title:opts.auto?'Approve without asking (Auto mode approves everything anyway)':'Approve without asking',
+                        choices:[
+                            ...APPROVAL_KINDS.map(k=>{
+                                const implied=!approvals.has(k.kind)&&allowedBy(approvals,k.kind);
+                                return {value:k.kind as ApprovalKind|'save'|'done',label:`${allowedBy(approvals,k.kind)?'[✓]':'[ ]'} ${k.label}`,
+                                    hint:k.hint+(implied?' · included in all commands':'')+(saved.has(k.kind)?' · saved for this folder':'')};
+                            }),
+                            {value:'save',label:'Save as this folder\'s default',hint:'Codico starts with these each time in this folder'},
+                            {value:'done',label:'Done'},
+                        ],
+                        initial:index,
+                        footer:'enter turns one on or off · esc when done',
+                    });
+                    if(!choice||choice==='done'){break;}
+                    if(choice==='save'){
+                        updateWorkspaceSettings(opts.cwd,{approvals:[...approvals]});
+                        stdout.write(`${p.green(SYMBOLS.check)} Saved for ${tildify(opts.cwd)}: `+(approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', '):'ask for everything')+'\n');
+                        break;
+                    }
+                    if(approvals.has(choice)){approvals.delete(choice);}else{approvals.add(choice);}
+                    index=APPROVAL_KINDS.findIndex(k=>k.kind===choice);
+                }
+                footer.render();
+                continue;
+            }
+            if(command==='/rules'){
+                // Instruction and rule files, and which apply: one can be turned off for this folder.
+                let index=0;
+                for(;;){
+                    const rules=new ProjectContext(opts.cwd,agent!.touchedFiles).rules;
+                    if(!rules.length){
+                        stdout.write(p.gray('  No instruction or rule files yet. Codico reads AGENTS.md, .codico/instructions.md and .codico/rules/*.md here, and ~/.codico/AGENTS.md and ~/.codico/rules/*.md for every project. ')
+                            +p.accent('/newrule')+p.gray(' writes one.')+'\n');
+                        break;
+                    }
+                    const choice=await pick<number>({
+                        title:'Instruction and rule files',maxVisible:14,
+                        choices:[
+                            ...rules.map((r,i)=>({value:i,label:`${r.disabled?'[ ]':'[✓]'} ${r.name}`,
+                                hint:[r.scope==='global'?'every project':'this project',
+                                    r.disabled?'off in this folder':r.paths?.length?(r.applies?`applies: ${r.matched}`:`for ${r.paths.join(', ')}`):'always applies'].join(' · ')})),
+                            {value:-1,label:'Done'},
+                        ],
+                        initial:index,
+                        footer:'enter turns one on or off (in this folder) · esc when done',
+                    });
+                    if(choice===undefined||choice<0){break;}
+                    const rule=rules[choice];
+                    const disabled=new Set(workspaceSettings(opts.cwd).disabledRules??[]);
+                    if(disabled.has(rule.name)){disabled.delete(rule.name);}else{disabled.add(rule.name);}
+                    updateWorkspaceSettings(opts.cwd,{disabledRules:[...disabled]});
+                    index=choice;
+                }
+                continue;
+            }
+            if(command==='/newrule'){
+                // A correction or a preference, turned into a rule file by the model (one request, no tools).
+                const request=rest||(await ask(p.gray('  What should Codico always (or never) do? ')))?.trim();
+                if(!request){continue;}
+                const conversation=readableTurns(agent!.history).slice(-12)
+                    .map(t=>`${t.role==='you'?'User':t.role==='codico'?'Codico':'Tools'}: ${t.text.replace(/\s+/g,' ').slice(0,600)}`).join('\n');
+                const controller=new AbortController();
+                running=controller;
+                renderer.spinner.start('Writing the rule');
+                let answer:string;
+                try{answer=await agent!.complete(newRulePrompt(request,conversation),NEWRULE_SYSTEM,controller.signal);}
+                catch(error){
+                    renderer.spinner.stop();
+                    stderr.write((controller.signal.aborted?pe.yellow('  Stopped'):pe.red('  Could not write the rule: '+friendlyError((error as Error).message,currentModel(),opts.ollamaUrl).title))+'\n');
+                    continue;
+                }finally{running=undefined;renderer.spinner.stop();}
+                const named=/^\s*name:\s*([^\n]+)\n/i.exec(answer);
+                const slug=(named?.[1]??request).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,48)||'rule';
+                const body=(named?answer.slice(named[0].length):answer).replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```\s*$/,'$1').trim()+'\n';
+                if(!body.trim()){stderr.write(pe.red('  The model wrote an empty rule; try again with more detail.')+'\n');continue;}
+                stdout.write('\n'+body.split('\n').map(line=>'    '+line).join('\n')+'\n');
+                const where=await pick<'project'|'global'|'cancel'>({title:`Save as ${slug}.md?`,choices:[
+                    {value:'project',label:'For this project',hint:`.codico/rules/${slug}.md`},
+                    {value:'global',label:'For every project',hint:`~/.codico/rules/${slug}.md`},
+                    {value:'cancel',label:'Do not save it'},
+                ]});
+                if(!where||where==='cancel'){continue;}
+                const dir=where==='project'?path.join(opts.cwd,'.codico','rules'):path.join(codicoHome(),'rules');
+                try{
+                    fs.mkdirSync(dir,{recursive:true});
+                    let file=path.join(dir,slug+'.md');
+                    for(let n=2;fs.existsSync(file);n++){file=path.join(dir,`${slug}-${n}.md`);}
+                    fs.writeFileSync(file,body);
+                    const shown=where==='project'?path.relative(opts.cwd,file).replace(/\\/g,'/'):tildify(file);
+                    stdout.write(`${p.green(SYMBOLS.check)} Saved ${hyperlink(shown,where==='project'?renderer.link?.(shown):undefined)} ${p.gray('· it applies from the next request · /rules lists it')}\n`);
+                }catch(error){stderr.write(pe.red(`  Could not save the rule: ${(error as Error).message}`)+'\n');}
                 continue;
             }
             if(command==='/sessions'){
@@ -1404,13 +2137,14 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(command==='/mcp'){
-                stdout.write('  MCP tools: '+(mcp?.tools.map(x=>x.server+'/'+x.name).join(', ')||p.gray('(none; start with --allow-mcp)'))+'\n');
+                await mcpMenu();
                 continue;
             }
-            if(command==='/new'||command==='/clear'){
+            if(command==='/new'){
                 persist();
                 session=store?.create(opts.model);
                 agent=makeAgent([]);
+                newConversation();
                 stdout.write(p.gray('  Started a new conversation'+(session?' '+session.id.slice(0,8):''))+'\n');
                 continue;
             }
@@ -1418,19 +2152,14 @@ export async function main(argv:string[]):Promise<number> {
                 if(!store){stdout.write('  Sessions disabled\n');continue;}
                 let id=rest||'last';
                 if(!rest){
-                    // Choose from this folder's earlier conversations, by what was last asked in each.
-                    const recent=store.list().filter(s=>s.id!==session?.id).slice(0,12);
+                    // This folder's earlier conversations: favourites first, then the newest; typing filters them.
+                    const all=store.list().filter(s=>s.id!==session?.id);
+                    const recent=[...all.filter(s=>s.starred),...all.filter(s=>!s.starred)].slice(0,50);
                     if(!recent.length){stdout.write(p.gray('  No earlier conversations in this folder.')+'\n');continue;}
-                    const choices=recent.map(s=>{
-                        let label=s.id.slice(0,8);
-                        try{
-                            const asked=store.load(s.id).history.filter(m=>isUserRequest(m)&&
-                                !/^(\[|You are a task planner|The user approved the plan|Continue the task from where)/.test(userRequestText(m,200).trimStart()));
-                            if(asked.length){label=userRequestText(asked[asked.length-1],60).replace(/\s+/g,' ').trim();}
-                        }catch{/* an unreadable session keeps its id as label */}
-                        return {value:s.id,label,hint:`${timeAgo(s.updatedAt)} · ${shortModel(s.model)}`};
-                    });
-                    const chosen=await pick({title:'Which conversation?',choices,maxVisible:12});
+                    const choices=recent.map(s=>({value:s.id,label:truncate(s.title.replace(/\s+/g,' ').trim()||s.id.slice(0,8),70),
+                        hint:`${s.starred?'★ ':''}${timeAgo(s.updatedAt)} · ${s.requests} request${s.requests===1?'':'s'} · ${shortModel(s.model)}`}));
+                    const chosen=await pick({title:'Which conversation?',choices,maxVisible:12,filter:true,
+                        footer:'↑↓ to move · type to filter · enter to resume · esc to cancel · codico history star <id> pins one'});
                     if(!chosen){continue;}
                     id=chosen;
                 }
@@ -1440,8 +2169,25 @@ export async function main(argv:string[]):Promise<number> {
                     const match=id==='last'?store.latest():found?store.load(found.id):undefined;
                     if(!match){throw new Error('No matching session');}
                     session=match;opts.model=match.model;agent=makeAgent(match.history);
+                    newConversation();
                     stdout.write(p.gray(`  Resumed ${match.id.slice(0,8)} (${opts.model}, ${match.history.filter(m=>m.role==='user').length} messages)`)+'\n');
                 }catch(error){stderr.write(pe.red('  '+String((error as Error).message))+'\n');}
+                continue;
+            }
+            if(command==='/model'&&restWords[0]==='plan'){
+                // The model that writes plans (Plan mode, /plan); the main model carries them out.
+                const value=restWords.slice(1).join(' ').trim();
+                if(!value){await chooseModel('Which model should write plans?',true,'plan');continue;}
+                if(value==='off'){
+                    opts.planModel=undefined;
+                    try{setUserConfig('planModel',undefined);}catch{/* only this session then */}
+                    stdout.write(`  ${p.green(SYMBOLS.check)} Plans are written by ${p.bold(opts.model)} again\n`);
+                    continue;
+                }
+                const problem=await modelProblem(value,opts.ollamaUrl);
+                if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
+                opts.planModel=value;
+                stdout.write(`  Plan model: ${p.bold(value)}`+p.gray(' (this session; codico config set planModel keeps it)')+'\n');
                 continue;
             }
             if(command==='/model'){
@@ -1483,8 +2229,12 @@ export async function main(argv:string[]):Promise<number> {
                 await run(INIT_PROMPT+(rest?'\n\nAlso: '+rest:''));
                 continue;
             }
+            if(command==='/plan'&&restWords[0]==='run'&&(restWords.length===1||/\.md$/i.test(rest)||fs.existsSync(path.resolve(opts.cwd,rest.slice(3).trim())))){
+                await runSavedPlan(rest.slice(3).trim());
+                continue;
+            }
             if(command==='/plan'||command==='/review'){
-                if(!rest){stderr.write(pe.yellow(`  Usage: ${command} <task>`)+'\n');continue;}
+                if(!rest){stderr.write(pe.yellow(`  Usage: ${command} <task>`+(command==='/plan'?' · /plan run [file] carries out a saved plan':''))+'\n');continue;}
                 if(command==='/plan'){planReady=false;await planFlow(rest);}
                 else{await recover(await run(REVIEW_PROMPT+'\n\n'+rest));}
                 continue;

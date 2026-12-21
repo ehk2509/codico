@@ -7,7 +7,7 @@ interface KeyInput {
     on(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
     off(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
 }
-interface Key { name?: string; ctrl?: boolean; shift?: boolean }
+interface Key { name?: string; ctrl?: boolean; shift?: boolean; meta?: boolean }
 interface Out { write(text: string): unknown; columns?: number }
 
 export interface SelectOptions<T> {
@@ -18,62 +18,81 @@ export interface SelectOptions<T> {
     footer?: string;
     signal?: AbortSignal;
     maxVisible?: number;
+    /** Typing filters the list (by label and hint); j, k, q and digits are then text, not shortcuts. */
+    filter?: boolean;
+}
+
+/** The choices whose label or hint contains every typed word (case ignored), in their order. */
+export function filterChoices<T>(choices: Choice<T>[], query: string): Choice<T>[] {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) { return choices; }
+    return choices.filter(c => { const text = (c.label + ' ' + (c.hint ?? '')).toLowerCase(); return words.every(w => text.includes(w)); });
 }
 
 /**
  * Show a list and resolve with the chosen value, or undefined on Esc / Ctrl+C / abort.
- * Keys: ↑/↓ (or k/j), 1-9 to jump, Enter to choose, Esc to cancel.
+ * Keys: ↑/↓ (or k/j), 1-9 to jump, Enter to choose, Esc to cancel; with `filter`, typing narrows the list.
  */
 export function select<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions<T>): Promise<T | undefined> {
-    const { choices } = options;
-    if (!choices.length) { return Promise.resolve(undefined); }
-    const visible = Math.min(choices.length, options.maxVisible ?? 10);
-    let index = options.initial ?? Math.max(0, choices.findIndex(c => c.current));
-    let top = Math.max(0, Math.min(index - visible + 1, choices.length - visible));
+    if (!options.choices.length) { return Promise.resolve(undefined); }
+    let query = '';
+    let shown = options.choices;
+    const visibleRows = (): number => Math.max(1, Math.min(shown.length, options.maxVisible ?? 10));
+    let index = options.initial ?? Math.max(0, options.choices.findIndex(c => c.current));
+    let top = Math.max(0, Math.min(index - visibleRows() + 1, shown.length - visibleRows()));
     let drawn = 0;
     const p = paint;
 
     const render = (): void => {
         if (drawn) { out.write(`\x1b[${drawn}A\r\x1b[J`); }
+        const visible = visibleRows();
         if (index < top) { top = index; }
         if (index >= top + visible) { top = index - visible + 1; }
+        top = Math.max(0, Math.min(top, shown.length - visible));
         // Every row must fit on one terminal line, or the menu cannot redraw itself in place.
         const width = (out.columns || 80) - 1;
-        const lines = [truncate(`${p.accent('?')} ${p.bold(options.title)}`, width)];
-        for (let i = top; i < top + visible; i++) {
-            const c = choices[i];
+        const search = options.filter ? (query ? ` ${p.accent('› ' + query)}` : p.gray('  (type to filter)')) : '';
+        const lines = [truncate(`${p.accent('?')} ${p.bold(options.title)}${search}`, width)];
+        if (!shown.length) { lines.push(p.gray('    nothing matches')); }
+        for (let i = top; i < top + visible && i < shown.length; i++) {
+            const c = shown[i];
             const active = i === index;
-            const number = i < 9 ? `${i + 1}.` : '  ';
+            const number = i < 9 && !options.filter ? `${i + 1}.` : '  ';
             const mark = c.current ? p.green(' ' + SYMBOLS.check) : '';
             const label = active ? p.accent(p.bold(c.label)) : c.label;
             const hint = c.hint ? p.gray('  ' + c.hint) : '';
             lines.push(truncate(`${active ? p.accent(SYMBOLS.prompt) : ' '} ${p.gray(number)} ${label}${mark}${hint}`, width));
         }
-        const more = choices.length > visible ? `${index + 1}/${choices.length} · ` : '';
+        const more = shown.length > visible ? `${index + 1}/${shown.length} · ` : '';
         lines.push(truncate(p.gray(`  ${more}${options.footer ?? '↑↓ to move · enter to choose · esc to cancel'}`), width));
         out.write(lines.join('\n') + '\n');
         drawn = lines.length;
     };
 
     return new Promise(resolve => {
-        const finish = (value: T | undefined): void => {
+        const finish = (value: T | undefined, label?: string): void => {
             input.off('keypress', onKey);
             options.signal?.removeEventListener('abort', onAbort);
             // Collapse the menu to one summary line.
             if (drawn) { out.write(`\x1b[${drawn}A\r\x1b[J`); }
-            const chosen = value === undefined ? p.gray('cancelled') : p.accent(choices[index].label);
+            const chosen = value === undefined ? p.gray('cancelled') : p.accent(label ?? '');
             out.write(`${p.accent('?')} ${p.bold(options.title)} ${chosen}\n`);
             resolve(value);
         };
+        const choose = (): void => { const c = shown[index]; if (c) { finish(c.value, c.label); } };
+        const refilter = (): void => { shown = filterChoices(options.choices, query); index = 0; top = 0; render(); };
         const onKey = (text: string | undefined, key: Key | undefined): void => {
             const name = key?.name;
-            if (name === 'up' || text === 'k') { index = (index - 1 + choices.length) % choices.length; render(); }
-            else if (name === 'down' || text === 'j' || (name === 'tab' && !key?.shift)) { index = (index + 1) % choices.length; render(); }
-            else if (name === 'pageup') { index = Math.max(0, index - visible); render(); }
-            else if (name === 'pagedown') { index = Math.min(choices.length - 1, index + visible); render(); }
-            else if (name === 'return' || name === 'enter') { finish(choices[index].value); }
-            else if (name === 'escape' || (key?.ctrl && name === 'c') || text === 'q') { finish(undefined); }
-            else if (text && /^[1-9]$/.test(text) && Number(text) <= choices.length) { index = Number(text) - 1; finish(choices[index].value); }
+            const count = Math.max(1, shown.length);
+            if (name === 'up' || (!options.filter && text === 'k')) { index = (index - 1 + count) % count; render(); }
+            else if (name === 'down' || (!options.filter && text === 'j') || (name === 'tab' && !key?.shift)) { index = (index + 1) % count; render(); }
+            else if (name === 'pageup') { index = Math.max(0, index - visibleRows()); render(); }
+            else if (name === 'pagedown') { index = Math.min(count - 1, index + visibleRows()); render(); }
+            else if (name === 'return' || name === 'enter') { choose(); }
+            else if (name === 'escape' || (key?.ctrl && name === 'c') || (!options.filter && text === 'q')) { finish(undefined); }
+            else if (options.filter && name === 'backspace') { if (query) { query = query.slice(0, -1); refilter(); } }
+            else if (options.filter && text && text.length === 1 && text >= ' ' && !key?.ctrl && !key?.meta) { query += text; refilter(); }
+            else if (!options.filter && text && /^[1-9]$/.test(text) && Number(text) <= shown.length) { index = Number(text) - 1; choose(); }
         };
         const onAbort = (): void => finish(undefined);
         if (options.signal?.aborted) { resolve(undefined); return; }

@@ -4,14 +4,16 @@
  *   codico history show <id>                  print one (what was asked and answered)
  *   codico history export <id> [-o file]      save one as HTML (or Markdown with a .md name)
  *   codico history rename <id> <title…>       give one a name
+ *   codico history star|unstar <id>           mark one as a favourite (listed first)
+ *   codico history search <words…>            the ones that mention all the words
  *   codico history delete <id>                delete one
- * An id can be shortened to its first characters.
+ * An id can be shortened to its first characters. `--starred` lists the favourites only.
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { ChatMessage } from '../../openRouterClient';
 import { messageText } from '../../historyCompaction';
-import { SavedSession, SessionStore, typedRequests } from '../sessions';
+import { SavedSession, SessionStore, SessionSummary, typedRequests } from '../sessions';
 import { CommandContext, takeOption, timeAgo } from './context';
 
 /** The conversation as turns a person reads: requests, answers and the tools used in between. */
@@ -78,16 +80,38 @@ export async function historyCommand(args: string[], ctx: CommandContext): Promi
         if (!found) { throw new Error(`No single conversation in this folder starts with "${id}"`); }
         return found;
     };
+    const line = (s: SessionSummary, excerpt?: string): string =>
+        `${s.starred ? p.yellow('★') : ' '} ${p.bold(s.id.slice(0, 8))}  ${p.gray(timeAgo(s.updatedAt).padEnd(11))} ${s.title.slice(0, 70)}  ${p.gray(`${s.requests} request${s.requests === 1 ? '' : 's'} · ${s.model}`)}\n`
+        + (excerpt ? `             ${p.gray('… ' + excerpt)}\n` : '');
+    if (action === 'search' || (action.startsWith('--') && args.includes('--search'))) {
+        const [flagged, words] = takeOption(args.filter(a => a !== 'search'), '--search', true);
+        const query = [flagged, ...words.filter(a => !a.startsWith('--'))].filter(Boolean).join(' ').trim();
+        if (!query) { throw new Error('codico history search needs words to look for'); }
+        const found = store.search(query);
+        if (ctx.json) { out.write(JSON.stringify(found, null, 2) + '\n'); return 0; }
+        if (!found.length) { out.write(p.gray(`No conversation in this folder mentions "${query}".`) + '\n'); return 0; }
+        for (const s of found) { out.write(line(s, s.excerpt)); }
+        return 0;
+    }
     if (action === 'list' || action.startsWith('--')) {
-        const [limitText] = takeOption(action.startsWith('--') ? args : rest, '--limit', true);
+        const options = action.startsWith('--') ? args : rest;
+        const [limitText, afterLimit] = takeOption(options, '--limit', true);
+        const [starredOnly] = takeOption(afterLimit, '--starred', false);
         const limit = limitText ? Math.max(1, Number(limitText) || 50) : 50;
-        const sessions = store.list().slice(0, limit);
+        // Favourites first, then the newest.
+        const all = store.list();
+        const sessions = [...all.filter(s => s.starred), ...(starredOnly ? [] : all.filter(s => !s.starred))].slice(0, limit);
         if (ctx.json) { out.write(JSON.stringify(sessions, null, 2) + '\n'); return 0; }
-        if (!sessions.length) { out.write(p.gray('No saved conversations in this folder.') + '\n'); return 0; }
-        for (const s of sessions) {
-            out.write(`${p.bold(s.id.slice(0, 8))}  ${p.gray(timeAgo(s.updatedAt).padEnd(11))} ${s.title.slice(0, 70)}  ${p.gray(`${s.requests} request${s.requests === 1 ? '' : 's'} · ${s.model}`)}\n`);
-        }
-        out.write(p.gray(`\nResume one with: codico --resume <id>   ·   codico history show|export|rename|delete <id>`) + '\n');
+        if (!sessions.length) { out.write(p.gray(starredOnly ? 'No starred conversations in this folder.' : 'No saved conversations in this folder.') + '\n'); return 0; }
+        for (const s of sessions) { out.write(line(s)); }
+        out.write(p.gray(`\nResume one with: codico --resume <id>   ·   codico history show|export|rename|star|search|delete`) + '\n');
+        return 0;
+    }
+    if (action === 'star' || action === 'unstar') {
+        const session = pick(rest[0]);
+        session.starred = action === 'star' || undefined;
+        store.save(session, false);
+        out.write(`${p.green('✓')} ${session.id.slice(0, 8)} ${action === 'star' ? 'starred' : 'unstarred'}\n`);
         return 0;
     }
     if (action === 'show') {
@@ -112,7 +136,7 @@ export async function historyCommand(args: string[], ctx: CommandContext): Promi
         const title = rest.slice(1).join(' ').trim();
         if (!title) { throw new Error('codico history rename <id> <title> needs a title'); }
         session.title = title.slice(0, 200);
-        store.save(session);
+        store.save(session, false);
         out.write(`${p.green('✓')} ${session.id.slice(0, 8)} is now "${session.title}"\n`);
         return 0;
     }
@@ -122,5 +146,5 @@ export async function historyCommand(args: string[], ctx: CommandContext): Promi
         out.write(`${p.green('✓')} Deleted ${session.id.slice(0, 8)}\n`);
         return 0;
     }
-    throw new Error(`Unknown history action "${action}" (list, show, export, rename, delete)`);
+    throw new Error(`Unknown history action "${action}" (list, show, export, rename, star, unstar, search, delete)`);
 }

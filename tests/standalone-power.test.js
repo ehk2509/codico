@@ -38,7 +38,7 @@ test('checkpoints put files back as they were before a request, and /redo takes 
   const cwd = tempDir(t, 'codico-cp-');
   fs.writeFileSync(path.join(cwd, 'app.js'), 'one\n');
   const checkpoints = new m.Checkpoints(cwd);
-  assert.equal(await checkpoints.snapshot('change app.js'), true);
+  assert.match(await checkpoints.snapshot('change app.js'), /^[0-9a-f]{40,64}$/);
   fs.writeFileSync(path.join(cwd, 'app.js'), 'two\n');
   fs.writeFileSync(path.join(cwd, 'new.js'), 'created\n');
   const changes = await checkpoints.changesSince();

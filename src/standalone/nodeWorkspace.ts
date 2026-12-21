@@ -17,6 +17,27 @@ import { CompiledRule, compileIgnoreRules, ignoredByRules } from '../ignorePatte
 export type CliPermission = 'read' | 'edits' | 'all';
 export type CliApproval = (kind: 'write' | 'command', description: string) => Promise<boolean>;
 
+/** What an edit or command approval is about, so the person can change it before it happens. */
+export interface ReviewRequest {
+    /** A file change: the file and its complete proposed content. */
+    filepath?: string;
+    proposed?: string;
+    /** A command to run. */
+    command?: string;
+}
+/**
+ * The answer to an approval with room for more than yes or no: a reason given with a refusal (for the
+ * model), or the person's own version of the change or command (`content`) to use instead.
+ */
+export interface ReviewAnswer { approved: boolean; reason?: string; content?: string }
+export type CliReview = (kind: 'write' | 'command', description: string, request: ReviewRequest) => Promise<ReviewAnswer>;
+
+/** The refusal as the model reads it: what was refused, then what the person said. */
+function refusal(base: string, answer: ReviewAnswer): string {
+    const reason = answer.reason?.replace(/\s+/g, ' ').trim().slice(0, 2000);
+    return reason ? `${base}. The user said: ${reason}` : base;
+}
+
 const SKIP_DIRS = new Set(['.git', '.codico', 'node_modules', 'out', 'dist', '.next', 'coverage', '.cache']);
 const PROTECTED = new Set(['.git', '.env', '.npmrc', '.ssh', '.aws', '.gnupg', '.netrc']);
 const READ_LIMIT = 16_000;
@@ -145,11 +166,15 @@ export class NodeWorkspace {
         return files;
     }, name => this.resolve(name));
 
-    constructor(cwd: string, permissions: CliPermission = 'read', approve: CliApproval = async () => false) {
+    private readonly review: CliReview;
+
+    /** `review`: approvals that can also take a reason or the person's own version (default: `approve`). */
+    constructor(cwd: string, permissions: CliPermission = 'read', approve: CliApproval = async () => false, review?: CliReview) {
         this.cwd = fs.realpathSync(cwd);
         if (!fs.statSync(this.cwd).isDirectory()) { throw new Error('Workspace must be a directory'); }
         this.permissions = permissions;
         this.approve = approve;
+        this.review = review ?? (async (kind, description) => ({ approved: await approve(kind, description) }));
         this.ignoreRules = this.loadRules();
     }
 
@@ -437,7 +462,10 @@ export class NodeWorkspace {
                 if (Buffer.byteLength(tool.content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 if (original === tool.content) { return `Unchanged ${tool.filepath}`; }
                 const diff = computeLineDiff(original ?? '', tool.content, 80);
-                if (!await this.approve('write', `Write ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve file write'; }
+                const answer = await this.review('write', `Write ${tool.filepath}\n${diff}`, { filepath: tool.filepath, proposed: tool.content });
+                if (!answer.approved) { return refusal('Denied: user did not approve file write', answer); }
+                const content = this.ownVersion(answer, tool.content);
+                if (Buffer.byteLength(content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 signal.throwIfAborted();
                 this.resolve(tool.filepath);
                 const current = await readEditable(target).catch((error: NodeJS.ErrnoException) => {
@@ -445,8 +473,8 @@ export class NodeWorkspace {
                     throw error;
                 });
                 if (current !== original) { return 'Edit rejected: file changed while awaiting approval'; }
-                await this.replaceAtomic(target, tool.content, signal);
-                return `Wrote ${tool.filepath} (${Buffer.byteLength(tool.content, 'utf8')} bytes)`;
+                await this.replaceAtomic(target, content, signal);
+                return `Wrote ${tool.filepath} (${Buffer.byteLength(content, 'utf8')} bytes)` + (content === tool.content ? '' : EDITED_NOTE);
             }
             case 'edit_file': {
                 if (this.permissions === 'read') { return 'Denied: edits are disabled. Use --allow-edits.'; }
@@ -474,12 +502,17 @@ export class NodeWorkspace {
                 if (proposed === original) { return `Unchanged ${tool.filepath}`; }
                 if (Buffer.byteLength(proposed, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 const diff = computeLineDiff(original, proposed, 80);
-                if (!await this.approve('write', `Edit ${tool.filepath}\n${diff}`)) { return 'Denied: user did not approve edit'; }
+                const answer = await this.review('write', `Edit ${tool.filepath}\n${diff}`, { filepath: tool.filepath, proposed });
+                if (!answer.approved) { return refusal('Denied: user did not approve edit', answer); }
+                const content = this.ownVersion(answer, proposed);
+                if (Buffer.byteLength(content, 'utf8') > FILE_LIMIT) { return 'Edit rejected: proposed file exceeds 2 MB limit'; }
                 signal.throwIfAborted();
                 this.resolve(tool.filepath);
                 const latest = await readEditable(target);
                 if (latest !== original) { return 'Edit rejected: file changed while awaiting approval'; }
-                await this.replaceAtomic(target, proposed, signal);
+                await this.replaceAtomic(target, content, signal);
+                // The person's own version: what the model proposed is not what the file holds.
+                if (content !== proposed) { return `Edited ${tool.filepath}` + EDITED_NOTE; }
                 const line = original.slice(0, offset).split('\n').length;
                 const snippet = editResultSnippet(proposed.split(/\r?\n/), line - 1, replacement.split('\n').length, 3);
                 const audit = buildLocalInvariantAudit(proposed, replacement, tool.filepath, original);
@@ -487,18 +520,30 @@ export class NodeWorkspace {
             }
             case 'run_terminal': {
                 if (this.permissions !== 'all') { return 'Denied: commands are disabled. Use --allow-commands.'; }
-                if (!await this.approve('command', `Run command: ${tool.command}`)) { return 'Denied: user did not approve command'; }
+                const answer = await this.review('command', `Run command: ${tool.command}`, { command: tool.command });
+                if (!answer.approved) { return refusal('Denied: user did not approve command', answer); }
+                // The person may have changed the command before it ran: run theirs, and say so.
+                const command = answer.content?.trim() || tool.command;
+                const changed = command !== tool.command ? `[The user changed the command before running it. It ran: ${command}]\n` : '';
                 const result = await runTerminalProcess({
-                    command: tool.command,
+                    command,
                     cwd: this.cwd,
                     timeoutMs: 120_000,
                     signal,
                     env: buildTerminalEnvironment(),
                     maxCapturedBytes: 64 * 1024,
                 });
-                return `Exit code: ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}${result.stopped ? ' (stopped)' : ''}\n${clipTerminalOutput(result.output, TOOL_LIMIT)}${result.error ? '\n' + result.error : ''}`;
+                return `Exit code: ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}${result.stopped ? ' (stopped)' : ''}\n${changed}${clipTerminalOutput(result.output, TOOL_LIMIT)}${result.error ? '\n' + result.error : ''}`;
             }
             default: return `Tool '${tool.type}' is not supported in the standalone CLI yet`;
         }
     }
+
+    /** The content to write: the person's own version when they changed the proposal while approving it. */
+    private ownVersion(answer: ReviewAnswer, proposed: string): string {
+        return typeof answer.content === 'string' ? answer.content : proposed;
+    }
 }
+
+/** Told to the model when the person changed a proposed file before approving it. */
+const EDITED_NOTE = '\n[The user edited your proposed change before approving it: the file holds their version, not yours. Read it before changing it again.]';
