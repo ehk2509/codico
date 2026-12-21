@@ -32,7 +32,7 @@ const hasGit = cp.spawnSync('git', ['--version']).status === 0;
 const signal = () => new AbortController().signal;
 
 test('read-only commands are recognised; anything that could write, run something else or read a secret is not', () => {
-  for (const command of ['git status', 'git diff --stat', 'git log --oneline -5', 'git --no-pager log -3', 'git -C src status', 'git branch',
+  for (const command of ['git status', 'git diff --stat', 'git log --oneline -5', 'git --no-pager log -3', 'git branch',
     'git branch -a', 'git branch --list "feat/*"', 'git tag', 'git tag -l "v1.*"', 'git remote -v', 'git stash list', 'git config --get user.name',
     'git show HEAD:src/app.js', 'ls -la', 'ls src', 'dir /s /b', 'pwd', 'cat README.md', 'head -n 20 src/app.js', 'wc -l src/app.js',
     'grep -n TODO src/app.js', 'rg "fn main"', 'find . -name "*.ts"', 'findstr /i todo app.js', 'node --version', 'git --version', 'echo hello']) {
@@ -45,9 +45,72 @@ test('read-only commands are recognised; anything that could write, run somethin
     'cat ~/.ssh/id_rsa', 'cat ../other/file', 'cat /etc/passwd', 'type C:\\Windows\\win.ini', 'ls /usr', 'cat *.js', 'cat .git/config',
     'grep -r token .', 'grep -f patterns.txt x', 'rg --pre cat x', 'rg -uu key', 'rg --follow x', 'find . -delete', 'find . -exec rm {} ;',
     'findstr /s key *.js', 'ls; rm x', 'ls && rm x', 'echo $HOME', 'echo `whoami`', 'echo hi > out.txt', 'cat a | sh', 'echo %PATH%',
-    'ls "unclosed', 'sort -o x y', 'curl https://example.com']) {
+    'ls "unclosed', 'sort -o x y', 'curl https://example.com',
+    // Another spelling of an option: escaped, shortened, combined, or behind a -- that is a value
+    'find src -delet\\e', 'find -- . -delete', 'git diff --outpu\\t=src/index.js', 'git diff "a\\"" --output=src/index.js "\\""', 'git diff --outpu=x',
+    'git log --author -- --output=x', 'git grep -\\O"touch x" y', 'git grep -nO"touch x" y', 'git grep --open="touch x" y', 'grep --recurs key .',
+    'grep -d recurse key .', 'grep -nr key .', 'grep -e -- -r .', 'rg -nuu key', 'rg -g "*" x', 'rg --hostname-bin ./x key', 'tree -o x', 'tree -R',
+    'file -C -m x', 'diff -rN . src',
+    // Files a wildcard, a folder or git would reach
+    'cat .e\\nv', 'cat .en[v]', 'cat .envrc', 'grep key .en*', 'rg x .en*', 'rg x .git', 'git grep --no-index key', 'git grep --untracked x', 'git diff --no-index a b',
+    'git config --list --file x',
+    // Programs or settings the project chooses
+    'git -C src status', 'make version', 'node version', 'bun version', 'cargo --version', 'yarn --version', 'constructor x', 'cat\u00a0x y']) {
     assert.equal(m.isReadOnlyCommand(command), false, command);
   }
+});
+
+test('read-only commands on Windows: cmd.exe quoting, its separators and short names', () => {
+  for (const command of ['dir /s /b', 'type src\\app.js', 'findstr /i "to*do" app.js', 'git diff HEAD~1', 'type "my file.txt"']) {
+    assert.equal(m.isReadOnlyCommand(command, undefined, true), true, command);
+  }
+  for (const command of ["type 'a b'", 'type a,.env', 'type ENV~1', 'type "*.js"', 'type C:\\x', 'type ..\\x', 'findstr /s key x', 'type "a\\" b"', 'type .\\.env']) {
+    assert.equal(m.isReadOnlyCommand(command, undefined, true), false, command);
+  }
+});
+
+test('read-only commands are checked on disk: links, ignored files and programs of the project', { skip: process.platform === 'win32' && 'needs links and a shell' }, async t => {
+  const cwd = tempDir(t, 'codico-readonly-');
+  const outside = tempDir(t, 'codico-outside-');
+  fs.writeFileSync(path.join(outside, 'private.txt'), 'outside-secret\n');
+  fs.mkdirSync(path.join(cwd, 'src'));
+  fs.mkdirSync(path.join(cwd, 'kept'));
+  fs.writeFileSync(path.join(cwd, 'src', 'app.js'), 'needle\n');
+  fs.writeFileSync(path.join(cwd, 'kept', 'a.txt'), 'kept-secret\n');
+  fs.writeFileSync(path.join(cwd, '.env'), 'KEY=env-secret\n');
+  fs.symlinkSync(path.join(outside, 'private.txt'), path.join(cwd, 'link.txt'));
+  fs.symlinkSync('.env', path.join(cwd, 'settings.txt'));
+  fs.symlinkSync('src/app.js', path.join(cwd, 'app-link.js'));
+  const readOnly = command => m.isReadOnlyCommand(command, cwd);
+  for (const command of ['cat src/app.js', 'cat app-link.js', 'grep needle src/app.js', 'rg needle', 'cat kept/a.txt']) { assert.equal(readOnly(command), true, command); }
+  for (const command of ['cat link.txt', 'cat settings.txt', 'grep KEY settings.txt', 'diff . src']) { assert.equal(readOnly(command), false, command); }
+
+  fs.writeFileSync(path.join(cwd, '.codicoignore'), 'kept/\n');
+  for (const command of ['cat kept/a.txt', 'cat ./kept/a.txt', 'git show HEAD:kept/a.txt', 'rg needle', 'git grep needle']) { assert.equal(readOnly(command), false, command); }
+  assert.equal(readOnly('cat src/app.js'), true);
+
+  // The rule the CLI applies, through a real command
+  const asked = [];
+  const workspace = new m.NodeWorkspace(cwd, 'all', async (kind, description) => {
+    if (m.allowedBy(new Set(['read-commands']), m.approvalKind(kind, description, cwd))) { return true; }
+    asked.push(description);
+    return false;
+  });
+  const run = command => workspace.execute({ type: 'run_terminal', command }, signal());
+  assert.match(await run('cat src/app.js'), /needle/);
+  assert.doesNotMatch(await run('cat link.txt'), /outside-secret/);
+  assert.doesNotMatch(await run('find src -delet\\e'), /Exit code/);
+  assert.equal(asked.length, 2);
+  assert.ok(fs.existsSync(path.join(cwd, 'src', 'app.js')));
+
+  const bin = path.join(cwd, 'node_modules', '.bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'cat'), '#!/bin/sh\n', { mode: 0o755 });
+  const before = process.env.PATH;
+  t.after(() => { process.env.PATH = before; });
+  process.env.PATH = bin + path.delimiter + before;
+  assert.equal(readOnly('cat src/app.js'), false, 'the project\'s own cat');
+  assert.equal(readOnly('head src/app.js'), true);
 });
 
 test('approval kinds come from what is asked; all commands include the read-only ones', () => {
@@ -447,4 +510,14 @@ test('the task list is pinned above the input box', () => {
   assert.doesNotMatch(plain, /Tasks/);
   assert.match(m.stripAnsi(drawn), /☰ Tasks 1\/3 done · now: Write tests/);
   assert.match(drawn, /\x1b\[1;24r/, 'the task row takes one more row from the transcript (30 rows, 5 for the box, 1 for the list)');
+});
+
+test('--version and --help do not wait for piped input that stays open', async () => {
+  for (const flag of ['--version', '--help']) {
+    const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'packages', 'cli', 'bin', 'codico.js'), flag], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
+    const code = await new Promise(resolve => child.on('exit', resolve));
+    clearTimeout(timer);
+    assert.equal(code, 0, flag);
+  }
 });
