@@ -82,8 +82,10 @@ export class MarkdownStream {
     /** The last line written was blank. */
     get endsBlank(): boolean { return this.blankRun > 0; }
 
+    /** `optionsShown`: whether to list the answers of a question (not when a menu offers them right after). */
     constructor(private readonly paint: Paint, private readonly width: () => number,
-        private readonly write: (text: string) => void, private readonly toolNames: ReadonlySet<string> = new Set()) { }
+        private readonly write: (text: string) => void, private readonly toolNames: ReadonlySet<string> = new Set(),
+        private readonly optionsShown: () => boolean = () => true) { }
 
     push(delta: string): void {
         this.pending += delta.replace(/\r\n/g, '\n');
@@ -114,7 +116,13 @@ export class MarkdownStream {
         if (this.wrote) { this.emit(''); }
         wrap(renderInline(asked?.question || questionsAsText(`<clarify>${inside}</clarify>`).replace(/\s+/g, ' '), p), width)
             .forEach((part, i) => this.emit((i ? '  ' : p.accent('? ')) + p.bold(part)));
-        asked?.options.forEach((option, i) => wrap(renderInline(option, p), width - 4)
+        if (this.optionsShown()) { this.options(asked?.options ?? []); }
+    }
+
+    private options(options: string[]): void {
+        const p = this.paint;
+        const width = this.width() - 4;
+        options.forEach((option, i) => wrap(renderInline(option, p), width - 4)
             .forEach((part, j) => this.emit((j ? '     ' : `  ${p.accent(`${i + 1}.`)} `) + part)));
     }
 

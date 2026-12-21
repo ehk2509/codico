@@ -19,6 +19,14 @@ const script = ({ said, steps }) => {
     return [{ tool: ['read_file', { filepath: 'readme.txt' }] }, { tool: ['run_terminal', { command: `"${process.execPath}" -e "setTimeout(()=>{},1500)"` }] },
       { tool: ['write_file', { filepath: 'last.txt', content: 'x\n' }] }, { text: 'All three done.' }][steps];
   }
+  if (/count slowly/.test(said)) {
+    // Prints a line, and the next one a second later.
+    return steps ? { text: 'Counted.' } : { tool: ['run_terminal', { command: `"${process.execPath}" -e "console.log('counted one');setTimeout(()=>console.log('counted two'),1000)"` }] };
+  }
+  if (/read the web, then count/.test(said)) {
+    return [{ tool: ['fetch_url', { url: 'http://127.0.0.1:9/' }] }, { tool: ['run_terminal', { command: 'npm --version' }] }, { text: 'Read and counted.' }][steps];
+  }
+  if (/which checks/.test(said)) { return { text: '<clarify>\nquestion: Which checks should run?\ntype: multi\noptions:\n- Tests\n- Lint\n- Types\n</clarify>' }; }
   if (/which database/.test(said)) { return { text: 'One thing first.\n\n<clarify>\nquestion: Which database should I use?\ntype: single\noptions:\n- PostgreSQL\n- SQLite\n</clarify>' }; }
   return { text: 'A short answer.' };
 };
@@ -133,11 +141,124 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.send(ctrl('u'));
       await session.type('/modle', KEYS.enter);
       await session.until(/Unknown command \/modle\. Did you mean \/model\?/, 'the suggestion');
-      await session.type('which database fits', KEYS.enter);
-      await session.until(/\? Which database should I use\?\s+1\. PostgreSQL\s+2\. SQLite/, 'the question');
-      assert.doesNotMatch(session.text(), /<clarify>|free_input/);
       await session.type('/exit', KEYS.enter);
       assert.equal(await session.exited, 0);
+    }),
+
+    t.test('a question is answered from a menu, for one answer or several, or typed', async t => {
+      const { requests, session } = await setUp(t);
+      const said = () => { const content = requests.at(-1).messages.findLast(m => m.role === 'user').content; return typeof content === 'string' ? content : content[0].text; };
+      await session.until(READY, 'the prompt');
+      await session.type('which database fits', KEYS.enter);
+      await session.until(/\? Which database should I use\?[\s\S]*Waiting for your answer[\s\S]*1\. PostgreSQL\s+2\. SQLite\s+3\. Something else/, 'the menu');
+      await session.send(KEYS.down);
+      await session.send(KEYS.enter);
+      await session.until(/agent ❯ SQLite\s[\s\S]*?A short answer\./, 'the answer sent');
+      assert.equal(said(), 'SQLite');
+      await session.type('which checks', KEYS.enter);
+      await session.until(/\[ \] Something else/, 'the menu with marks');
+      await session.send(' ');
+      await session.send('3');
+      await session.send(KEYS.enter);
+      await session.until(/agent ❯ Tests, Types\s[\s\S]*?A short answer\./, 'both answers sent');
+      await session.type('which database fits', KEYS.enter);
+      await session.until(/3\. Something else/, 'the menu');
+      await session.send(KEYS.esc);
+      await session.until(/Type your answer\. The options were:\s+PostgreSQL · SQLite/, 'the options, to type another');
+      await session.type('MySQL', KEYS.enter);
+      await session.until(/A short answer\./, 'the reply');
+      assert.equal(said(), 'MySQL');
+      assert.doesNotMatch(session.text(), /<clarify>|free_input/);
+    }),
+
+    t.test('a command shows its output while it runs; always allowed, it asks no more, except after web content', async t => {
+      const { cwd, home, session } = await setUp(t, { args: undefined });
+      await session.until(READY, 'the prompt');
+      await session.type('count slowly', KEYS.enter);
+      await session.until(/a always allow…/, 'the approval');
+      await session.send('a');
+      await session.until(/What should not ask any more\?[\s\S]*only exactly this[\s\S]*Every command/, 'what can be allowed');
+      await session.send(KEYS.enter);
+      await session.until(/approved/, 'the approval');
+      await session.until(/ {5}counted one\s*\S* Running…/, 'the first line while it runs');
+      await session.until(/2 lines of output[\s\S]*Counted\./, 'the result');
+      const saved = JSON.parse(fs.readFileSync(path.join(home, '.codico', 'workspaces.json'), 'utf8'))[process.platform === 'win32' ? cwd.toLowerCase() : cwd];
+      assert.equal(saved.commands.length, 1);
+      assert.match(saved.commands[0], /counted one/);
+      const asked = () => (session.text().match(/Allow this command\?/g) ?? []).length;
+      const before = asked();
+      await session.type('count slowly', KEYS.enter);
+      await session.until(/Counted\./, 'the second time');
+      assert.equal(asked(), before, 'it did not ask again');
+      await session.type('/permissions', KEYS.enter);
+      await session.until(/enter forgets it/, 'the remembered command');
+      await session.send(KEYS.esc);
+      await session.until(/Without asking: /, 'what does not ask');
+    }),
+
+    t.test('a message sent right after a reply, while the changes are still being counted, is not lost',
+      { skip: (!hasGit || process.platform === 'win32') && 'needs git and a shell script' }, async t => {
+        // A git that takes its time, as in a large project.
+        const slow = tempDir(t, 'codico-term-git-');
+        const git = cp.execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+        fs.writeFileSync(path.join(slow, 'git'), `#!/bin/sh\nsleep 0.15\nexec "${git}" "$@"\n`, { mode: 0o755 });
+        const { requests, session } = await setUp(t, { env: { PATH: slow + path.delimiter + process.env.PATH } });
+        await session.until(READY, 'the prompt');
+        await session.type('make the note', KEYS.enter);
+        await session.until(/Allow this change\?[\s\S]*enter approve/, 'the approval');
+        await session.send(KEYS.enter);
+        await session.until(/Note made\./, 'the reply');
+        await session.type('and one more thing', KEYS.enter);
+        await session.until(/agent ❯ and one more thing\s[\s\S]*A short answer\./, 'the answer to it');
+        assert.equal(requests.at(-1).messages.at(-1).content, 'and one more thing');
+      }),
+
+    t.test('a remembered command asks again in a request that has read the web', async t => {
+      const cwd = tempDir(t, 'codico-term-');
+      const home = tempDir(t, 'codico-term-home-');
+      fs.mkdirSync(path.join(home, '.codico'));
+      fs.writeFileSync(path.join(home, '.codico', 'workspaces.json'), JSON.stringify({ [process.platform === 'win32' ? cwd.toLowerCase() : cwd]: { commands: ['npm --version'] } }));
+      const { url } = await fakeModel(t, script);
+      const session = start(t, { url, cwd, home, args: ['--model', 'ollama/test-model', '--ollama-url', url, '--allow-edits', '--allow-commands', '--allow-web'] });
+      await session.until(READY, 'the prompt');
+      await session.type('read the web, then count', KEYS.enter);
+      await session.until(/Always allowed here, but asked: this request has read web or MCP content\.\s+Run command: npm --version/, 'the question again');
+      await session.send(KEYS.esc);
+      await session.until(/Read and counted\./, 'the end of the turn');
+    }),
+
+    t.test('images dropped from anywhere, the effort level, and the search through what was typed', async t => {
+      const elsewhere = tempDir(t, 'codico-term-images-');
+      const image = path.join(elsewhere, 'my shot.png');
+      fs.writeFileSync(image, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAACAAAB4iG8MwAAAABJRU5ErkJggg==', 'base64'));
+      const { requests, session } = await setUp(t);
+      await session.until(READY, 'the prompt');
+      await session.type('what is ');
+      await session.send(paste(process.platform === 'win32' ? `"${image}"` : shellEscaped(image)));
+      await session.until(/what is \[Image #1\]/, 'the image in the message');
+      await session.send(KEYS.enter);
+      await session.until(/attached Image #1 \(1 kB\)[\s\S]*A short answer\./, 'the answer');
+      const content = requests.at(-1).messages.at(-1).content;
+      assert.match(content.find(part => part.type === 'image_url').image_url.url, /^data:image\/png;base64,iVBOR/);
+      await session.type('/effort', KEYS.enter);
+      await session.until(/How hard should the model think\?[\s\S]*3\. High/, 'the levels');
+      await session.send('3');
+      await session.until(/Effort: high/, 'the level');
+      await session.type('something about the parser', KEYS.enter);
+      await session.until(/A short answer\./, 'the answer');
+      assert.equal(requests.at(-1).reasoning_effort, 'high');
+      await session.type('another thing', KEYS.enter);
+      await session.until(/A short answer\./, 'the answer');
+      await session.type('a draft');
+      await session.send(ctrl('r'));
+      await session.until(/search ❯/, 'the search');
+      await session.type('PARS');
+      await session.until(/❯ something about the parser\s+1 of 1/, 'what matches');
+      await session.send(KEYS.enter);
+      await session.until(/agent ❯ something about the parser/, 'it in the box');
+      await session.send(ctrl('r'));
+      await session.send(KEYS.esc);
+      await session.until(/agent ❯ something about the parser/, 'the box as it was');
     }),
 
     t.test('a continued conversation is shown again, and can be gone back in', { skip: !hasGit && 'git is not installed' }, async t => {

@@ -7,8 +7,11 @@ export interface CheckReport {
   checks: Array<{ kind: 'test' | 'typecheck' | 'lint' | 'build'; outcome: 'passed' | 'failed' | 'unknown'; detail: string }>;
   note: string;
 }
-/** `delta` streams visible model text as it arrives; `text` is the complete visible text of one model reply. */
-export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
+/**
+ * `delta` streams visible model text as it arrives; `text` is the complete visible text of one model reply.
+ * `toolOutput` is a piece of what a running command prints; its `toolResult` has all of it.
+ */
+export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
 /** What is asked: a file and its complete proposed content, or a command. */
 export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
 /** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
@@ -24,6 +27,13 @@ export interface StandaloneConfig {
   maxSteps?: number;
   /** How hard models that reason think (default medium). */
   effort?: 'low' | 'medium' | 'high';
+  /** Seconds a command may run before it is stopped (default 120). */
+  commandTimeoutSeconds?: number;
+  /**
+   * true: someone can answer, so the model may end a reply with a question (a <clarify> block with options).
+   * false: nobody can, and the model is told to decide for itself.
+   */
+  canAsk?: boolean;
   /** Text added to the system prompt. */
   extraInstructions?: string;
   /** 'off': never summarise the conversation to fit the model's window (default 'auto'). */
@@ -100,7 +110,10 @@ export declare function colorDiff(text: string, paint: Paint, maxLines?: number)
 export declare function toolLabel(tool: string): string;
 export declare function summarizeResult(tool: string, text: string, ok: boolean): { summary: string; preview: string[] };
 export declare function attachMentions(prompt: string, workspace: NodeWorkspace, signal: AbortSignal): Promise<{ prompt: string; attached: string[]; failed: string[] }>;
-export interface UserConfig { model?: string; ollamaUrl?: string; maxSteps?: number; verbose?: boolean }
+export interface UserConfig {
+  model?: string; planModel?: string; ollamaUrl?: string; maxSteps?: number; commandTimeout?: number;
+  effort?: 'low' | 'medium' | 'high'; verbose?: boolean; notify?: boolean; links?: 'vscode' | 'file' | 'off';
+}
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;
 export declare function runDoctor(model: string, ollamaUrl: string, cwd: string): Promise<Array<{ name: string; status: 'ok' | 'warn' | 'fail'; detail: string }>>;

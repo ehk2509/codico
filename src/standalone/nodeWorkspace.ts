@@ -152,7 +152,12 @@ function runRipgrep(rg: string, args: string[], cwd: string, signal: AbortSignal
     });
 }
 
+/** How long a command may run, unless it is set otherwise (codico config set commandTimeout). */
+export const COMMAND_TIMEOUT_SECONDS = 120;
+
 export class NodeWorkspace {
+    /** Commands that run longer than this are stopped. */
+    commandTimeoutMs = COMMAND_TIMEOUT_SECONDS * 1000;
     readonly cwd: string;
     readonly permissions: CliPermission;
     private readonly approve: CliApproval;
@@ -353,7 +358,8 @@ export class NodeWorkspace {
         return found.join('\n') || 'No files found';
     }
 
-    async execute(tool: ToolCall, signal: AbortSignal): Promise<string> {
+    /** `onOutput`: what a command prints, as it prints it. */
+    async execute(tool: ToolCall, signal: AbortSignal, onOutput?: (text: string) => void): Promise<string> {
         if (signal.aborted) { return 'Stopped'; }
         // A command or another editor may have changed the workspace exclusions.
         this.ignoreRules = this.loadRules();
@@ -439,7 +445,7 @@ export class NodeWorkspace {
                 if (!fs.existsSync(script)) { return 'Project-local TypeScript compiler not found. Use run_terminal with your project test command.'; }
                 if (!await this.approve('command','Run local TypeScript diagnostics (tsc --noEmit)')) { return 'Denied: diagnostics not approved'; }
                 const cmd = JSON.stringify(process.execPath) + ' ' + JSON.stringify(script) + ' --noEmit --pretty false';
-                const run = await runTerminalProcess({command:cmd,cwd:this.cwd,timeoutMs:120_000,signal,env:buildTerminalEnvironment()});
+                const run = await runTerminalProcess({command:cmd,cwd:this.cwd,timeoutMs:this.commandTimeoutMs,signal,env:buildTerminalEnvironment(),onChunk:onOutput});
                 return `Exit code: ${run.exitCode}${run.timedOut ? ' (timed out)' : ''}${run.stopped ? ' (stopped)' : ''}\n${clipTerminalOutput(run.output, TOOL_LIMIT)}`;
             }
             case 'find_files': {
@@ -531,7 +537,8 @@ export class NodeWorkspace {
                 const result = await runTerminalProcess({
                     command,
                     cwd: this.cwd,
-                    timeoutMs: 120_000,
+                    timeoutMs: this.commandTimeoutMs,
+                    onChunk: onOutput,
                     signal,
                     env: buildTerminalEnvironment(),
                     maxCapturedBytes: 64 * 1024,

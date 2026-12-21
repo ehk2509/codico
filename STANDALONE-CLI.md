@@ -83,7 +83,7 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | **Tab** | Deny and say why: type what to do instead in the box; Codico reads it with the refusal and tries again |
 | `v` | See all of it, when a change or a command is too long for the screen (the card says how many lines are not shown) |
 | `e` | Change it before it happens. A file change opens in your editor (`$VISUAL`, `$EDITOR`, VS Code, else Notepad or vi): save and close it, and your version is written. A command is put in the box to edit: Enter runs your version. Codico is told what you changed |
-| `a` | Approve, and stop asking for that kind of action this session (file edits, read-only commands, all commands, MCP tools, browser actions or web pages); `/permissions` shows and changes them |
+| `a` | On a command: choose what never asks again. This exact command or, for well-known build and test tools, the command with any arguments (`npm test *`), in this folder; or every command until Codico closes. On anything else: approve, and stop asking for that kind of action this session (file edits, MCP tools, browser actions or web pages). `/permissions` shows and changes them |
 
 Only keys pressed after the approval appears count, one at a time, so text typed while Codico works or pasted can never approve anything.
 
@@ -102,12 +102,21 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
 
+**While a command runs**, the last lines it prints are shown above the box; when it ends, its result goes into the
+transcript and Ctrl+O has all of it. A command is stopped after two minutes: `codico config set commandTimeout 600` gives it
+ten.
+
+**Questions.** When Codico needs a decision that is yours, it asks and offers the answers as a menu: Enter takes one, Space
+marks several where more than one can apply, and "Something else…" (or Esc) lets you type your own. In `codico agent` runs
+nobody can answer, so it decides for itself and says what it assumed.
+
 When a reply reaches the model's output limit, Codico runs none of its tool calls (one may be unfinished) and asks the model to continue in smaller steps; after three cut-offs in a row it stops and says so. While the model thinks, the spinner shows the last words of its thinking when the model shares them.
 
 **Typing.** Ctrl+J (or Alt+Enter, or `\` then Enter) starts a new line in the message, and the box grows to show it; ↑↓
 move between its lines, then through history. Pasted text stays one message. Typing `/` lists the matching commands
 under the box and `@` the matching files and agents: ↑↓ to choose, Tab or Enter to take one, Esc to hide the list. `?` in
-the empty box lists every shortcut. Ctrl+O opens what commands printed, the files read and the diffs in full
+the empty box lists every shortcut. Ctrl+R searches what you typed before, in any folder: type a few words, ↑↓ to choose,
+Enter to put it in the box. Ctrl+O opens what commands printed, the files read and the diffs in full
 (↑↓ to scroll, Esc to close), Ctrl+L clears the screen, Ctrl+Z goes back to the shell for a moment (`fg` returns; not on
 Windows), Ctrl+D quits.
 
@@ -132,7 +141,7 @@ notification or `notify-send` on Linux.
 
 When a task needs more than its step budget (50 model requests per turn by default; `--max-steps`, or `codico config set maxSteps`), Codico asks **"Keep going?"**: Enter continues where it stopped, Esc stops.
 
-`--effort low|medium|high` (or `codico config set effort high`) sets how hard models that reason think before they answer: Claude, OpenAI's reasoning models, Gemini, DeepSeek and local thinking models. `medium` is the default; `high` suits hard bugs and design work, `low` quick questions.
+`/effort` (or `--effort low|medium|high`, or `codico config set effort high`) sets how hard models that reason think before they answer: Claude, OpenAI's reasoning models, Gemini, DeepSeek, local thinking models, and the models of a Claude Code or Codex login. The status line shows a level other than `medium`. `medium` is the default; `high` suits hard bugs and design work, `low` quick questions.
 
 On Windows, commands run in `cmd.exe`; the model is told so, and output in the console's code page (accented messages from `cmd.exe` and `dir`) is decoded correctly.
 
@@ -190,7 +199,10 @@ last request's changes, `/diff git` everything uncommitted in git (with untracke
 
 `@path/file.ts` (or `@path/file.ts:10-40`) attaches a file's text. `@src/components` attaches the list of a folder's files.
 `@screenshot.png` (png, jpg, gif, webp, up to 5 MB) attaches the image itself, for models that can see images. A name with
-spaces goes in quotes: `@"my file.ts"`. The list under the box finds files by any part of their name, also with letters left
+spaces goes in quotes: `@"my file.ts"`. **Ctrl+V** attaches the image on the clipboard, such as a screenshot (Alt+V where
+the terminal keeps Ctrl+V for itself; on Linux it needs `wl-clipboard` or `xclip`). It appears as `[Image #1]` in the message;
+Backspace takes it out. An image file dropped on the terminal is attached too, also from outside the project. Images need a
+model that sees them, and cannot be sent through a Claude Code or Codex login. The list under the box finds files by any part of their name, also with letters left
 out (`@usercard` finds `UserProfileCard.tsx`). A file of the project dropped on the terminal becomes an `@` mention.
 
 ### One-shot runs and scripts
@@ -214,6 +226,7 @@ skips it (for a CI runner that leaves standard input open).
 | Option | Effect |
 | --- | --- |
 | `--timeout <seconds>` | Stop the task after this long (it ends as failed, saying so) |
+| `--command-timeout <seconds>` | Stop a single command that runs longer (default 120; `codico config set commandTimeout 600` keeps it) |
 | `--system <text>` | Add instructions to the system prompt |
 | `--compaction <auto\|off>` | Summarise long conversations to fit the model's window (default `auto`), or never |
 | `--allow-hooks` | Run the project's hooks without asking about each |
@@ -334,6 +347,12 @@ In Agent mode every change and command asks first. `/permissions` lists the kind
 without asking: file edits, read-only commands, all commands, MCP tool calls, browser actions, and web pages and
 searches. Enter turns one on or off for the session; *Save as this folder's default* keeps the choice for each session in
 the folder (in `~/.codico/workspaces.json`). `a` on an approval does the same as turning that kind on for the session.
+
+**Remembered commands.** `a` on a command can also allow just that one in this folder: exactly as written, or for
+well-known build and test tools with any arguments (`npm test *`). Such a rule covers more arguments to that program and
+nothing else: `npm test; rm -rf ~`, `npm test | sh` and `npm test > file` still ask. The rules are kept in
+`~/.codico/workspaces.json`, never read from the project, and `/permissions` lists, adds and forgets them. In a request that
+has read web, browser or MCP content they ask again, because such content could try to steer the command.
 
 **Read-only commands** are the ones that can only look: `git status`, `git diff`, `git log`, `git show`, listing branches
 and tags, `ls`, `dir`, `cat`, `head`, `grep`, `rg`, `find` and the like, and `--version` of the usual tools. The check is

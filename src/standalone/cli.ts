@@ -9,6 +9,7 @@ import { stdin, stdout, stderr } from 'node:process';
 import { pathToFileURL } from 'node:url';
 import { StandaloneAgent, StandaloneEvent } from './agent';
 import type { CliPermission, ReviewAnswer, ReviewRequest } from './nodeWorkspace';
+import { COMMAND_TIMEOUT_SECONDS } from './nodeWorkspace';
 import { APPROVAL_KINDS, ApprovalKind, allowedBy, approvalKind, isApprovalKind } from './permissions';
 import { showNotification } from './notify';
 import { openInBrowser, storedToken, forgetToken } from './mcpAuth';
@@ -22,10 +23,10 @@ import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
-import { friendlyError, isModel, modelChoices, modelProblem } from './models';
+import { IMAGE_REFUSED, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
-import { select, SelectOptions } from './tui/select';
+import { select, selectMany, SelectOptions } from './tui/select';
 import { Footer } from './tui/footer';
 import { CommandContext } from './commands/context';
 import { historyCommand } from './commands/history';
@@ -42,13 +43,15 @@ import { KeyRouter, EditableLine, moveVertical } from './tui/keys';
 import { suggest, applySuggestion, mentionText, suggestionRows, Suggestions, SuggestionSources } from './tui/suggest';
 import { ViewLine, view } from './tui/viewer';
 import { readSecret } from './tui/secret';
-import { questionsAsText } from '../clarify';
+import { Question, lastQuestion, questionsAsText } from '../clarify';
+import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
+import { clipboardImage } from './clipboard';
 import { isUserRequest, userRequestText } from '../historyCompaction';
 import { MAX_STEER_CHARS } from '../steering';
 import { cliVersion, formatDoctor, runDoctor } from './doctor';
 import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, flowItems, terminalWidth, truncate, hyperlink } from './tui/ansi';
 import { TranscriptRenderer, formatTokens, todoSummary } from './tui/renderer';
-import { MutableOutput, FileIndex, appendHistory, attachMentions, droppedPaths, loadHistory, workspacePath } from './tui/input';
+import { IMAGE_TYPES, MAX_IMAGE_BYTES, MutableOutput, FileIndex, appendHistory, attachMentions, droppedPaths, loadHistory, workspacePath } from './tui/input';
 
 export const HELP = [
 'Codico CLI — Windows, macOS, Linux (Node.js 20+, no VS Code required)',
@@ -103,6 +106,7 @@ export const HELP = [
 '  --json                            JSONL events (one-shot only)',
 '  --verbose                         Show full tool output',
 '  --timeout <seconds>               Stop a task after this long',
+'  --command-timeout <seconds>       Stop a command that runs longer (default 120)',
 '  --system <text>                   Add instructions to the system prompt',
 '  --compaction <auto|off>           Summarise long conversations to fit the model (default auto)',
 '  --allow-hooks                     Run the project hooks (.codico/hooks.json) without asking each',
@@ -120,7 +124,8 @@ export const HELP = [
 '  ctrl+c                            Interrupt the agent; twice at the prompt to quit',
 '',
 'Chat commands:',
-'  /help /status /model [id|plan <id>] /mode [ask|plan|agent|auto] /cost /compact /init',
+'  /help /status /model [id|plan <id>] /effort [low|medium|high] /mode [ask|plan|agent|auto]',
+'  /cost /compact /init',
 '  /diff [last|git|--editor] /undo /redo /rewind /permissions /rules /newrule',
 '  /sessions /resume [id|last] /new /clear /skills /mcp /verbose',
 '  /plan <task> /plan run [file] /review <task> /exit',
@@ -177,6 +182,8 @@ export interface CliOptions {
     args:string[];
     /** Stop a turn after this many seconds. */
     timeoutSeconds?:number;
+    /** Stop a command after this many seconds (default 120). */
+    commandTimeoutSeconds?:number;
     /** Instructions added to the system prompt. */
     system?:string;
     /** 'off': never summarise the conversation to fit the model's window. */
@@ -270,6 +277,11 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
                 if(!Number.isFinite(n)||n<=0){throw new Error('--timeout must be a number of seconds');}
                 opts.timeoutSeconds=n;break;
             }
+            case '--command-timeout':{
+                const n=Number(value());
+                if(!Number.isInteger(n)||n<1||n>3600){throw new Error('--command-timeout must be 1 to 3600 seconds');}
+                opts.commandTimeoutSeconds=n;break;
+            }
             case '--system':opts.system=value();break;
             case '--compaction':{
                 const mode=value();
@@ -330,6 +342,7 @@ const REVISE_PLAN_PREFIX='Revise the plan with this feedback. Same rules as befo
 /** Chat commands with a plain description; `arg` names a value the command asks for when picked from the menu. */
 const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/model',description:'Choose the AI model'},
+    {name:'/effort',description:'How hard the model thinks: low, medium or high'},
     {name:'/mode',description:'Switch mode: Ask, Plan, Agent or Auto'},
     {name:'/plan',description:'Plan a task (read-only), then approve it to carry it out',arg:'What should be planned?'},
     {name:'/review',description:'Review code for bugs and risks',arg:'What should be reviewed?'},
@@ -420,6 +433,8 @@ function chatHelp(p:Paint):string{
         `  ${p.accent('/'.padEnd(12))}commands, suggested as you type (↑↓ choose, tab or enter take one)`,
         `  ${p.accent('@file'.padEnd(12))}attach a file, suggested as you type`,
         `  ${p.accent('!command'.padEnd(12))}run a command yourself; Codico sees the output`,
+        `  ${p.accent('ctrl+v'.padEnd(12))}attach the image on the clipboard (alt+v if the terminal keeps ctrl+v); dropping an image file works too`,
+        `  ${p.accent('ctrl+r'.padEnd(12))}search what you typed before`,
         `  ${p.accent('ctrl+j'.padEnd(12))}new line in the message (also \\ then enter); pasted text stays one message`,
         `  ${p.accent('?'.padEnd(12))}shortcuts, in the empty box`,
         `  ${p.accent('esc esc'.padEnd(12))}go back to before an earlier request (/rewind), in the empty box`,
@@ -432,7 +447,7 @@ function chatHelp(p:Paint):string{
         '',
         p.bold('Approving a change or a command'),
         `  ${p.accent('enter'.padEnd(12))}approve · ${p.accent('esc')} deny · ${p.accent('tab')} deny and say why · ${p.accent('e')} edit it first`,
-        `  ${p.accent('v'.padEnd(12))}see all of a long change · ${p.accent('a')} stop asking for that kind`,
+        `  ${p.accent('v'.padEnd(12))}see all of a long change · ${p.accent('a')} always allow it, or that kind of action`,
         '',
         p.bold('Anywhere'),
         `  ${p.accent('shift+tab'.padEnd(12))}switch mode: Ask → Plan → Agent → Auto`,
@@ -629,6 +644,7 @@ export async function main(argv:string[]):Promise<number> {
     if(!opts.ollamaUrlExplicit&&config.ollamaUrl){opts.ollamaUrl=config.ollamaUrl;}
     if(!opts.maxStepsExplicit&&config.maxSteps){opts.maxSteps=config.maxSteps;}
     if(!opts.effortExplicit&&config.effort){opts.effort=config.effort;}
+    opts.commandTimeoutSeconds??=config.commandTimeout;
     if(!opts.verbose&&config.verbose){opts.verbose=true;}
 
     if((SUBCOMMANDS as readonly string[]).includes(opts.mode)){
@@ -710,6 +726,11 @@ export async function main(argv:string[]):Promise<number> {
     }
     /** Kinds of action approved without asking: saved for the folder (/permissions), or "a" on an approval. */
     const approvals=new Set<ApprovalKind>((workspaceSettings(opts.cwd).approvals??[]).filter(isApprovalKind));
+    /** Commands that run without asking in this folder ("always allow" on an approval, /permissions). */
+    let commandRules=(workspaceSettings(opts.cwd).commands??[]).filter(isValidRule);
+    const saveCommandRules=(rules:string[]):void=>{commandRules=rules;updateWorkspaceSettings(opts.cwd,{commands:rules});};
+    /** This request has read web, browser or MCP content, which could try to steer a command: remembered ones ask again. */
+    let readOutside=false;
     let running:AbortController|undefined;
     /** Prompt size of the last model request, for the context-use figure in the status line. */
     let lastPromptTokens=0;
@@ -722,7 +743,9 @@ export async function main(argv:string[]):Promise<number> {
 
     // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
     let approving=false;
-    const footer=new Footer(stdout,stderr,p,()=>({line:terminal.line,cursor:terminal.cursor}));
+    const footer=new Footer(stdout,stderr,p,()=>historySearch?{line:historySearch.query,cursor:historySearch.query.length}:{line:terminal.line,cursor:terminal.cursor});
+    /** Ctrl+R: what was typed before is searched. The box shows the search and the panel what matches; the draft waits. */
+    let historySearch:{query:string;index:number;entries:string[]}|undefined;
     // The terminal's own surfaces: the tab title, and the progress indicator Windows Terminal shows on the tab.
     const supportsProgress=!!(process.env.WT_SESSION||process.env.ConEmuANSI||process.env.TERM_PROGRAM==='ghostty');
     const terminalTitle=(title:string):void=>{if(interactive&&stdout.isTTY){footer.control(`\x1b]0;${title.replace(/[\x00-\x1f\x7f]/g,'')}\x07`);}};
@@ -807,12 +830,14 @@ export async function main(argv:string[]):Promise<number> {
     const diffStyle=(line:string,e:Paint):(text:string)=>string=>line.startsWith('@@')?e.cyan:line.startsWith('+')?e.green:line.startsWith('-')?e.red:e.gray;
 
     const KIND_NAME:Record<ApprovalKind,string>={edits:'edits','read-commands':'read-only commands',commands:'commands',mcp:'MCP tools',browser:'browser actions',web:'web pages'};
+    type CardAnswer='y'|'a'|'n'|'why'|'edit'|'always';
     /**
      * The approval card: one keypress decides. Enter approves, Esc denies, `a` approves this kind of action
-     * for the session; with `review`, Tab denies with a reason and `e` edits the change or command first.
+     * for the session, or for a command asks what to always allow; with `review`, Tab denies with a reason
+     * and `e` edits the change or command first.
      * What does not fit on the screen is counted, and `v` shows all of it.
      */
-    const card=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean}):Promise<'y'|'a'|'n'|'why'|'edit'>=>{
+    const card=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string}):Promise<CardAnswer>=>{
         // An approval takes the keyboard (the key router keeps its keys out of the box; a draft stays put).
         await closeView();
         approving=true;
@@ -838,14 +863,15 @@ export async function main(argv:string[]):Promise<number> {
         const hidden=rest.length-shown.length;
         const partial=hidden>0||head.length>longest||shown.some(line=>line.length>longest);
         const style=(line:string):(text:string)=>string=>kind==='write'?diffStyle(line,e):(text=>text);
-        const lines=['',`${e.yellow('?')} ${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,`  ${e.bold(cut(head))}`,
+        const lines=['',`${e.yellow('?')} ${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,...(review.note?[`  ${e.yellow(review.note)}`]:[]),`  ${e.bold(cut(head))}`,
             ...shown.map(line=>'    '+style(line)(cut(line)))];
         if(partial){lines.push('    '+e.yellow(hidden>0?`… ${hidden} more line${hidden===1?'':'s'} not shown`:'… cut to fit')+e.gray(' · v shows all of it'));}
         const keysLine=[`${e.green('enter')} approve`,`${e.red('esc')} deny`];
         if(partial){keysLine.push(`${e.accent('v')} view it all`);}
         if(review.why){keysLine.push(`${e.accent('tab')} deny and say why`);}
         if(review.edit){keysLine.push(`${e.accent('e')} edit it first`);}
-        if(category){keysLine.push(`${e.accent('a')} allow all ${KIND_NAME[category]} this session`);}
+        if(review.always){keysLine.push(`${e.accent('a')} always allow…`);}
+        else if(category){keysLine.push(`${e.accent('a')} allow all ${KIND_NAME[category]} this session`);}
         lines.push(flowItems(keysLine,'   ',columns-1,'  '));
         stderr.write(lines.join('\n')+'\n');
         approvalHint=['enter approve','esc deny',...(partial?['v view all']:[]),...(review.why?['tab say why']:[]),...(review.edit?['e edit']:[]),...(category?['a always']:[])].join(' · ');
@@ -854,8 +880,8 @@ export async function main(argv:string[]):Promise<number> {
         const wasMuted=output.muted;
         output.muted=true;
         const signal=running?.signal;
-        const answer=await new Promise<'y'|'a'|'n'|'why'|'edit'>(resolve=>{
-            const finish=(value:'y'|'a'|'n'|'why'|'edit'):void=>{
+        const answer=await new Promise<CardAnswer>(resolve=>{
+            const finish=(value:CardAnswer):void=>{
                 stdin.off('keypress',onKey);
                 signal?.removeEventListener('abort',onAbort);
                 resolve(value);
@@ -865,7 +891,7 @@ export async function main(argv:string[]):Promise<number> {
                 const ch=(text??'').toLowerCase();
                 if(ctrl){if(name==='c'){running?.abort();finish('n');}return;}
                 if(ch==='y'||name==='return'||name==='enter'){finish('y');}
-                else if(ch==='a'&&category){finish('a');}
+                else if(ch==='a'&&(review.always||category)){finish(review.always?'always':'a');}
                 else if(ch==='n'||name==='escape'){finish('n');}
                 else if(ch==='v'&&partial){openView(cut(head),[...(head.length>longest?[{text:head}]:[]),...rest.map(line=>({text:line,style:style(line)}))]);}
                 else if(name==='tab'&&!shift&&review.why){finish('why');}
@@ -903,7 +929,7 @@ export async function main(argv:string[]):Promise<number> {
         if(answer==='y'||answer==='a'){stderr.write(e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${KIND_NAME[category!]} approved for this session (/permissions)`:''}`)+'\n');}
         else if(answer==='n'){stderr.write(flowItems([e.yellow('  denied'),e.gray('to tell Codico what to do instead, type it in the box')],e.gray(' · '),columns-1)+'\n');}
         // Saying why or editing still waits for the person: the spinner comes back once Codico works again.
-        if(spinning&&running&&!running.signal.aborted&&answer!=='why'&&answer!=='edit'){renderer.spinner.start('Running');}
+        if(spinning&&running&&!running.signal.aborted&&!['why','edit','always'].includes(answer)){renderer.spinner.start('Running');}
         return answer;
     };
 
@@ -916,14 +942,38 @@ export async function main(argv:string[]):Promise<number> {
         return answer==='y'||answer==='a';
     };
 
+    /** "Always allow…" on a command: this one, the same with any arguments, or every command of its kind. */
+    const alwaysAllow=async(command:string,category:ApprovalKind):Promise<boolean>=>{
+        const kinds:ApprovalKind[]=category==='read-commands'?['read-commands','commands']:['commands'];
+        const chosen=await pick<{rule?:string;kind?:ApprovalKind}>({title:'What should not ask any more?',choices:[
+            ...suggestRules(command).map(rule=>{
+                const hint=isWildcardRule(rule)?'with any arguments · in this folder':'only exactly this · in this folder';
+                return {value:{rule},label:truncate(rule.replace(/\s+/g,' '),Math.max(20,(stdout.columns||80)-hint.length-10)),hint};
+            }),
+            ...kinds.map(kind=>({value:{kind},label:kind==='commands'?'Every command':'Commands that only read',hint:'until Codico closes'})),
+        ],footer:'enter to choose · esc goes back to the approval',signal:running?.signal});
+        if(!chosen){return false;}
+        if(chosen.kind){approvals.add(chosen.kind);}
+        else{saveCommandRules(addRule(commandRules,chosen.rule!));}
+        stderr.write(flowItems([pe.green(`${SYMBOLS.check} approved`),pe.gray(chosen.kind?`${KIND_NAME[chosen.kind]} no longer ask in this session`:`${truncate(chosen.rule!.replace(/\s+/g,' '),60)} no longer asks in this folder`),pe.gray('/permissions changes it')],pe.gray(' · '),(stdout.columns||80)-1,'  ')+'\n');
+        if(running&&!running.signal.aborted){renderer.spinner.start('Running');}
+        return true;
+    };
+
     /** Approvals of edits and commands: also a refusal with a reason, or the person's own version. */
     const review=async(kind:'write'|'command',description:string,request:ReviewRequest):Promise<ReviewAnswer>=>{
         const category=approvalKind(kind,description,opts.cwd);
-        if(opts.yes||opts.auto||allowedBy(approvals,category)){return {approved:true};}
+        const rule=request.command!==undefined?ruleFor(commandRules,request.command):undefined;
+        if(opts.yes||opts.auto||allowedBy(approvals,category)||(rule&&!readOutside)){return {approved:true};}
         if(!stdin.isTTY){return {approved:false};}
         const canEdit=request.command!==undefined||(request.proposed!==undefined&&!!request.filepath);
+        const note=rule?'Always allowed here, but asked: this request has read web or MCP content.':undefined;
         for(;;){
-            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys});
+            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note});
+            if(answer==='always'){
+                if(await alwaysAllow(request.command!,category!)){return {approved:true};}
+                continue;
+            }
             if(answer==='y'||answer==='a'){return {approved:true};}
             if(answer==='n'){return {approved:false};}
             if(answer==='why'){
@@ -957,6 +1007,16 @@ export async function main(argv:string[]):Promise<number> {
         footer.suspend();
         try{return await select(stdin,stdout,p,{...options,onClose:line=>footer.remember(line)});}
         // Without the key router (no TTY input) readline saw the same keys: clear its line.
+        finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
+    };
+    /** The same menu for several answers. */
+    const pickMany=async<T>(options:SelectOptions<T>):Promise<T[]|undefined>=>{
+        await closeView();
+        modal=true;
+        const wasMuted=output.muted;
+        output.muted=true;
+        footer.suspend();
+        try{return await selectMany(stdin,stdout,p,{...options,onClose:line=>footer.remember(line)});}
         finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
     };
     /** An API key typed or pasted, drawn as dots; esc gives undefined. */
@@ -1009,7 +1069,8 @@ export async function main(argv:string[]):Promise<number> {
     /** A command that runs for 30 seconds gets a notification (codico config set notify true). */
     let commandTimer:NodeJS.Timeout|undefined;
     const plainEvent=(e:StandaloneEvent):void=>{
-        if(opts.json){if(e.type!=='delta'){stdout.write(JSON.stringify(e)+'\n');}return;}
+        // Pieces of text and of a command's output come again whole, in the events after them.
+        if(opts.json){if(e.type!=='delta'&&e.type!=='toolOutput'){stdout.write(JSON.stringify(e)+'\n');}return;}
         if(e.type==='text'){stdout.write('\n'+questionsAsText(e.text??'')+'\n');}
         else if(e.type==='toolStart'){stderr.write('  > '+e.tool+' '+(e.text??'')+'\n');}
         else if(e.type==='toolResult'&&e.items){stderr.write(sanitize(e.text??'')+'\n');}
@@ -1027,6 +1088,7 @@ export async function main(argv:string[]):Promise<number> {
         // A compacted conversation has no earlier positions to go back to (the files still have theirs).
         if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}}
         if(e.type==='toolResult'&&e.items){todoItems=e.items;footer.render();}
+        if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
         if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal')){turnChanges++;}
         if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled){
             const command=e.text??'';
@@ -1074,7 +1136,7 @@ export async function main(argv:string[]):Promise<number> {
             const instance=new StandaloneAgent({
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
                 maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
-                extraInstructions:opts.system,compaction:opts.compaction,hooks:hooks.hooks.length?hooks:undefined,
+                extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
             });
             instance.history.push(...history);
             // The same conversation in a new mode or with another model: its files' rules still apply.
@@ -1082,12 +1144,19 @@ export async function main(argv:string[]):Promise<number> {
             files.current=new FileIndex(instance.workspace);
             return instance;
         };
+        let saveProblem='';
         const persist=():void=>{
             if(!session||!store||!agent){return;}
             session.history=agent.history;
             session.model=opts.model;
             session.marks=marks;
-            store.save(session);
+            // The work goes on when it cannot be saved (a full disk, a very long conversation); it is said once.
+            try{store.save(session);}
+            catch(error){
+                const problem=(error as Error).message;
+                if(problem!==saveProblem){stderr.write(pe.yellow(`  This conversation is not saved: ${problem}`)+'\n');}
+                saveProblem=problem;
+            }
         };
         agent=makeAgent(session?.history??[]);
         let shellContext='';
@@ -1114,6 +1183,12 @@ export async function main(argv:string[]):Promise<number> {
 
         /** The last answer of a turn, for --json's run_result. */
         let lastAnswer='';
+        /** The question the last answer ends with, for the person to answer. */
+        let question:Question|undefined;
+        /** Images pasted or dropped in the box, by the number in the "[Image #1]" that stands for each. */
+        const pastedImages=new Map<number,{url:string;bytes:number}>();
+        let imageCount=0;
+        const imagesIn=(text:string):number[]=>[...new Set([...text.matchAll(/\[Image #(\d+)\]/g)].map(m=>Number(m[1])))].filter(n=>pastedImages.has(n));
         /** What the user typed for the request about to run (the line, as typed), for /rewind. */
         let pendingTyped:string|undefined;
         /** The checkpoint before the first request of the conversation that could change files: /diff compares with it. */
@@ -1122,6 +1197,8 @@ export async function main(argv:string[]):Promise<number> {
         let sessionStats:{files:number;added:number;removed:number}|undefined;
         const run=async(prompt:string):Promise<boolean>=>{
             lastFailure=undefined;
+            question=undefined;
+            readOutside=false;
             const typed=pendingTyped;
             pendingTyped=undefined;
             const label=requestLabel(prompt,typed);
@@ -1155,7 +1232,15 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 if(interactive){
                     const attached=await attachMentions(prompt,agent!.workspace,controller.signal);
-                    images=attached.images;
+                    const pasted=imagesIn(prompt);
+                    for(const [chip,number] of prompt.matchAll(/\[Image #(\d+)\]/g)){if(!pastedImages.has(Number(number))){attached.notes.push(`${chip} is no longer here: paste it again to send it`);}}
+                    images=[...attached.images,...pasted.map(n=>pastedImages.get(n)!.url)];
+                    attached.attached.push(...pasted.map(n=>`Image #${n} (${Math.max(1,Math.round(pastedImages.get(n)!.bytes/1024))} kB)`));
+                    if(images.length>5){images=images.slice(0,5);attached.notes.push('only the first 5 images were attached: 5 is the most in one message');}
+                    if(images.length&&/^(?:claude-code|chatgpt)\//.test(currentModel())){
+                        images=[];
+                        attached.notes.push('images cannot be sent through this login: use a model with an API key, or a local one that sees images');
+                    }
                     if(attached.attached.length){renderer.spinner.stop();stderr.write(pe.gray(`  ${SYMBOLS.branch}  attached ${attached.attached.join(', ')}`)+'\n');renderer.spinner.start('Thinking');}
                     if(attached.failed.length||attached.notes.length){
                         renderer.spinner.stop();
@@ -1166,7 +1251,9 @@ export async function main(argv:string[]):Promise<number> {
                     task=attached.prompt;
                     if(shellContext){task=shellContext+'\n\n'+task;shellContext='';}
                 }
-                lastAnswer=questionsAsText(await agent!.run(task,controller.signal,images));
+                const answer=await agent!.run(task,controller.signal,images);
+                if(interactive){question=lastQuestion(answer);}
+                lastAnswer=questionsAsText(answer);
                 if(controller.signal.aborted){throw new Error('Agent stopped');}
             }catch(error){
                 if(controller.signal.aborted&&!timedOut){outcome='stopped';}
@@ -1174,6 +1261,10 @@ export async function main(argv:string[]):Promise<number> {
                 if(timedOut&&error instanceof Error){error.message=message!;}
                 // Close the unanswered request so the next prompt is not read as a continuation of it.
                 const history=agent!.history;
+                // An image this model cannot see would make every later request fail too: the message keeps its text.
+                if(outcome==='failed'&&IMAGE_REFUSED.test(message??'')){
+                    for(const sent of history){if(sent.role==='user'&&Array.isArray(sent.content)){sent.content=sent.content.map(part=>part.type==='text'?part.text:'[an image was here]').join('\n');}}
+                }
                 if(history.length&&history[history.length-1].role!=='assistant'){
                     history.push({role:'assistant',content:outcome==='stopped'
                         ?'[Interrupted by the user before this request was finished. Wait for new instructions.]'
@@ -1203,7 +1294,7 @@ export async function main(argv:string[]):Promise<number> {
                 if(commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
                 // The task list belongs to this request: the box stops showing it.
                 todoItems=undefined;todoExpanded=false;
-                if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint);}
+                if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint,!!question);}
                 if(interactive){
                     terminalProgress('off');
                     terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
@@ -1214,7 +1305,7 @@ export async function main(argv:string[]):Promise<number> {
                     // Long tasks notify when they end (codico config set notify true).
                     if(Date.now()-started>15_000){
                         const said=(outcome==='done'?lastAnswer:message??'').replace(/\s+/g,' ').trim();
-                        notify(outcome==='done'?'Codico finished':outcome==='stopped'?'Codico stopped':'Codico could not finish',said.slice(0,160)||label);
+                        notify(outcome==='done'&&question?'Codico has a question':outcome==='done'?'Codico finished':outcome==='stopped'?'Codico stopped':'Codico could not finish',said.slice(0,160)||label);
                     }
                     footer.render();
                 }
@@ -1423,6 +1514,36 @@ export async function main(argv:string[]):Promise<number> {
             return ok;
         };
 
+        /** The answer to a question the model asked, from a menu of its options; undefined: the person types it (or something else). */
+        const askPerson=async(asked:Question):Promise<string|undefined>=>{
+            const OTHER='\u0000other';
+            const longest=(stdout.columns||80)-12;
+            // The menu has one line for each: an answer that is longer is written out first.
+            if(asked.options.some(option=>displayWidth(option)>longest)){stdout.write(asked.options.map((option,i)=>`  ${p.accent(`${i+1}.`)} ${option}`).join('\n')+'\n');}
+            const choices=[...asked.options.map(option=>({value:option,label:option.replace(/[*`]/g,'')})),{value:OTHER,label:'Something else…',hint:'type it in the box'}];
+            const chosen=asked.multi?await pickMany({title:'Your answer',choices,quiet:true}):await pick({title:'Your answer',choices,quiet:true}).then(value=>value===undefined?undefined:[value]);
+            const picked=(chosen??[]).filter(value=>value!==OTHER);
+            if(chosen&&!chosen.includes(OTHER)&&picked.length){return picked.join(', ');}
+            // What was marked so far starts the answer that is typed.
+            if(picked.length){prefill=picked.join(', ')+', ';}
+            else{stdout.write(p.gray('  Type your answer. The options were:')+'\n'+flowItems(asked.options,' · ',(stdout.columns||80)-1,'  ')+'\n');}
+            return undefined;
+        };
+        /** After a turn: recover from a failure, and pass the answers to the model's questions on. */
+        const converse=async(done:boolean):Promise<boolean>=>{
+            let ok=await recover(done);
+            // Something typed meanwhile comes first: it may well be the answer.
+            while(ok&&question&&question.options.length&&!queuedInputs.length){
+                const reply=await askPerson(question);
+                if(reply===undefined){return false;}
+                footer.print(promptLabel()+reply+'\n');
+                pendingTyped=reply;
+                ok=await recover(await run(reply));
+            }
+            // A question without options is answered in the box.
+            return ok&&!question;
+        };
+
         /**
          * Plan a request read-only (enforced even when the session may edit), then let the user approve it:
          * Agent or Auto carries it out; otherwise the next message revises the plan.
@@ -1436,13 +1557,17 @@ export async function main(argv:string[]):Promise<number> {
             planning=true;
             if(readOnlyNow||otherModel){agent=makeAgent(agent!.history);refreshContextWindow();}
             let ok:boolean;
-            try{ok=await recover(await run((planReady?REVISE_PLAN_PREFIX:PLAN_PROMPT)+request));}
+            try{ok=await converse(await run((planReady?REVISE_PLAN_PREFIX:PLAN_PROMPT)+request));}
             finally{
                 planning=false;
                 if(readOnlyNow){opts.permissions=MODE_PERMISSION[before];}
                 if(readOnlyNow||otherModel){agent=makeAgent(agent!.history);refreshContextWindow();}
             }
-            if(!ok){return;}
+            if(!ok){
+                // The plan waits for an answer: what is typed next goes on with it, still read-only.
+                if(question&&!opts.plan){applyMode('plan');}
+                return;
+            }
             const plan=lastAnswer;
             const choice=await pick<'agent'|'auto'|'save'|'revise'>({
                 title:'Carry out this plan?',
@@ -1457,7 +1582,7 @@ export async function main(argv:string[]):Promise<number> {
             });
             if(choice==='agent'||choice==='auto'){
                 applyMode(choice);
-                await recover(await run(EXECUTE_PLAN_PROMPT));
+                await converse(await run(EXECUTE_PLAN_PROMPT));
                 return;
             }
             if(choice==='save'){
@@ -1501,7 +1626,7 @@ export async function main(argv:string[]):Promise<number> {
                 footer.setPrompt(promptLabel());
             }
             const shown=inside.replace(/\\/g,'/');
-            await recover(await run(`Carry out this plan (saved in ${shown}). Make the changes step by step, then verify them (run the tests or the program when there are any). Do not re-plan; if a step no longer fits the code, say so and adapt it.\n\n${content.trim()}`));
+            await converse(await run(`Carry out this plan (saved in ${shown}). Make the changes step by step, then verify them (run the tests or the program when there are any). Do not re-plan; if a step no longer fits the code, say so and adapt it.\n\n${content.trim()}`));
         };
 
         /** Write a plan to .codico/plans/<date>-<words of the request>.md; returns its workspace path. */
@@ -1700,16 +1825,17 @@ export async function main(argv:string[]):Promise<number> {
         const status=():void=>{
             const rows:[string,string][]=[
                 ['version',version],['model',opts.model],['plan model',opts.planModel??'(the same)'],['mode',MODE_LABEL[modeOf(opts)]],
-                ['no asking',approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', ')+' (/permissions)':'nothing (/permissions)'],
+                ['no asking',[...[...approvals].map(k=>KIND_NAME[k]),...(commandRules.length?[`${commandRules.length} remembered command${commandRules.length===1?'':'s'}`]:[])].join(', ')||'nothing'],
                 ['cwd',tildify(opts.cwd)],['session',session?.id??'(not saved)'],
                 ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
+                ['commands',`stopped after ${opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS} s`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
                 ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
                 ['config',configFile()],
             ];
-            stdout.write(rows.map(([k,v])=>`  ${p.gray(k.padEnd(10))}${v}`).join('\n')+'\n');
+            stdout.write(rows.map(([k,v])=>`  ${p.gray(k.padEnd(12))}${v}`).join('\n')+'\n');
         };
 
         // CODICO_DEBUG_KEYS=1: record every key and the input state to ~/.codico/keys.log, to diagnose
@@ -1763,7 +1889,7 @@ export async function main(argv:string[]):Promise<number> {
         /** Esc hides the suggestions until the line changes. */
         let dismissedFor:string|undefined;
         const currentSuggestions=():Suggestions|undefined=>{
-            if(!footer.active||modal||approving||shortcutsOpen||lineReader){return undefined;}
+            if(!footer.active||modal||approving||shortcutsOpen||lineReader||historySearch){return undefined;}
             const line=terminal.line;
             if(dismissedFor!==undefined){
                 if(dismissedFor===line){return undefined;}
@@ -1777,15 +1903,58 @@ export async function main(argv:string[]):Promise<number> {
             return found;
         };
         const SHORTCUTS:[string,string][]=[
-            ['enter','send'],['ctrl+j','new line (or \\ then enter)'],
-            ['/','commands'],['@','attach a file'],
+            ['ctrl+j','new line (or \\ then enter)'],['ctrl+r','search what you typed before'],
+            ['/','commands'],['@','attach a file'],['ctrl+v','paste an image'],
             ['!','run a shell command'],['shift+tab','switch mode'],
             ['esc','stop Codico'],['ctrl+c','clear the box, stop, quit'],
-            ['esc esc','go back to an earlier message'],['ctrl+t','the whole task list'],
+            ['esc esc','go back to a message'],['ctrl+t','the whole task list'],
             ['ctrl+o','tool output in full'],['ctrl+l','clear the screen'],
             ['↑ ↓','history, lines of a message'],['ctrl+d','quit'],
-            ...(process.platform==='win32'?[]:[['ctrl+z','back to the shell (fg returns)'] as [string,string]]),
+            ...(process.platform==='win32'?[]:[['ctrl+z','to the shell (fg returns)'] as [string,string]]),
         ];
+        /** Put an image in the message: "[Image #1]" stands for it in the box. */
+        const addImage=(data:Buffer,type:string):void=>{
+            if(data.length>MAX_IMAGE_BYTES){showFlash(`that image is ${(data.length/1024/1024).toFixed(1)} MB: 5 MB is the most`);return;}
+            pastedImages.set(++imageCount,{url:`data:${type};base64,${data.toString('base64')}`,bytes:data.length});
+            // The latest twenty stay, so a message taken from the history again still has its images.
+            if(pastedImages.size>20){pastedImages.delete(pastedImages.keys().next().value!);}
+            keys!.insert(`[Image #${imageCount}] `);
+        };
+        /** Ctrl+V: the image on the clipboard. `quiet`: say nothing when there is none (a paste that brought no text). */
+        const pasteImage=async(quiet=false):Promise<void>=>{
+            if(!quiet){showFlash('looking for an image on the clipboard…');}
+            const found=await clipboardImage();
+            if('png' in found){showFlash('image attached');addImage(found.png,'image/png');}
+            else if(!quiet){showFlash(found.error);}
+        };
+        /** Ctrl+R: search what was typed before. */
+        const openHistory=():void=>{
+            const entries=[...new Set(loadHistory())];
+            if(!entries.length){showFlash('nothing typed before yet');return;}
+            historySearch={query:'',index:0,entries};
+            footer.setPrompt(p.accent('search ')+p.accent(SYMBOLS.prompt)+' ');
+        };
+        const historyMatches=():string[]=>{
+            const words=(historySearch?.query??'').toLowerCase().split(/\s+/).filter(Boolean);
+            return (historySearch?.entries??[]).filter(entry=>{const text=entry.toLowerCase();return words.every(word=>text.includes(word));});
+        };
+        const closeHistory=(chosen?:string):void=>{
+            historySearch=undefined;
+            if(chosen!==undefined){editable.line=chosen;editable.cursor=chosen.length;}
+            footer.setPrompt(currentPrompt());
+        };
+        const historyKey=(text:string|undefined,key:{name?:string;ctrl?:boolean;meta?:boolean}):void=>{
+            const search=historySearch!;
+            const count=Math.max(1,historyMatches().length);
+            if(key.name==='escape'||(key.ctrl&&(key.name==='c'||key.name==='g'))){closeHistory();return;}
+            if(key.name==='return'||key.name==='enter'||key.name==='tab'){closeHistory(historyMatches()[search.index]);return;}
+            if(key.name==='down'||(key.ctrl&&key.name==='r')){search.index=(search.index+1)%count;}
+            else if(key.name==='up'){search.index=(search.index-1+count)%count;}
+            else if(key.name==='backspace'){search.query=search.query.slice(0,-1);search.index=0;}
+            else if(key.ctrl&&key.name==='u'){search.query='';search.index=0;}
+            else if(text&&text>=' '&&!key.ctrl&&!key.meta){search.query+=text;search.index=0;}
+            footer.render();
+        };
         /** The output of commands, files read and diffs in full, scrolled to the latest. */
         const openOutputs=():void=>{
             if(!renderer.outputs.length){showFlash('no tool output to show yet');return;}
@@ -1825,9 +1994,19 @@ export async function main(argv:string[]):Promise<number> {
         };
         const padTo=(text:string,width:number):string=>text+' '.repeat(Math.max(0,width-displayWidth(text)));
         footer.panel=(rows:number):string[]=>{
+            if(historySearch){
+                const matches=historyMatches();
+                const visible=Math.max(1,rows-1);
+                const top=Math.max(0,Math.min(historySearch.index-Math.floor(visible/2),matches.length-visible));
+                return [...(matches.length?matches.slice(top,top+visible).map((entry,i)=>{
+                    const selected=top+i===historySearch!.index;
+                    const line=entry.replace(/\s*\n\s*/g,' ↵ ');
+                    return `${selected?p.accent(SYMBOLS.prompt):' '} ${selected?p.bold(p.accent(line)):line}`;
+                }):[p.gray('  nothing matches')]),p.gray(`  ${matches.length?`${historySearch.index+1} of ${matches.length} · `:''}enter puts it in the box · ↑↓ or ctrl+r for others · esc goes back`)];
+            }
             if(shortcutsOpen){
                 const half=Math.ceil(SHORTCUTS.length/2);
-                const cell=([key,what]:[string,string]):string=>p.accent(padTo(key,11))+p.gray(padTo(what,30));
+                const cell=([key,what]:[string,string]):string=>p.accent(padTo(key,11))+p.gray(padTo(what,28));
                 return Array.from({length:half},(_,i)=>'  '+cell(SHORTCUTS[i])+(SHORTCUTS[i+half]?cell(SHORTCUTS[i+half]):''));
             }
             const found=currentSuggestions();
@@ -1858,7 +2037,7 @@ export async function main(argv:string[]):Promise<number> {
             const context=contextUse();
             if(context){parts.push({text:context,keep:1});}
             if(usage.costUsd){parts.push({text:p.gray(`$${usage.costUsd<0.01?usage.costUsd.toFixed(4):usage.costUsd.toFixed(2)}`),keep:1});}
-            parts.push({text:p.gray(shortModel(currentModel())),keep:2});
+            parts.push({text:p.gray(shortModel(currentModel())+(opts.effort==='medium'?'':` (${opts.effort})`)),keep:2});
             if(branch){parts.push({text:p.gray('git:'+branch),keep:3});}
             for(;;){
                 const text=parts.map(part=>part.text).join(p.gray(' · '))+' ';
@@ -1866,7 +2045,7 @@ export async function main(argv:string[]):Promise<number> {
                 parts.splice(parts.reduce((worst,part,i)=>part.keep>parts[worst].keep?i:worst,0),1);
             }
         };
-        footer.placeholder=():string=>lineReader?'':running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
+        footer.placeholder=():string=>lineReader?'':historySearch?'type to search what you typed before':running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
         // The task list stays pinned above the box while Codico works: one line, or all of it (ctrl+t).
         footer.todo=():string[]=>{
             if(!running||!todoItems?.length){return [];}
@@ -1891,6 +2070,17 @@ export async function main(argv:string[]):Promise<number> {
                 if(key.name==='escape'){lineReader(undefined);return true;}
                 if(key.name==='tab'||key.name==='enter'||(key.name==='return'&&key.meta)){return true;}
                 return false;
+            }
+            if(historySearch){historyKey(text,key);return true;}
+            if(key.ctrl&&key.name==='r'){openHistory();return true;}
+            if((key.ctrl||key.meta)&&key.name==='v'){void pasteImage();return true;}
+            // An image goes as a whole, not letter by letter.
+            if(key.name==='backspace'&&!key.ctrl&&!key.meta){
+                const image=/\[Image #\d+\] ?$/.exec(terminal.line.slice(0,terminal.cursor));
+                if(image){
+                    editable.line=terminal.line.slice(0,image.index)+terminal.line.slice(terminal.cursor);
+                    editable.cursor=image.index;footer.render();return true;
+                }
             }
             if(key.ctrl&&key.name==='t'){
                 if(!todoItems?.length){showFlash('Codico has no task list in this request');return true;}
@@ -1954,16 +2144,30 @@ export async function main(argv:string[]):Promise<number> {
             if(key.name==='escape'&&running&&!terminal.line){renderer.spinner.stop();running.abort();return true;}
             return false;
         });
-        // A file dropped on the terminal arrives as its pasted path: one of this project becomes an @mention.
-        if(keys){keys.pasted=(start,end)=>{
-            const line=terminal.line;
-            if(line.startsWith('!')){return;}   // a path in a shell command stays one
-            const names=droppedPaths(line.slice(start,end))?.map(file=>workspacePath(opts.cwd,file));
-            if(!names||names.includes(undefined)){return;}
-            const text=(names as string[]).map(mentionText).join(' ')+' ';
-            editable.line=line.slice(0,start)+text+line.slice(end);
-            editable.cursor=start+text.length;
-        };}
+        // A file dropped on the terminal arrives as its pasted path: one of this project becomes an @mention, an
+        // image from anywhere is attached.
+        if(keys){
+            keys.pastedNothing=()=>{void pasteImage(true);};
+            keys.pasted=(start,end)=>{
+                const line=terminal.line;
+                const pasted=line.slice(start,end);
+                const replace=(text:string):void=>{editable.line=line.slice(0,start)+text+line.slice(end);editable.cursor=start+text.length;};
+                if(historySearch){replace('');historySearch.query+=pasted.split('\n')[0];historySearch.index=0;return;}
+                if(line.startsWith('!')){return;}   // a path in a shell command stays one
+                const files=droppedPaths(pasted);
+                if(!files){return;}
+                const kinds=files.map(file=>({file,inside:workspacePath(opts.cwd,file),type:IMAGE_TYPES[path.extname(file).slice(1).toLowerCase()]}));
+                if(kinds.some(({inside,type})=>inside===undefined&&!type)){showFlash('outside this project: only images can be attached from there');return;}
+                replace('');
+                for(const {file,inside,type} of kinds){
+                    if(inside!==undefined){keys.insert(mentionText(inside)+' ');continue;}
+                    try{
+                        if(fs.statSync(file).size>MAX_IMAGE_BYTES){showFlash(`${path.basename(file)} is over 5 MB`);continue;}
+                        addImage(fs.readFileSync(file),type!);
+                    }catch(error){showFlash((error as Error).message);}
+                }
+            };
+        }
         stdin.on('keypress',()=>{
             // History gives line breaks back as \r (readline stores them that way): show them as line breaks.
             if(terminal.line.includes('\r')){editable.line=terminal.line.replace(/\r/g,'\n');}
@@ -1979,9 +2183,10 @@ export async function main(argv:string[]):Promise<number> {
                 lineReader(raw.replace(/\r/g,'\n'));
                 return;
             }
-            if(!running||approving){return;}   // otherwise the prompt (or an approval) handles it
             const text=raw.replace(/\r/g,'\n').trim();
-            if(!text){return;}
+            if(!text||approving){return;}
+            // Between a reply and the next prompt (the changes are being counted): the prompt takes it first thing.
+            if(!running){queuedInputs.push(text);return;}
             appendHistory(text);
             footer.above(`${p.accent('↳')} ${text.split('\n').join('\n  ')}\n`);
             if(text.startsWith('!')){
@@ -1989,7 +2194,8 @@ export async function main(argv:string[]):Promise<number> {
                 if(cmd){void runShell(cmd,true);}
                 return;
             }
-            if((text.startsWith('/')&&!startsWithPath(text))||text.length>MAX_STEER_CHARS){
+            // An image joins a request, not a message to one that runs.
+            if((text.startsWith('/')&&!startsWithPath(text))||text.length>MAX_STEER_CHARS||imagesIn(text).length){
                 queuedInputs.push(text);
                 stderr.write(pe.gray(`  ${SYMBOLS.arrow} queued: runs when Codico finishes this turn`)+'\n');
                 return;
@@ -2003,6 +2209,10 @@ export async function main(argv:string[]):Promise<number> {
             // The box shows the task list, so the transcript shows it once and then one line per update.
             renderer.compactTodos=true;
             renderer.expandable=true;
+            // What a running command prints is shown above the box until it ends.
+            renderer.liveRows=true;
+            footer.live=(rows,width)=>running?renderer.liveTail(rows,width):[];
+            renderer.questionInMenu=()=>!queuedInputs.length;
             // Bracketed paste: terminals that support it mark pasted text, so it stays one message.
             footer.control('\x1b[?2004h');
             terminalTitle(`Codico · ${path.basename(opts.cwd)}`);
@@ -2202,21 +2412,36 @@ export async function main(argv:string[]):Promise<number> {
                 let index=0;
                 for(;;){
                     const saved=new Set((workspaceSettings(opts.cwd).approvals??[]).filter(isApprovalKind));
-                    const choice=await pick<ApprovalKind|'save'|'done'>({
+                    const choice=await pick<ApprovalKind|'save'|'done'|'add'|{rule:string}>({
+                        quiet:true,maxVisible:14,
                         title:opts.auto?'Approve without asking (Auto mode approves everything anyway)':'Approve without asking',
                         choices:[
                             ...APPROVAL_KINDS.map(k=>{
                                 const implied=!approvals.has(k.kind)&&allowedBy(approvals,k.kind);
-                                return {value:k.kind as ApprovalKind|'save'|'done',label:`${allowedBy(approvals,k.kind)?'[✓]':'[ ]'} ${k.label}`,
+                                return {value:k.kind as ApprovalKind|'save'|'done'|'add'|{rule:string},label:`${allowedBy(approvals,k.kind)?'[✓]':'[ ]'} ${k.label}`,
                                     hint:k.hint+(implied?' · included in all commands':'')+(saved.has(k.kind)?' · saved for this folder':'')};
                             }),
-                            {value:'save',label:'Save as this folder\'s default',hint:'Codico starts with these each time in this folder'},
+                            ...commandRules.map(rule=>({value:{rule},label:`[✓] ${truncate(rule.replace(/\s+/g,' '),34)}`,hint:'enter forgets it · '+(isWildcardRule(rule)?'with any arguments':'only exactly this')})),
+                            {value:'add',label:'Always allow a command…',hint:'type it, for example npm test *'},
+                            {value:'save',label:'Save the kinds as this folder\'s default',hint:'Codico starts with these each time in this folder'},
                             {value:'done',label:'Done'},
                         ],
                         initial:index,
                         footer:'enter turns one on or off · esc when done',
                     });
                     if(!choice||choice==='done'){break;}
+                    if(typeof choice==='object'){
+                        saveCommandRules(commandRules.filter(rule=>rule!==choice.rule));
+                        index=APPROVAL_KINDS.length;
+                        continue;
+                    }
+                    if(choice==='add'){
+                        const wanted=(await ask(p.gray('  Command (end with * for any arguments): ')))?.trim();
+                        if(wanted&&isValidRule(wanted)){saveCommandRules(addRule(commandRules,wanted));}
+                        else if(wanted){stderr.write(pe.yellow('  A command with * must be one program and its arguments, without ; | > $ or quotes.')+'\n');}
+                        index=APPROVAL_KINDS.length;
+                        continue;
+                    }
                     if(choice==='save'){
                         updateWorkspaceSettings(opts.cwd,{approvals:[...approvals]});
                         stdout.write(`${p.green(SYMBOLS.check)} Saved for ${tildify(opts.cwd)}: `+(approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', '):'ask for everything')+'\n');
@@ -2225,6 +2450,8 @@ export async function main(argv:string[]):Promise<number> {
                     if(approvals.has(choice)){approvals.delete(choice);}else{approvals.add(choice);}
                     index=APPROVAL_KINDS.findIndex(k=>k.kind===choice);
                 }
+                const without=[...[...approvals].map(k=>KIND_NAME[k]),...commandRules];
+                stdout.write(p.gray(`  Without asking: ${without.length?truncate(without.join(', '),(stdout.columns||80)-20):'nothing'}`)+'\n');
                 footer.render();
                 continue;
             }
@@ -2373,6 +2600,18 @@ export async function main(argv:string[]):Promise<number> {
                 if(session){session.model=rest;persist();}
                 stdout.write(`  Model: ${p.bold(rest)}\n`);continue;
             }
+            if(command==='/effort'){
+                const levels=[{value:'low' as const,label:'Low',hint:'quick answers, fewer tokens'},{value:'medium' as const,label:'Medium',hint:'the usual'},{value:'high' as const,label:'High',hint:'hard bugs and design work · slower, more tokens'}];
+                const typedLevel=levels.find(level=>level.value===rest.toLowerCase())?.value;
+                if(rest&&!typedLevel){stderr.write(pe.yellow('  Use /effort low, medium or high, or just /effort to choose from a list')+'\n');continue;}
+                const level=typedLevel??await pick({title:'How hard should the model think?',choices:levels.map(choice=>({...choice,current:choice.value===opts.effort}))});
+                if(!level){continue;}
+                opts.effort=level;
+                agent=makeAgent(agent!.history);
+                if(!typedLevel){try{setUserConfig('effort',level);}catch{/* only this session then */}}
+                stdout.write(`  ${p.green(SYMBOLS.check)} Effort: ${p.bold(level)}`+p.gray(typedLevel?' (this session; codico config set effort keeps it)':' · saved as your default · models that do not reason ignore it')+'\n');
+                continue;
+            }
             if(command==='/mode'){
                 const aliases:Record<string,ChatMode>={ask:'ask',read:'ask','read-only':'ask',plan:'plan',agent:'agent',all:'agent',run:'agent',edit:'edits',edits:'edits',auto:'auto',yolo:'auto'};
                 const next=rest?aliases[rest.toLowerCase()]:await chooseMode('How should Codico work?');
@@ -2400,7 +2639,7 @@ export async function main(argv:string[]):Promise<number> {
             }
             if(command==='/init'){
                 if(opts.permissions==='read'){stderr.write(pe.yellow('  /init writes AGENTS.md; switch to Agent first (shift+tab or /mode agent)')+'\n');continue;}
-                await run(INIT_PROMPT+(rest?'\n\nAlso: '+rest:''));
+                await converse(await run(INIT_PROMPT+(rest?'\n\nAlso: '+rest:'')));
                 continue;
             }
             if(command==='/plan'&&restWords[0]==='run'&&(restWords.length===1||/\.md$/i.test(rest)||fs.existsSync(path.resolve(opts.cwd,rest.slice(3).trim())))){
@@ -2410,7 +2649,7 @@ export async function main(argv:string[]):Promise<number> {
             if(command==='/plan'||command==='/review'){
                 if(!rest){stderr.write(pe.yellow(`  Usage: ${command} <task>`+(command==='/plan'?' · /plan run [file] carries out a saved plan':''))+'\n');continue;}
                 if(command==='/plan'){planReady=false;await planFlow(rest);}
-                else{await recover(await run(REVIEW_PROMPT+'\n\n'+rest));}
+                else{await converse(await run(REVIEW_PROMPT+'\n\n'+rest));}
                 continue;
             }
             if(command.startsWith('/')&&!project.extensions.skills.some(s=>command==='/'+s.name)&&!startsWithPath(prompt)){
@@ -2419,7 +2658,7 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(opts.plan){await planFlow(prompt);continue;}
-            await recover(await run(prompt));
+            await converse(await run(prompt));
         }
         releaseTerminal();
         stdout.write(p.gray(session?`\n  Session saved · resume with: codico --continue\n`:'\n'));

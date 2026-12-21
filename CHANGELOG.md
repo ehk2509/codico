@@ -6,15 +6,25 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
+- Standalone CLI, **live output**: while a command runs, the last lines it prints are shown above the box. The two-minute limit can be changed (`codico config set commandTimeout`, `--command-timeout`), and a command that reached it, or that you stopped, says so instead of "Exited with code 1".
+- Standalone CLI, **always allow a command**: `a` on a command offers to stop asking about exactly this command, or about the same one with any arguments (`npm test *`), in this folder. Before, it allowed every command at once; that is still offered. A remembered command asks again when the request has read web, browser or MCP content. `/permissions` lists them, forgets them and adds new ones.
+- Standalone CLI, **questions with answers to choose from**: when Codico asks you something, the answers are a menu, for one or several. In `codico agent` runs, where nobody can answer, the model is told to decide and to say what it assumed.
+- Standalone CLI, **images from the clipboard**: Ctrl+V (or Alt+V) attaches a screenshot, and an image file can be dropped on the terminal from anywhere. A model that cannot see images is said so, with a choice of another.
+- Standalone CLI, **`/effort`**: how hard the model thinks, during a conversation. The level now also reaches Claude Code and Codex logins, which always ran at medium.
+- Standalone CLI, **Ctrl+R** searches what you typed before.
+- SDK: `toolOutput` events, `commandTimeoutSeconds` and `canAsk`.
+
 - Standalone CLI, first run: when no model is set up yet, Codico offers the ways to get one and carries each through: paste an API key (hidden, saved for you), download a free local model with Ollama, use your Claude Code or Codex login, or connect to another local server. `/model` has "Add an API key" and "Use another local server" too.
 - Standalone CLI: Ctrl+O opens what commands printed, the files read and the diffs in full, in a view that scrolls. Before, it only changed how later output was printed; `/verbose` still does that.
 - Standalone CLI: a mistyped command suggests the one that was probably meant.
 
 ### Fixed
 
+- Standalone CLI: a message sent right after a reply, while Codico was still counting the changed files, was lost.
+- Standalone CLI: a conversation too large to save (several big images) ended the chat. It is now saved without its images, and a conversation that cannot be saved goes on with a warning.
 - Standalone CLI, approvals: a change was cut to its first 80 lines before it was shown, and the count of hidden lines was of those 80. A 200-line file said "61 more lines" with 180 hidden. The card now gives the real number, and `v` shows all of it. Pasted text can no longer answer an approval, and Ctrl+C on one denies it and stops Codico.
 - Standalone CLI, models: the model list is searched by typing. Before, a digit chose an entry at once and saved it as the default. With an OpenRouter key, its models are listed.
-- Standalone CLI: a question from the model showed its raw `<clarify>` block; it now reads as a question with numbered options.
+- Standalone CLI: a question from the model showed its raw `<clarify>` block.
 - Standalone CLI, attaching: `@Makefile` and other names without an extension, names with spaces, brackets or accents, and folders are attached (they were left out, often without a word). Files created since the start are suggested, and any part of a name finds a file. A file dropped on the terminal is attached instead of being taken for an unknown command.
 - Standalone CLI, continuing a conversation shows its latest part again, and `/rewind`, `/undo` and `/diff` know what it changed before. `codico --resume` accepts the short id that `codico history` shows.
 - Standalone CLI: `/undo` passes over requests that changed no file. Before, it stopped at the latest one.

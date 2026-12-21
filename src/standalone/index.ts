@@ -51,6 +51,8 @@ export { replayItems, replayText } from './replay';
 export { restoredMarks } from './sessions';
 export { providerModels } from './models';
 export { questionsAsText } from '../clarify';
+export { selectMany } from './tui/select';
+export { clipboardImage } from './clipboard';
 export { hyperlink } from './tui/ansi';
 export { todoSummary } from './tui/renderer';
 export { workspaceSettings, updateWorkspaceSettings, CONFIG_KEYS } from './config';

@@ -13,6 +13,8 @@ export interface UserConfig {
     planModel?: string;
     ollamaUrl?: string;
     maxSteps?: number;
+    /** Seconds a command may run before it is stopped. */
+    commandTimeout?: number;
     effort?: 'low' | 'medium' | 'high';
     verbose?: boolean;
     notify?: boolean;
@@ -25,6 +27,7 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     planModel: 'Model that writes plans (Plan mode and /plan); the default model carries them out',
     ollamaUrl: 'Base URL of a local Ollama / OpenAI-compatible server',
     maxSteps: 'Default max model requests per turn (1-100, default 50)',
+    commandTimeout: 'Seconds a command may run before it is stopped (1-3600, default 120)',
     effort: 'How hard the model thinks: low, medium or high (default medium)',
     verbose: 'Show full tool output in the transcript (true/false)',
     notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
@@ -47,6 +50,11 @@ function validate(key: string, value: unknown): unknown {
         case 'maxSteps': {
             const n = typeof value === 'number' ? value : Number(value);
             if (!Number.isInteger(n) || n < 1 || n > 100) { throw new Error('maxSteps must be an integer from 1 to 100'); }
+            return n;
+        }
+        case 'commandTimeout': {
+            const n = typeof value === 'number' ? value : Number(value);
+            if (!Number.isInteger(n) || n < 1 || n > 3600) { throw new Error('commandTimeout must be a whole number of seconds from 1 to 3600'); }
             return n;
         }
         case 'effort':
@@ -90,6 +98,8 @@ export interface WorkspaceSettings {
     disabledRules?: string[];
     /** Kinds of action approved without asking (/permissions). */
     approvals?: string[];
+    /** Commands that run without asking: a whole command, or one with any arguments (`npm test *`). */
+    commands?: string[];
     /** MCP servers turned off with /mcp. */
     disabledMcp?: string[];
     updatedAt?: string;
@@ -103,8 +113,8 @@ function workspaceKey(cwd: string): string {
     return process.platform === 'win32' ? real.toLowerCase() : real;
 }
 
-const stringList = (value: unknown): string[] | undefined =>
-    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length <= 300).slice(0, 200) : undefined;
+const stringList = (value: unknown, longest = 300): string[] | undefined =>
+    Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length <= longest).slice(0, 200) : undefined;
 
 /** The settings saved for this folder (empty when there are none or the file cannot be read). */
 export function workspaceSettings(cwd: string): WorkspaceSettings {
@@ -113,7 +123,7 @@ export function workspaceSettings(cwd: string): WorkspaceSettings {
         const saved = all[workspaceKey(cwd)];
         if (!saved || typeof saved !== 'object') { return {}; }
         const mode = typeof saved.mode === 'string' && /^[a-z]{2,12}$/.test(saved.mode) ? saved.mode : undefined;
-        return { mode, disabledRules: stringList(saved.disabledRules), approvals: stringList(saved.approvals), disabledMcp: stringList(saved.disabledMcp) };
+        return { mode, disabledRules: stringList(saved.disabledRules), approvals: stringList(saved.approvals), commands: stringList(saved.commands, 500), disabledMcp: stringList(saved.disabledMcp) };
     } catch { return {}; }
 }
 
