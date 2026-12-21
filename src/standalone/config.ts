@@ -12,6 +12,16 @@ export interface UserConfig {
     model?: string;
     /** The model that writes plans (Plan mode and /plan); the default model does the rest. */
     planModel?: string;
+    /** Models for kinds of work (/models); the default model does what has none. */
+    explorerModel?: string;
+    developerModel?: string;
+    testerModel?: string;
+    reviewerModel?: string;
+    writerModel?: string;
+    summaryModel?: string;
+    /** When a model fails (down, overloaded, out of credit): the models to go on with, in order, and whether to ask first. */
+    fallbackModels?: string[];
+    fallback?: 'ask' | 'auto' | 'off';
     ollamaUrl?: string;
     maxSteps?: number;
     /** Seconds a command may run before it is stopped. */
@@ -21,6 +31,10 @@ export interface UserConfig {
     notify?: boolean;
     /** File paths in the transcript open in: VS Code, the system's default app, or are plain text. */
     links?: 'vscode' | 'file' | 'off';
+    /** How many agents may work at once (/team). */
+    maxAgents?: number;
+    /** 'auto': Codico may start other agents by itself; 'ask': only when asked with /team. */
+    team?: 'ask' | 'auto';
     /** How the chat uses the terminal: 'compact' (in it), 'standard' (a screen of its own with a side panel), 'advanced' (more in the panel), 'auto' (standard in a large terminal). */
     layout?: 'compact' | 'standard' | 'advanced' | 'auto';
     /** The wheel scrolls and clicks work in the standard and advanced layouts (default true). */
@@ -36,6 +50,14 @@ export interface UserConfig {
 export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     model: 'Default model ID (e.g. ollama/qwen2.5-coder:7b, direct:anthropic/claude-sonnet-5-5)',
     planModel: 'Model that writes plans (Plan mode and /plan); the default model carries them out',
+    explorerModel: 'Model that explores and reports (helpers and explorer agents)',
+    developerModel: 'Model of developer agents (/team)',
+    testerModel: 'Model of tester agents (/team)',
+    reviewerModel: 'Model that reviews (/review, reviewer agents)',
+    writerModel: 'Model that writes documentation (writer agents)',
+    summaryModel: 'Model that summarises long conversations and writes rules',
+    fallbackModels: 'Models to go on with when one fails, in order, with commas between them',
+    fallback: 'When a model fails: ask (which to go on with), auto (the next of fallbackModels) or off',
     ollamaUrl: 'Base URL of a local Ollama / OpenAI-compatible server',
     maxSteps: 'Default max model requests per turn (1-100, default 50)',
     commandTimeout: 'Seconds a command may run before it is stopped (1-3600, default 120)',
@@ -43,6 +65,8 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     verbose: 'Show full tool output in the transcript (true/false)',
     notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
     links: 'Clickable file paths: vscode (open in VS Code), file (default app) or off (default: vscode when installed)',
+    maxAgents: 'How many agents may work at once with /team (1-8, default 4)',
+    team: 'Other agents: ask (only when you use /team) or auto (Codico starts them itself when a task has independent parts)',
     layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
     mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
     theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,
@@ -59,6 +83,14 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'maxAgents': {
+            const n = typeof value === 'number' ? value : Number(value);
+            if (!Number.isInteger(n) || n < 1 || n > 8) { throw new Error('maxAgents must be a whole number from 1 to 8'); }
+            return n;
+        }
+        case 'team':
+            if (value === 'ask' || value === 'auto') { return value; }
+            throw new Error('team must be ask or auto');
         case 'layout':
             if (value === 'compact' || value === 'standard' || value === 'advanced' || value === 'auto') { return value; }
             throw new Error('layout must be compact, standard, advanced or auto');
@@ -73,7 +105,15 @@ function validate(key: string, value: unknown): unknown {
             if (!list || list.some(item => typeof item !== 'string')) { throw new Error('favoriteModels must be model IDs with commas between them'); }
             return [...new Set((list as string[]).map(item => item.trim()).filter(Boolean))].slice(0, 50);
         }
-        case 'model': case 'ollamaUrl': case 'planModel':
+        case 'fallback':
+            if (value === 'ask' || value === 'auto' || value === 'off') { return value; }
+            throw new Error('fallback must be ask, auto or off');
+        case 'fallbackModels': {
+            const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : undefined;
+            if (!list || list.some(item => typeof item !== 'string')) { throw new Error('fallbackModels must be model IDs with commas between them'); }
+            return [...new Set((list as string[]).map(item => item.trim()).filter(Boolean))].slice(0, 10);
+        }
+        case 'model': case 'ollamaUrl': case 'planModel': case 'explorerModel': case 'developerModel': case 'testerModel': case 'reviewerModel': case 'writerModel': case 'summaryModel':
             if (typeof value !== 'string' || !value.trim()) { throw new Error(`${key} must be a non-empty string`); }
             if (key === 'ollamaUrl' && !/^https?:\/\//i.test(value)) { throw new Error('ollamaUrl must start with http:// or https://'); }
             return value.trim();

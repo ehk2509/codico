@@ -15,6 +15,8 @@ export interface TeamTool {
     action: TeamAction;
     /** start: what the worker is. */
     role?: WorkerRole;
+    /** start: another role, as the model wrote it (the standalone CLI has more of them). */
+    roleName?: string;
     /** start: a short name for the worker, after its part of the work ("backend"). */
     name?: string;
     /** start: the repository the worker works in (one of several); integrate: where the command runs. */
@@ -66,7 +68,7 @@ export function teamToolFromArgs(args: Record<string, unknown>): TeamTool | null
     const seconds = typeof args.timeout_seconds === 'number' ? args.timeout_seconds : Number(str('timeout_seconds'));
     return {
         type: 'team', action,
-        ...(isRole(role) ? { role } : {}),
+        ...(isRole(role) ? { role } : role ? { roleName: role } : {}),
         ...(cleanWorkerName(str('name')) ? { name: cleanWorkerName(str('name')) } : {}),
         ...(str('repo') ? { repo: str('repo') } : {}),
         ...(str('command') ? { command: str('command') } : {}),

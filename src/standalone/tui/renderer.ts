@@ -115,7 +115,7 @@ export class Spinner {
 const TOOL_LABELS: Record<string, string> = {
     read_file: 'Read', list_directory: 'List', find_files: 'Find', search_files: 'Search', search_code: 'Search code',
     write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols',
-    update_todo: 'Plan', remember: 'Remember', delegate: 'Task', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
+    update_todo: 'Plan', remember: 'Remember', delegate: 'Task', team: 'Team', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
     browser_navigate: 'Browser', browser_click: 'Click', browser_type: 'Type', browser_get_text: 'Page text',
     browser_screenshot: 'Screenshot', browser_close: 'Close browser',
 };
@@ -140,7 +140,7 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
         if (/ENOENT|no such file or directory|cannot find the (?:file|path)/i.test(clean)) { return { summary: 'Not found', preview: [], quiet: true }; }
         if (/Ignored workspace path/.test(clean)) { return { summary: 'Skipped: excluded by .codicoignore', preview: [], quiet: true }; }
         if (/Protected path/.test(clean)) { return { summary: 'Skipped: protected file (.git, .env…)', preview: [], quiet: true }; }
-        return { summary: lines[0].replace(/^Tool error:\s*/, '').slice(0, 300), preview: [] };
+        return { summary: lines[0].replace(/^(?:Tool error:|\[team \w+\] ERROR:)\s*/, '').slice(0, 300), preview: [] };
     }
     switch (tool) {
         case 'read_file': {
@@ -161,6 +161,7 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
             const body = lines.filter(l => l.trim() && !/^Exit code:/.test(l));
             return { summary: body.length ? `${body.length} line${body.length === 1 ? '' : 's'} of output` : 'Completed with no output', preview: body.slice(-4) };
         }
+        case 'team': return { summary: truncate((lines[0] ?? '').replace(/^\[team \w+\] /, '').replace(/ (?:Start the other|Wait for it to|When the other)[\s\S]*$/, ''), 160) || 'Done', preview: [] };
         default:
             return { summary: truncate(lines.find(l => l.trim()) ?? 'Done', 160), preview: [] };
     }
@@ -327,6 +328,14 @@ export class TranscriptRenderer {
                 if (active) { this.spinner.start('Thinking'); }
                 break;
             }
+            case 'model': {
+                const active = this.spinner.active;
+                this.spinner.stop();
+                this.closeStream();
+                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.yellow(`${sanitize(event.argument ?? '')} is ${sanitize(event.tool ?? 'failing')}:`)} ${p.gray('going on with')} ${p.bold(sanitize(event.text ?? ''))}${p.gray(' for this request')}\n`);
+                if (active) { this.spinner.start('Thinking'); }
+                break;
+            }
             case 'rule': {
                 // A rule for some files now applies: say which, and the file that brought it in.
                 const active = this.spinner.active;
@@ -371,7 +380,7 @@ export class TranscriptRenderer {
                 const shownArg = truncate(arg, width - 20);
                 const linked = arg && PATH_TOOLS.has(event.tool ?? '') ? hyperlink(shownArg, this.link?.(arg)) : shownArg;
                 this.err.write(`${p.accent(SYMBOLS.dot)} ${label}${arg ? p.gray('(') + linked + p.gray(')') : ''}\n`);
-                this.spinner.start(event.tool === 'run_terminal' ? 'Running' : event.tool === 'delegate' ? 'Delegating' : 'Working');
+                this.spinner.start(event.tool === 'run_terminal' ? 'Running' : event.tool === 'delegate' ? 'Delegating' : event.tool === 'team' && /^wait/.test(event.text ?? '') ? 'Waiting for the agents' : 'Working');
                 break;
             }
             case 'toolResult': {

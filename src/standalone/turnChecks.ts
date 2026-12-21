@@ -31,6 +31,9 @@ export class TurnChecks {
             this.checks.clear();
             return;
         }
+        // Work of other agents that came into the project is checked here like the agent's own.
+        const brought = tool.type === 'team' ? /^\[team merge\] Brought in .*?'s? work: (.+)$/m.exec(output)?.[1].split(', ').filter(file => file !== 'nothing new' && !isDocumentationFile(file)) : undefined;
+        if (brought?.length) { brought.forEach(file => this.files.add(file)); this.checks.clear(); return; }
         if (tool.type !== 'get_diagnostics' && tool.type !== 'run_terminal') { return; }
         if (output.startsWith('Denied:')) { this.denied = true; return; }
         if (!this.files.size) { return; }

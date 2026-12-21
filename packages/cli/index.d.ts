@@ -10,8 +10,9 @@ export interface CheckReport {
 /**
  * `delta` streams visible model text as it arrives; `text` is the complete visible text of one model reply.
  * `toolOutput` is a piece of what a running command prints; its `toolResult` has all of it.
+ * `model`: another model (`text`) goes on with the request, because the one before (`argument`) failed for the reason in `tool`.
  */
-export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
+export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
 /** What is asked: a file and its complete proposed content, or a command. */
 export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
 /** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
@@ -46,12 +47,21 @@ export interface StandaloneConfig {
   browser?: CliBrowser;
   web?: CliWeb;
   allowDelegation?: boolean;
+  /** The model that summarises the conversation when it grows too long (default: `model`). */
+  summaryModel?: string;
+  /**
+   * The model failed in a way another model would not (`reason`: rate-limited, unreachable, out of credit…).
+   * Return the model to go on with for the rest of this request (the same one tries again), or undefined to fail.
+   */
+  onModelFailure?: (model: string, reason: string, error: string) => Promise<string | undefined>;
 }
 export declare class StandaloneAgent {
   constructor(config: StandaloneConfig);
   readonly history: ChatMessage[];
   lastVerification?: CheckReport;
   readonly workspace: NodeWorkspace;
+  /** The model that answers now: another one while it stands in after a failure (onModelFailure). */
+  readonly model: string;
   contextWindow(): Promise<number | undefined>;
   compact(signal?: AbortSignal): Promise<boolean>;
   run(prompt: string, signal?: AbortSignal): Promise<string>;
@@ -114,7 +124,9 @@ export interface UserConfig {
   model?: string; planModel?: string; ollamaUrl?: string; maxSteps?: number; commandTimeout?: number;
   effort?: 'low' | 'medium' | 'high'; verbose?: boolean; notify?: boolean; links?: 'vscode' | 'file' | 'off';
   theme?: string; accent?: string; favoriteModels?: string[];
-  layout?: 'compact' | 'standard' | 'advanced' | 'auto'; mouse?: boolean;
+  layout?: 'compact' | 'standard' | 'advanced' | 'auto'; mouse?: boolean; maxAgents?: number; team?: 'ask' | 'auto';
+  explorerModel?: string; developerModel?: string; testerModel?: string; reviewerModel?: string; writerModel?: string; summaryModel?: string;
+  fallbackModels?: string[]; fallback?: 'ask' | 'auto' | 'off';
 }
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;

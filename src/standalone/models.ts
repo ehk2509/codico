@@ -117,6 +117,16 @@ export async function modelChoices(current: string, ollamaUrl: string): Promise<
         { value: CUSTOM_MODEL, label: 'Type a model ID…', hint: 'direct:provider/model, ollama/name, or an OpenRouter ID' }];
 }
 
+/** Whether a model can be tried at once, without asking anything over the network: its key is there, or its program. */
+export function couldRun(model: string): boolean {
+    if (model.startsWith('ollama/')) { return true; }
+    if (model.startsWith('claude-code/')) { return cliFound('claude-code'); }
+    if (model.startsWith('chatgpt/')) { return cliFound('chatgpt'); }
+    const direct = parseDirectModelId(model);
+    if (direct) { return !!process.env[KEY_FOR_PROVIDER[direct.providerId] ?? '']; }
+    return !model.startsWith('direct:') && !!process.env.OPENROUTER_API_KEY;
+}
+
 /** Why the model cannot be used right now, in plain words, or undefined if it looks usable. */
 export async function modelProblem(model: string, ollamaUrl: string): Promise<string | undefined> {
     if (model.startsWith('ollama/')) {
@@ -138,6 +148,21 @@ export async function modelProblem(model: string, ollamaUrl: string): Promise<st
 
 /** Providers' ways of saying that the model takes text only. */
 export const IMAGE_REFUSED = /(?:not|n't|cannot|no endpoints found that) support (?:image|vision|multimodal)|image[\w\s'"`.()]{0,60}(?:not (?:be )?support|unsupported|not available|is disabled)|unknown variant `?image_url|missing data required for image input/i;
+
+/**
+ * Why a model failed in a way another model would not: unreachable, overloaded, rate-limited, out of credit,
+ * refused the key or does not exist. undefined: a failure of the request itself, which another model would share.
+ */
+export function failoverReason(message: string): string | undefined {
+    const raw = message.replace(/\s+/g, ' ');
+    if (/\b429\b|rate.?limit|too many requests/i.test(raw)) { return 'rate-limited'; }
+    if (/insufficient.{0,20}(credit|balance|funds)|\b402\b|quota/i.test(raw)) { return 'out of credit'; }
+    if (/overloaded|\b(?:500|502|503|504|529)\b|bad gateway|service unavailable|internal server error|server error/i.test(raw)) { return 'not answering properly'; }
+    if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|fetch failed|socket hang up|network|timed? ?out/i.test(raw)) { return 'unreachable'; }
+    if (/\b40[13]\b|invalid.{0,20}(api )?key|unauthori[sz]ed|authentication|_API_KEY is required|forbidden/i.test(raw)) { return 'not allowed in with its key'; }
+    if (/model ['"]?[^'"]*['"]? not found|not_found_error|model not found|no such model|unknown model|does not exist|\b404\b/i.test(raw)) { return 'not there'; }
+    return undefined;
+}
 
 /** Turn a raw provider/agent error into a short explanation and a next step. */
 export function friendlyError(message: string, model: string, ollamaUrl: string): { title: string; hint?: string; modelIssue?: boolean; stepLimit?: boolean } {

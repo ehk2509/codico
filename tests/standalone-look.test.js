@@ -411,7 +411,9 @@ test('the transcript as rows of a column: colours stay in their row, and what is
 test('the side panel shares its height among the lists, and what is worked on stays in view', () => {
   const opened = [];
   const facts = { model: 'a-model', effort: 'high', mode: 'Agent mode', auto: false, folder: '/home/someone/deep/down/project', branch: 'main', context: { used: 24_000, window: 128_000 },
-    tokens: { in: 34_100, out: 2_300 }, costUsd: 0.021, requests: 3, tasks: Array.from({ length: 30 }, (_, i) => ({ status: i < 20 ? 'done' : i === 20 ? 'active' : 'pending', text: `task ${i + 1}` })),
+    tokens: { in: 34_100, out: 2_300 }, costUsd: 0.021, requests: 3,
+    agents: [{ name: 'backend', role: 'developer', state: 'working', doing: 'Bash npm test', seconds: 62, tokens: 12_000, costUsd: 0, files: 2, added: 30, removed: 4, merged: false, open: () => opened.push('agent') },
+      { name: 'docs', role: 'writer', state: 'done', doing: '', seconds: 20, tokens: 0, costUsd: 0, files: 1, added: 5, removed: 0, merged: false, open: () => {} }], tasks: Array.from({ length: 30 }, (_, i) => ({ status: i < 20 ? 'done' : i === 20 ? 'active' : 'pending', text: `task ${i + 1}` })),
     changes: Array.from({ length: 12 }, (_, i) => ({ path: `src/components/some/folder/File${i + 1}.tsx`, added: i, removed: 1 })), openChange: file => opened.push(file), queued: ['/status'],
     steps: [{ title: 'Read(a.txt)', state: 'done', seconds: 0.12, open: () => opened.push('step') }, { title: 'Bash(npm test)', state: 'running', seconds: 75, open: () => {} }], workedSeconds: 133, working: true };
   const panel = new m.Sidebar(plain, () => m.panelSections(plain, facts));
@@ -424,6 +426,7 @@ test('the side panel shares its height among the lists, and what is worked on st
   }
   const text = panel.rows(40, 36).join('\n');
   assert.match(text, /^Session\n {2}a-model +high\n {2}Agent mode +main\n/);
+  assert.match(text, /Agents +1 working\n {2}● backend developer +1m 02s\n {4}Bash npm test +12k\n {2}✓ docs writer +20s\n {4}1 file \+5 −0\n/);
   assert.match(text, /context ██░░░░░░░░ 19% +24k of 128k/);
   assert.match(panel.rows(40, 30).join('\n'), /context ██░░░░░░░░ 19%\n/, 'the numbers go first where room is short');
   assert.match(text, /34k in · 2\.3k out +\$0\.02/);
@@ -431,16 +434,17 @@ test('the side panel shares its height among the lists, and what is worked on st
   assert.match(text, /Tasks +20 of 30\n[\s\S]*→ task 21[\s\S]*… \d+ more/, 'the task at work is among those shown');
   assert.match(text, /…\/some\/folder\/File\d+\.tsx/, 'the end of a path');
   assert.match(panel.rows(80, 36).join('\n'), /Waiting +1\n {2}\/status[\s\S]*Read\(a\.txt\) +0\.1s[\s\S]*Bash\(npm test\) +1m 15s/);
-  // With the keyboard, and with a click.
+  // With the keyboard, and with a click: the agents come first, then the changed files.
   assert.equal(panel.focus(), true);
-  panel.key(undefined, { name: 'down' });
+  panel.key(undefined, { name: 'return' });
+  for (let i = 0; i < 3; i++) { panel.key(undefined, { name: 'down' }); }
   assert.match(panel.rows(80, 36).join('\n'), /\n[❯>] …\/some\/folder\/File2\.tsx/, 'the chosen one is marked');
   panel.key(undefined, { name: 'return' });
-  assert.deepEqual(opened, ['src/components/some/folder/File2.tsx']);
+  assert.deepEqual(opened, ['agent', 'src/components/some/folder/File2.tsx']);
   const rows = panel.rows(80, 36);
   assert.equal(panel.click(rows.findIndex(row => /Read\(a\.txt\)/.test(row))), true);
   assert.equal(panel.click(0), false, 'a title leads nowhere');
-  assert.deepEqual(opened.slice(1), ['step']);
+  assert.deepEqual(opened.slice(2), ['step']);
   assert.equal(panel.key('h', { name: 'h' }), false, 'typing goes on in the box');
   assert.equal(panel.focused, false);
   // The same in full screen, where there is no room for a panel.
@@ -449,7 +453,7 @@ test('the side panel shares its height among the lists, and what is worked on st
   assert.match(view.screen().join('\n'), /Tasks[\s\S]*task 1\n[\s\S]*task 30\n[\s\S]*src\/components\/some\/folder\/File12\.tsx/, 'all of it');
   view.press('tab', 'return');
   next();
-  assert.equal(opened.at(-1), 'src/components/some/folder/File1.tsx');
+  assert.equal(opened.at(-1), 'agent', 'the first line that leads somewhere');
 });
 
 test('clicks and the wheel are read as such, never typed', () => {

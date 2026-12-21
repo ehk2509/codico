@@ -8,7 +8,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import {
     ChangedFile, FileStat, changesBetween, diffBetween, fileInSnapshot, keepSnapshot, pruneSnapshots, restoreSnapshot,
-    statsBetween, takeSnapshot,
+    shadowDir, statsBetween, takeSnapshot,
 } from '../checkpointGit';
 
 export interface Checkpoint { id: string; label: string; at: number }
@@ -40,6 +40,8 @@ export class Checkpoints {
         return result;
     }
 
+    /** The git repository the checkpoints of this folder are in. */
+    get store(): string { return shadowDir(this.root, this.cwd); }
     get list(): readonly Checkpoint[] { return this.stack; }
     get canRedo(): boolean { return !!this.undone; }
 
