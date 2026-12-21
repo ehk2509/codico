@@ -9,6 +9,8 @@
  * is taken as a line break inside the paste, not as "send".
  */
 
+import { EventEmitter } from 'node:events';
+
 export interface Key { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean; sequence?: string }
 export type KeyHandler = (text: string | undefined, key: Key) => boolean;
 
@@ -60,6 +62,16 @@ export class KeyRouter {
     private disposed = false;
     /** Where the text of the paste in progress starts in the line. */
     private pasteStart = 0;
+    /** What the terminal is answering (ESC ] … BEL), while its characters come in. */
+    private reply: string | undefined;
+    private replyTimer: NodeJS.Timeout | undefined;
+    /**
+     * Every key a person pressed, for what reads keys itself (menus, approvals, full-screen views). The
+     * terminal's answers come in as input too: they are taken out, or a menu would read them as choices.
+     */
+    readonly source = new EventEmitter();
+    /** The terminal answered a question, such as its background colour. */
+    answered: (reply: string) => void = () => undefined;
     /**
      * A menu, an approval or a full-screen view is open: it reads the keys itself. Checked when the key
      * arrives, so the Enter that closes a menu is not taken as an Enter in the box after it.
@@ -92,7 +104,11 @@ export class KeyRouter {
 
     private readonly dispatch: Listener = (text, rawKey) => {
         const key = rawKey ?? {};
-        if (this.blocked()) { this.pasting = false; this.heldReturn = undefined; return; }
+        if (this.readReply(key)) { return; }
+        // Asked before the key is passed on: the one that closes a menu is still the menu's.
+        const blocked = this.blocked();
+        this.source.emit('keypress', text, key);
+        if (blocked) { this.pasting = false; this.heldReturn = undefined; return; }
         if (key.name === 'paste-start') { this.pasting = true; this.lastWasReturn = false; this.pasteStart = this.target.cursor; return; }
         if (key.name === 'paste-end') {
             const wasPasting = this.pasting;
@@ -125,6 +141,25 @@ export class KeyRouter {
         }
         this.route(text, key);
     };
+
+    /** An answer of the terminal, in pieces: true when this key was one of them. */
+    private readReply(key: Key): boolean {
+        const sequence = key.sequence ?? '';
+        if (this.reply === undefined) {
+            if (sequence !== '\x1b]') { return false; }
+            this.reply = '';
+            // Alt+] sends the same start, with nothing after it.
+            this.replyTimer = setTimeout(() => { this.reply = undefined; }, 60);
+            return true;
+        }
+        const ended = sequence === '\x07' || sequence === '\x1b\\';
+        if (!ended && this.reply.length < 200) { this.reply += sequence; return true; }
+        const reply = this.reply;
+        this.reply = undefined;
+        clearTimeout(this.replyTimer);
+        if (ended) { this.answered(reply); }
+        return true;
+    }
 
     /** Pasted (or burst) input: line breaks and tabs become text; everything else is typed as usual. */
     private typed(text: string | undefined, key: Key): void {

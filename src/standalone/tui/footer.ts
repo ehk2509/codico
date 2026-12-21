@@ -105,13 +105,13 @@ export class Footer {
     private held: string[] | undefined;
     private prompt = '❯ ';
     private cursorAt = { row: 1, column: 1 };
-    /** What the status line says on the left (mode, keys) and on the right (model, context…). */
-    status: () => string = () => '';
+    /** What the status line says on the left (mode, keys; `brief`: when room is short) and on the right (model, context…). */
+    status: (brief: boolean) => string = () => '';
     statusRight: (room: number) => string = () => '';
     /** Rows shown under the input box instead of the status line (at most `rows`): suggestions, shortcuts. */
     panel: (rows: number) => string[] = () => [];
-    /** Gray text shown in the empty box. */
-    placeholder: () => string = () => '';
+    /** Gray text shown in the empty box, for this many columns. */
+    placeholder: (room: number) => string = () => '';
     /** Rows above the activity line: the agent's task list while it works. */
     todo: () => string[] = () => [];
     /** Rows above those (at most `rows`): the end of what a running command prints. */
@@ -200,6 +200,9 @@ export class Footer {
         if (!this.attached) { this.log.append(text); }
     }
 
+    /** Start what comes next after an empty line, unless there is one already. */
+    gap(): void { if (!this.log.endsBlank) { this.above('\n'); } }
+
     /** Forget what was printed: other programs have written to the screen since (the shell, after Ctrl+Z). */
     forget(): void { this.log.clear(); }
 
@@ -247,7 +250,7 @@ export class Footer {
         const total = this.rows;
         const { line, cursor } = this.input();
         const maxInput = Math.max(1, Math.min(10, Math.floor((total - FIXED_ROWS) / 3)));
-        const layout = layoutInput(line, cursor, this.prompt, width, maxInput, p, this.placeholder());
+        const layout = layoutInput(line, cursor, this.prompt, width, maxInput, p, this.placeholder(width - displayWidth(this.prompt)));
         const maxPanel = Math.max(1, Math.min(10, Math.floor(total / 3)));
         const panel = this.panel(maxPanel).slice(0, maxPanel).map(row => truncate(row, width));
         const rule = p.gray('─'.repeat(width));
@@ -271,7 +274,10 @@ export class Footer {
 
     /** Left status, then the right one aligned to the edge when both fit. */
     private statusLine(width: number): string {
-        const left = this.status();
+        // The model and the context matter more than the longer form of the hints.
+        const all = displayWidth(this.statusRight(Infinity));
+        const full = this.status(false);
+        const left = displayWidth(full) + 2 + all <= width ? full : this.status(true);
         const right = this.statusRight(Math.max(0, width - displayWidth(left) - 2));
         const gap = width - displayWidth(left) - displayWidth(right);
         if (right && gap >= 2) { return left + ' '.repeat(gap) + right; }

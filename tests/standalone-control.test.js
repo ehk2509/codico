@@ -269,7 +269,7 @@ test('a one-off completion uses no tools and leaves the conversation alone', asy
 
 test('pickers can filter as you type', async () => {
   const choices = [{ value: 1, label: 'Add a login page', hint: '2 days ago' }, { value: 2, label: 'Fix the build', hint: 'yesterday' }, { value: 3, label: 'Login tests', hint: 'today' }];
-  assert.deepEqual(m.filterChoices(choices, 'login').map(c => c.value), [1, 3]);
+  assert.deepEqual(m.filterChoices(choices, 'login').map(c => c.value), [3, 1], 'a label that starts with it comes first');
   assert.deepEqual(m.filterChoices(choices, 'login TODAY').map(c => c.value), [3], 'every word, in label or hint');
   assert.deepEqual(m.filterChoices(choices, '').map(c => c.value), [1, 2, 3]);
   const input = new EventEmitter();

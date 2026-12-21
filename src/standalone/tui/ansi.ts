@@ -1,4 +1,5 @@
 /** Minimal, dependency-free terminal styling. Honors NO_COLOR, FORCE_COLOR and non-TTY output. */
+import { ThemeColor, currentTheme, nearest256, rgb, themeColor } from './theme';
 
 export interface ColorSupport { enabled: boolean }
 
@@ -17,23 +18,56 @@ const CODES = {
 } as const;
 
 export type StyleName = keyof typeof CODES;
-export type Paint = { [K in StyleName]: (text: string) => string } & { enabled: boolean; accent: (text: string) => string };
+export type Paint = { [K in StyleName]: (text: string) => string } & {
+    enabled: boolean;
+    accent: (text: string) => string;
+    /** Text in the theme's own colours from left to right (the name on the welcome screen). */
+    gradient: (text: string) => string;
+};
 
+/** How many colours this terminal shows. Windows Terminal and VS Code show all without setting COLORTERM. */
+function colorDepth(env: NodeJS.ProcessEnv = process.env): 'full' | '256' | '16' {
+    if (/truecolor|24bit/i.test(env.COLORTERM ?? '') || env.WT_SESSION || env.ConEmuANSI ||
+        ['vscode', 'iTerm.app', 'WezTerm', 'ghostty'].includes(env.TERM_PROGRAM ?? '')) { return 'full'; }
+    return /256/.test(env.TERM ?? '') ? '256' : '16';
+}
+
+const THEMED: Partial<Record<StyleName, ThemeColor>> = { red: 'red', green: 'green', yellow: 'yellow', cyan: 'cyan', magenta: 'magenta', gray: 'gray' };
+
+/** Styling functions; the colours follow the theme in use when they are called, so a new theme applies at once. */
 export function painter(enabled: boolean): Paint {
     const paint = { enabled } as Paint;
+    const depth = colorDepth();
+    const foreground = (hex: string): string => {
+        const [r, g, b] = rgb(hex);
+        return depth === 'full' ? `38;2;${r};${g};${b}` : `38;5;${nearest256(hex)}`;
+    };
+    const themed = (color: ThemeColor, own: readonly [number, number]) => (text: string): string => {
+        const theme = currentTheme();
+        // Without colours, what is secondary is dim and what stands out is bold.
+        if (theme.plain) { return color === 'gray' ? `\x1b[2m${text}\x1b[22m` : color === 'accent' ? `\x1b[1m${text}\x1b[22m` : text; }
+        const hex = depth === '16' ? undefined : themeColor(color);
+        return `\x1b[${hex ? foreground(hex) : own[0]}m${text}\x1b[39m`;
+    };
     for (const [name, [open, close]] of Object.entries(CODES) as [StyleName, readonly [number, number]][]) {
-        paint[name] = enabled ? (text: string) => `\x1b[${open}m${text}\x1b[${close}m` : (text: string) => text;
+        const color = THEMED[name];
+        paint[name] = !enabled ? (text: string) => text : color ? themed(color, [open, close])
+            : (text: string) => `\x1b[${open}m${text}\x1b[${close}m`;
     }
-    // Codico's accent: a soft blue that reads on dark and light terminals and stays distinct from the
-    // cyan used for code. Windows Terminal and VS Code support truecolor without setting COLORTERM.
-    const env = process.env;
-    const truecolor = enabled && (/truecolor|24bit/i.test(env.COLORTERM ?? '') || !!env.WT_SESSION ||
-        env.TERM_PROGRAM === 'vscode' || env.TERM_PROGRAM === 'iTerm.app' || env.TERM_PROGRAM === 'WezTerm' || !!env.ConEmuANSI);
-    const color256 = enabled && /256/.test(env.TERM ?? '');
-    paint.accent = !enabled ? (t: string) => t
-        : truecolor ? (t: string) => `\x1b[38;2;110;168;254m${t}\x1b[39m`
-        : color256 ? (t: string) => `\x1b[38;5;75m${t}\x1b[39m`
-        : paint.brightBlue;
+    paint.accent = enabled ? themed('accent', CODES.brightBlue) : (text: string) => text;
+    paint.gradient = (text: string): string => {
+        const stops = currentTheme().name;
+        if (!enabled || depth === '16' || !stops) { return enabled ? paint.bold(paint.accent(text)) : text; }
+        const colors = stops.map(rgb);
+        const chars = [...text];
+        return chars.map((char, i) => {
+            if (char === ' ') { return char; }
+            const at = chars.length > 1 ? i / (chars.length - 1) * 2 : 0;
+            const from = Math.min(1, Math.floor(at));
+            const mixed = [0, 1, 2].map(c => Math.round(colors[from][c] + (colors[from + 1][c] - colors[from][c]) * (at - from)));
+            return `\x1b[${foreground('#' + mixed.map(v => v.toString(16).padStart(2, '0')).join(''))}m${char}`;
+        }).join('') + '\x1b[39m';
+    };
     return paint;
 }
 
@@ -70,6 +104,77 @@ export function cutColumns(text: string, width: number): string[] {
     }
     parts.push(current);
     return parts;
+}
+
+/** One piece of styled text: a colour or link sequence, or a character. */
+// eslint-disable-next-line no-control-regex
+const PIECE = /\x1b\[[0-9;]*m|\x1b\]8;[^\x07]*\x07|[\s\S]/gu;
+
+/**
+ * Cut styled text into rows of at most `width` columns, at spaces where it can. Rows after the first start
+ * with `indent`. A colour or link that goes on over a cut is closed on the row and opened again on the next.
+ * `exact`: cut anywhere and keep every space (code).
+ */
+export function wrapStyled(text: string, width: number, indent = '', exact = false): string[] {
+    if (displayWidth(text) <= width) { return [text]; }
+    const pieces = text.match(PIECE) ?? [];
+    const rows: string[] = [];
+    const lead = displayWidth(indent) < width / 2 ? indent : '';
+    let row: { text: string; width: number }[] = [];
+    let used = 0;
+    let open: string[] = [];
+    let link = '';
+    /** The state of colours and links after some pieces. */
+    const track = (piece: string): void => {
+        if (piece.startsWith('\x1b]8')) { link = piece === '\x1b]8;;\x07' ? '' : piece; return; }
+        const code = piece.slice(2, -1);
+        if (code === '' || code === '0') { open = []; return; }
+        const kind = /^(?:3[0-9]|9[0-7])/.test(code) ? 'color' : /^2[2-9]$|^[1-9]$/.test(code) ? 'style' : 'back';
+        if (code === '39') { open = open.filter(item => !/^\x1b\[(?:3[0-8]|9[0-7])/.test(item)); return; }
+        if (/^2[2-9]$/.test(code)) {
+            const ends: Record<string, string[]> = { 22: ['1', '2'], 23: ['3'], 24: ['4'], 27: ['7'] };
+            open = open.filter(item => !(ends[code] ?? []).includes(item.slice(2, -1)));
+            return;
+        }
+        if (kind === 'color') { open = open.filter(item => !/^\x1b\[(?:3[0-8]|9[0-7])/.test(item)); }
+        open.push(piece);
+    };
+    const flush = (items: { text: string; width: number }[]): void => {
+        const start = (rows.length ? lead : '') + link + open.join('');
+        for (const item of items) { if (!item.width && item.text.startsWith('\x1b')) { track(item.text); } }
+        rows.push(start + items.map(item => item.text).join('') + (open.length ? '\x1b[0m' : '') + (link ? '\x1b]8;;\x07' : ''));
+    };
+    for (const piece of pieces) {
+        const columns = piece.startsWith('\x1b') ? 0 : charWidth(piece);
+        const room = rows.length ? width - displayWidth(lead) : width;
+        if (used + columns > room && row.length) {
+            // Back to the last space, unless the word alone is longer than the row or the cut falls on a space.
+            let cut = row.length;
+            if (piece !== ' ' && !exact) { for (let i = row.length - 1; i > 0; i--) { if (row[i].text === ' ') { cut = i + 1; break; } } }
+            const before = row.slice(0, cut);
+            const textBefore = before.map(item => item.text).join('');
+            if (cut < row.length && !stripAnsi(textBefore).trim()) { cut = row.length; }
+            const rest = row.slice(cut);
+            const kept = row.slice(0, cut);
+            while (!exact && kept.length && kept[kept.length - 1].text === ' ') { kept.pop(); }
+            flush(kept);
+            row = rest;
+            used = rest.reduce((sum, item) => sum + item.width, 0);
+            if (piece === ' ' && !row.length && !exact) { continue; }
+        }
+        row.push({ text: piece, width: columns });
+        used += columns;
+    }
+    if (row.some(item => item.width)) { flush(row); }
+    return rows;
+}
+
+/** A notice of one or more lines, wrapped at words, each continued under its own first word. */
+export function wrapNotice(text: string, width: number): string {
+    return text.split('\n').map(line => {
+        const lead = /^ */.exec(stripAnsi(line))![0];
+        return wrapStyled(line, width, lead).join('\n');
+    }).join('\n');
 }
 
 /** Items on as few lines as fit the width, never cut inside an item (key hints, counts). */

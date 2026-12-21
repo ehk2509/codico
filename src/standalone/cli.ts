@@ -22,11 +22,11 @@ import { StdioMcp, loadMcpConfig } from './mcp';
 import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
-import { CONFIG_KEYS, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
-import { IMAGE_REFUSED, friendlyError, isModel, modelChoices, modelProblem } from './models';
+import { CONFIG_KEYS, UserConfig, configFile, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
+import { IMAGE_REFUSED, arrangeModels, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
-import { select, selectMany, SelectOptions } from './tui/select';
+import { Choice, select, selectMany, SelectOptions } from './tui/select';
 import { Footer } from './tui/footer';
 import { CommandContext } from './commands/context';
 import { historyCommand } from './commands/history';
@@ -41,16 +41,21 @@ import { Checkpoints } from './checkpoints';
 import { CliHooks } from './hooks';
 import { KeyRouter, EditableLine, moveVertical } from './tui/keys';
 import { suggest, applySuggestion, mentionText, suggestionRows, Suggestions, SuggestionSources } from './tui/suggest';
-import { ViewLine, view } from './tui/viewer';
+import { PagerContent, PagerOptions, page, plainText, styledText } from './tui/pager';
+import { Block, Conversation, codeBlocks, conversationView } from './tui/conversation';
+import { DiffFile, diffFile, diffView, parseUnified } from './tui/diffView';
+import { ACTIONS, Action, Keymap, keyName, keyProblem } from './tui/keymap';
+import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAccent, setTheme, themeById } from './tui/theme';
+import { keyColumns, welcome, welcomeName } from './tui/welcome';
 import { readSecret } from './tui/secret';
 import { Question, lastQuestion, questionsAsText } from '../clarify';
 import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
-import { clipboardImage } from './clipboard';
+import { clipboardImage, copyText } from './clipboard';
 import { isUserRequest, userRequestText } from '../historyCompaction';
 import { MAX_STEER_CHARS } from '../steering';
 import { cliVersion, formatDoctor, runDoctor } from './doctor';
-import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, flowItems, terminalWidth, truncate, hyperlink } from './tui/ansi';
-import { TranscriptRenderer, formatTokens, todoSummary } from './tui/renderer';
+import { detectColor, painter, Paint, sanitize, SYMBOLS, displayWidth, flowItems, terminalWidth, truncate, hyperlink, wrapNotice, wrapStyled } from './tui/ansi';
+import { TranscriptRenderer, formatTokens, summarizeResult, todoSummary, toolLabel } from './tui/renderer';
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, MutableOutput, FileIndex, appendHistory, attachMentions, droppedPaths, loadHistory, workspacePath } from './tui/input';
 
 export const HELP = [
@@ -126,7 +131,8 @@ export const HELP = [
 'Chat commands:',
 '  /help /status /model [id|plan <id>] /effort [low|medium|high] /mode [ask|plan|agent|auto]',
 '  /cost /compact /init',
-'  /diff [last|git|--editor] /undo /redo /rewind /permissions /rules /newrule',
+'  /diff [last|git|--editor|--print] /undo /redo /rewind /permissions /rules /newrule',
+'  /find [words] /copy [code] /palette /theme [name] /settings /keys',
 '  /sessions /resume [id|last] /new /clear /skills /mcp /verbose',
 '  /plan <task> /plan run [file] /review <task> /exit',
 '',
@@ -324,6 +330,12 @@ const MODE_LABEL:Record<ChatMode,string>={
     auto:'Auto — agent that edits and runs commands without asking',
     edits:'Agent (files only) — edits files, asks first; no commands',
 };
+/** The modes as a list offers them: a name, and what it means. */
+const MODE_NAME:Record<ChatMode,string>={ask:'Ask',plan:'Plan',agent:'Agent',auto:'Auto',edits:'Agent, files only'};
+const MODE_MEANS:Record<ChatMode,string>={
+    ask:'answers, changes nothing',plan:'writes a plan for you to approve',agent:'asks before each change and command',
+    auto:'works without asking',edits:'asks before each change, runs no commands',
+};
 const MODE_TAG:Record<ChatMode,string>={ask:'ask',plan:'plan',agent:'agent',auto:'auto',edits:'agent:files'};
 const MODE_ORDER:ChatMode[]=['ask','plan','agent','auto'];
 const MODE_PERMISSION:Record<ChatMode,CliPermission>={ask:'read',plan:'read',agent:'all',auto:'all',edits:'edits'};
@@ -346,7 +358,9 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/mode',description:'Switch mode: Ask, Plan, Agent or Auto'},
     {name:'/plan',description:'Plan a task (read-only), then approve it to carry it out',arg:'What should be planned?'},
     {name:'/review',description:'Review code for bugs and risks',arg:'What should be reviewed?'},
-    {name:'/diff',description:'Review what changed in this session (last: the last request, git: uncommitted)'},
+    {name:'/diff',description:'See what changed, file by file (last: the last request, git: uncommitted)'},
+    {name:'/find',description:'Search the conversation, and move through it'},
+    {name:'/copy',description:'Copy the latest answer (code: only its code)'},
     {name:'/init',description:'Write an AGENTS.md that explains this project to agents'},
     {name:'/new',description:'Start a new conversation'},
     {name:'/resume',description:'Go back to an earlier conversation'},
@@ -361,6 +375,10 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/cost',description:'Show tokens used in this session'},
     {name:'/skills',description:'List this project\'s agents and skills'},
     {name:'/mcp',description:'MCP servers: status, tools, log, restart, sign in, on or off'},
+    {name:'/theme',description:'Choose the colours'},
+    {name:'/settings',description:'See and change Codico\'s settings'},
+    {name:'/keys',description:'Choose the keys for the shortcuts'},
+    {name:'/palette',description:'Find any command, setting, shortcut or conversation'},
     {name:'/verbose',description:'Print tool output in full as it comes, or shortened'},
     {name:'/help',description:'Show help'},
     {name:'/exit',description:'Quit Codico'},
@@ -422,44 +440,40 @@ Request: ${request}
 Conversation (most recent last):
 ${conversation||'(none yet)'}`;
 
-function chatHelp(p:Paint):string{
+function chatHelp(p:Paint,keymap:Keymap):string{
     const width=Math.max(...COMMAND_INFO.map(c=>c.name.length))+2;
+    const row=(key:string,what:string):string=>`  ${p.accent(key.padEnd(14))}${what}`;
+    const own=(id:Action):string=>keymap.keys(id).join(', ')||'(no key: /keys)';
     return [
-        '',
-        p.bold('Just type what you want done, in plain words:'),
+        p.bold('Just say what you want done, in plain words:'),
         p.gray('  "add tests for utils.ts"   "why does the build fail?"   "explain src/app.ts"'),
         '',
         p.bold('Typing'),
-        `  ${p.accent('/'.padEnd(12))}commands, suggested as you type (↑↓ choose, tab or enter take one)`,
-        `  ${p.accent('@file'.padEnd(12))}attach a file, suggested as you type`,
-        `  ${p.accent('!command'.padEnd(12))}run a command yourself; Codico sees the output`,
-        `  ${p.accent('ctrl+v'.padEnd(12))}attach the image on the clipboard (alt+v if the terminal keeps ctrl+v); dropping an image file works too`,
-        `  ${p.accent('ctrl+r'.padEnd(12))}search what you typed before`,
-        `  ${p.accent('ctrl+j'.padEnd(12))}new line in the message (also \\ then enter); pasted text stays one message`,
-        `  ${p.accent('?'.padEnd(12))}shortcuts, in the empty box`,
-        `  ${p.accent('esc esc'.padEnd(12))}go back to before an earlier request (/rewind), in the empty box`,
+        row('/','commands, suggested as you type (↑↓ choose, tab or enter take one)'),
+        row('@file','attach a file, a folder or an image, suggested as you type; one dropped on the terminal is attached too'),
+        row('!command','run a command yourself; Codico sees the output'),
+        row('↑ ↓','what you typed before, or the lines of a long message'),
+        row('esc esc','go back to before an earlier request (/rewind), in the empty box'),
+        '',
+        p.bold('Shortcuts')+p.gray('  (/keys changes them)'),
+        ...ACTIONS.filter(action=>action.id!=='shell'||process.platform!=='win32').map(action=>`  ${p.accent(own(action.id).padEnd(20))}${action.what}`),
         '',
         p.bold('While Codico works'),
-        `  ${p.accent('enter'.padEnd(12))}send a message: Codico reads it at its next step`,
-        `  ${p.accent('esc'.padEnd(12))}stop it (ctrl+c too, once the box is empty)`,
-        `  ${p.accent('ctrl+o'.padEnd(12))}see the output of commands, files read and diffs in full`,
-        `  ${p.accent('ctrl+t'.padEnd(12))}Codico's task list: one line or in full`,
+        row('enter','send a message: Codico reads it at its next step'),
+        row('esc','stop it (ctrl+c too, once the box is empty)'),
         '',
         p.bold('Approving a change or a command'),
-        `  ${p.accent('enter'.padEnd(12))}approve · ${p.accent('esc')} deny · ${p.accent('tab')} deny and say why · ${p.accent('e')} edit it first`,
-        `  ${p.accent('v'.padEnd(12))}see all of a long change · ${p.accent('a')} always allow it, or that kind of action`,
+        row('enter','approve'),row('esc','deny'),row('tab','deny and say why'),row('e','edit it first'),
+        row('v','see all of it, with line numbers'),row('a','always allow it, or that kind of action'),
         '',
-        p.bold('Anywhere'),
-        `  ${p.accent('shift+tab'.padEnd(12))}switch mode: Ask → Plan → Agent → Auto`,
-        `  ${p.accent('ctrl+l'.padEnd(12))}clear the screen`,
-        ...(process.platform==='win32'?[]:[`  ${p.accent('ctrl+z'.padEnd(12))}back to the shell for a moment (fg returns)`]),
-        `  ${p.accent('ctrl+d'.padEnd(12))}quit (or ctrl+c twice in the empty box)`,
+        p.bold('In a full-screen view'),
+        row('↑↓ pgup pgdn','scroll'),row('← →','the previous or next message, or change'),row('tab','the next step, or file'),
+        row('enter','open or fold it'),row('/','search, then n and N for the next and the one before'),row('esc','close'),
         '',
         p.bold('Commands'),
         ...COMMAND_INFO.map(c=>`  ${p.accent(c.name.padEnd(width))}${c.description}`),
         '',
         p.gray('  Command-line options: codico --help · check your setup: codico doctor'),
-        '',
     ].join('\n');
 }
 
@@ -534,21 +548,6 @@ function tildify(dir:string):string{
     return dir.toLowerCase().startsWith(home.toLowerCase())?'~'+dir.slice(home.length):dir;
 }
 
-function banner(p:Paint, version:string, model:string, permissions:ChatMode, cwd:string, session?:string, resumed=false):string{
-    const rows:[string,string][]=[
-        ['model',model.replace(/^ollama\//,'')+p.gray(model.startsWith('ollama/')?'  (on this computer)':'')],
-        ['mode',permissions==='auto'?p.yellow(MODE_LABEL.auto):MODE_LABEL[permissions]],
-        ['folder',tildify(cwd)],
-    ];
-    if(resumed&&session){rows.push(['session','continuing '+session.slice(0,8)]);}
-    const title=`${p.accent('✻')} ${p.bold('Codico')} ${p.gray('v'+version)}`;
-    const body=rows.map(([k,v])=>`  ${p.gray(k.padEnd(8))}${v}`);
-    const width=Math.min(terminalWidth(stdout)-2,Math.max(displayWidth(title),...body.map(displayWidth))+3);
-    const line=(text:string)=>p.gray('│ ')+truncate(text,width-3)+' '.repeat(Math.max(0,width-3-displayWidth(truncate(text,width-3))))+p.gray('│');
-    return [p.gray('╭'+'─'.repeat(width-2)+'╮'),line(title),line(''),...body.map(line),p.gray('╰'+'─'.repeat(width-2)+'╯'),
-        `  Type what you want done. ${p.accent('/')} ${p.gray('commands ·')} ${p.accent('@')} ${p.gray('files ·')} ${p.accent('shift+tab')} ${p.gray('mode ·')} ${p.accent('?')} ${p.gray('shortcuts')}`,''].join('\n')+'\n';
-}
-
 function configCommand(opts:CliOptions,p:Paint):number{
     const [action='list',key,...rest]=opts.args;
     const file=configFile();
@@ -559,7 +558,7 @@ function configCommand(opts:CliOptions,p:Paint):number{
             stdout.write(p.gray(file)+'\n');
             for(const [k,description] of Object.entries(CONFIG_KEYS)){
                 const v=(config as Record<string,unknown>)[k];
-                stdout.write(`  ${p.bold(k.padEnd(10))} ${v===undefined?p.gray('(unset)'):p.cyan(String(v))}  ${p.gray(description)}\n`);
+                stdout.write(`  ${p.bold(k.padEnd(14))} ${v===undefined?p.gray('(unset)'):p.cyan(String(v))}  ${p.gray(description)}\n`);
             }
             return 0;
         }
@@ -646,6 +645,10 @@ export async function main(argv:string[]):Promise<number> {
     if(!opts.effortExplicit&&config.effort){opts.effort=config.effort;}
     opts.commandTimeoutSeconds??=config.commandTimeout;
     if(!opts.verbose&&config.verbose){opts.verbose=true;}
+    let background=backgroundFromEnv(process.env.COLORFGBG);
+    /** The theme chosen, or the light or dark one that suits the terminal's background. */
+    const applyTheme=(id:string|undefined):void=>{setTheme(themeById(id)??themeById(background==='light'?'light':'codico')!);setAccent(config.accent);};
+    applyTheme(config.theme);
 
     if((SUBCOMMANDS as readonly string[]).includes(opts.mode)){
         const ctx:CommandContext={cwd:opts.cwd,json:opts.json,p,out:stdout,err:stderr,ollamaUrl:opts.ollamaUrl,interactive:!!stdin.isTTY&&!!stdout.isTTY};
@@ -699,6 +702,10 @@ export async function main(argv:string[]):Promise<number> {
     }
 
     const interactive=opts.mode==='chat';
+    // Notices of the chat wrap at words, under their own first word; what a script reads is printed as it is.
+    const fitted=(text:string):string=>interactive&&stdout.isTTY?wrapNotice(text,Math.max(20,(stdout.columns||80)-1)):text;
+    const say=(text:string):void=>{stdout.write(fitted(text)+'\n');};
+    const warn=(text:string):void=>{stderr.write(fitted(text)+'\n');};
     const rich=!opts.json&&(interactive||!!stdout.isTTY);
     const output=new MutableOutput(stdout);
     const toolNames=new Set(getNativeToolDefinitions().map(t=>t.name));
@@ -717,13 +724,23 @@ export async function main(argv:string[]):Promise<number> {
     const keys=interactive&&stdin.isTTY?new KeyRouter(stdin,editable,()=>footer.render()):undefined;
     // A menu, an approval card and the full-screen view read the keys themselves: none of them reach the box.
     if(keys){keys.blocked=()=>modal||approving||!!viewing;}
+    // A picker is open: it reads keys itself (Esc / Ctrl+C cancel it).
+    let modal=false;
+    let approving=false;
+    /** A full-screen view is open: what is printed meanwhile waits until it closes. */
+    let viewing:AbortController|undefined;
+    /** What menus, approvals and views read: the keys a person pressed, without the terminal's own answers. */
+    const keySource=keys?.source??stdin;
+    const keymap=new Keymap(path.join(codicoHome(),'keys.json'));
     const renderer=new TranscriptRenderer(stdout,stderr,pe,toolNames,opts.verbose);
     // File paths in the transcript open the file when clicked (codico config set links vscode|file|off).
     const legacyConsole=process.platform==='win32'&&!process.env.WT_SESSION&&!process.env.TERM_PROGRAM;
-    if(interactive&&stdout.isTTY&&pe.enabled&&!legacyConsole&&config.links!=='off'){
+    const setLinks=():void=>{
+        if(!interactive||!stdout.isTTY||!pe.enabled||legacyConsole||config.links==='off'){renderer.link=undefined;return;}
         const kind=config.links??(process.env.TERM_PROGRAM==='vscode'||onPath('code')?'vscode':'file');
         renderer.link=file=>fileLink(opts.cwd,file,kind);
-    }
+    };
+    setLinks();
     /** Kinds of action approved without asking: saved for the folder (/permissions), or "a" on an approval. */
     const approvals=new Set<ApprovalKind>((workspaceSettings(opts.cwd).approvals??[]).filter(isApprovalKind));
     /** Commands that run without asking in this folder ("always allow" on an approval, /permissions). */
@@ -742,7 +759,6 @@ export async function main(argv:string[]):Promise<number> {
     const clearLine=():void=>{terminal.write('',{ctrl:true,name:'e'});terminal.write('',{ctrl:true,name:'u'});};
 
     // The input box pinned to the bottom (as in Claude Code): always there, idle or while Codico works.
-    let approving=false;
     const footer=new Footer(stdout,stderr,p,()=>historySearch?{line:historySearch.query,cursor:historySearch.query.length}:{line:terminal.line,cursor:terminal.cursor});
     /** Ctrl+R: what was typed before is searched. The box shows the search and the panel what matches; the draft waits. */
     let historySearch:{query:string;index:number;entries:string[]}|undefined;
@@ -754,14 +770,14 @@ export async function main(argv:string[]):Promise<number> {
         footer.control(`\x1b]9;4;${{off:0,busy:3,error:2,waiting:4}[state]};0\x07`);
     };
     /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
-    const notifyEnabled=!!config.notify;
+    const notifyEnabled=():boolean=>!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
     const releaseTerminal=():void=>{
         if(interactive&&stdout.isTTY){footer.control('\x1b[?2004l');terminalProgress('off');}
         footer.detach();
     };
     const notify=(title:string,body:string):void=>{
-        if(!interactive||!stdout.isTTY||!notifyEnabled){return;}
+        if(!interactive||!stdout.isTTY||!notifyEnabled()){return;}
         footer.control('\x07');
         showNotification(title,body,sequence=>footer.control(sequence));
     };
@@ -804,7 +820,7 @@ export async function main(argv:string[]):Promise<number> {
         footer.suspend();
         try{
             fs.writeFileSync(target,content);
-            stderr.write(pe.gray(`  Opening ${path.basename(file)} in ${editor.split(' ')[0]}: save and close it to use your version.`)+'\n');
+            warn(pe.gray(`  Opening ${path.basename(file)} in ${editor.split(' ')[0]}: save and close it to use your version.`));
             if(raw){stdin.setRawMode(false);}
             const ran=spawnSync(`${editor} "${target}"`,{stdio:'inherit',shell:true,windowsHide:false});
             if(ran.error||ran.status!==0){return {error:`The editor did not run (${editor}): ${ran.error?.message??'exit code '+ran.status}. Set EDITOR to the editor you use.`};}
@@ -817,13 +833,25 @@ export async function main(argv:string[]):Promise<number> {
         }
     };
 
-    /** A full-screen view is open (ctrl+o, or v on an approval): what is printed meanwhile waits until it closes. */
-    let viewing:AbortController|undefined;
     let viewClosed:Promise<void>=Promise.resolve();
-    const openView=(title:string,lines:ViewLine[],start=0):void=>{
+    /** Menus and approvals take turns: one that is needed while another is open waits until that one closes. */
+    let menus:Promise<unknown>=Promise.resolve();
+    let menusOpen=0;
+    const takeTurn=<T>(open:()=>Promise<T>):Promise<T>=>{
+        menusOpen++;
+        const turn=menus.then(open);
+        menus=turn.catch(()=>undefined).then(()=>{menusOpen--;});
+        return turn;
+    };
+    const openPager=(content:PagerContent,options:PagerOptions={}):void=>{
         const open=viewing=new AbortController();
         footer.suspend(true);
-        viewClosed=view(stdin,footer.screen,p,{title,lines,start,signal:open.signal}).finally(()=>{viewing=undefined;footer.resume();});
+        viewClosed=page(keySource,footer.screen,p,content,{...options,signal:open.signal}).finally(()=>{viewing=undefined;footer.resume();});
+    };
+    /** Put text on the clipboard, through the terminal where the system has no way of its own. */
+    const copy=async(text:string):Promise<void>=>{
+        const {sequence}=await copyText(text);
+        if(sequence){footer.control(sequence);}
     };
     /** A menu or an approval needs the screen: the full-screen view gives way. */
     const closeView=async():Promise<void>=>{viewing?.abort();await viewClosed;};
@@ -837,7 +865,12 @@ export async function main(argv:string[]):Promise<number> {
      * and `e` edits the change or command first.
      * What does not fit on the screen is counted, and `v` shows all of it.
      */
-    const card=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string}):Promise<CardAnswer>=>{
+    const card=(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string;view?:()=>void}):Promise<CardAnswer>=>{
+        // A key meant for the menu or view that gives way to the card must not answer it.
+        const surprise=menusOpen>0||!!viewing;
+        return takeTurn(()=>showCard(kind,description,category,review,surprise));
+    };
+    const showCard=async(kind:'write'|'command',description:string,category:ApprovalKind|undefined,review:{why:boolean;edit:boolean;always?:boolean;note?:string;view?:()=>void},surprise:boolean):Promise<CardAnswer>=>{
         // An approval takes the keyboard (the key router keeps its keys out of the box; a draft stays put).
         await closeView();
         approving=true;
@@ -867,22 +900,23 @@ export async function main(argv:string[]):Promise<number> {
             ...shown.map(line=>'    '+style(line)(cut(line)))];
         if(partial){lines.push('    '+e.yellow(hidden>0?`… ${hidden} more line${hidden===1?'':'s'} not shown`:'… cut to fit')+e.gray(' · v shows all of it'));}
         const keysLine=[`${e.green('enter')} approve`,`${e.red('esc')} deny`];
-        if(partial){keysLine.push(`${e.accent('v')} view it all`);}
+        if(partial||review.view){keysLine.push(`${e.accent('v')} ${partial?'view it all':'view it with line numbers'}`);}
         if(review.why){keysLine.push(`${e.accent('tab')} deny and say why`);}
         if(review.edit){keysLine.push(`${e.accent('e')} edit it first`);}
         if(review.always){keysLine.push(`${e.accent('a')} always allow…`);}
         else if(category){keysLine.push(`${e.accent('a')} allow all ${KIND_NAME[category]} this session`);}
         lines.push(flowItems(keysLine,'   ',columns-1,'  '));
         stderr.write(lines.join('\n')+'\n');
-        approvalHint=['enter approve','esc deny',...(partial?['v view all']:[]),...(review.why?['tab say why']:[]),...(review.edit?['e edit']:[]),...(category?['a always']:[])].join(' · ');
+        approvalHint=['enter approve','esc deny',...(partial||review.view?[partial?'v view all':'v view']:[]),...(review.why?['tab say why']:[]),...(review.edit?['e edit']:[]),...(category?['a always']:[])].join(' · ');
         footer.render();
         // Only keys pressed after the card is shown count, so text typed ahead during the turn can never answer it by accident.
+        const from=surprise?Date.now()+800:0;
         const wasMuted=output.muted;
         output.muted=true;
         const signal=running?.signal;
         const answer=await new Promise<CardAnswer>(resolve=>{
             const finish=(value:CardAnswer):void=>{
-                stdin.off('keypress',onKey);
+                keySource.off('keypress',onKey);
                 signal?.removeEventListener('abort',onAbort);
                 resolve(value);
             };
@@ -893,7 +927,8 @@ export async function main(argv:string[]):Promise<number> {
                 if(ch==='y'||name==='return'||name==='enter'){finish('y');}
                 else if(ch==='a'&&(review.always||category)){finish(review.always?'always':'a');}
                 else if(ch==='n'||name==='escape'){finish('n');}
-                else if(ch==='v'&&partial){openView(cut(head),[...(head.length>longest?[{text:head}]:[]),...rest.map(line=>({text:line,style:style(line)}))]);}
+                else if(ch==='v'&&review.view){review.view();}
+                else if(ch==='v'&&partial){openPager(plainText(`${p.accent('●')} ${p.bold(kind==='write'?'The whole change':'The whole command')}`,[{text:head,style:p.bold},...rest.map(line=>({text:line,style:style(line)}))]));}
                 else if(name==='tab'&&!shift&&review.why){finish('why');}
                 else if(ch==='e'&&review.edit){finish('edit');}
             };
@@ -901,7 +936,7 @@ export async function main(argv:string[]):Promise<number> {
             let burst:Pressed[]=[];
             let pasting=false;
             const onKey=(text:string|undefined,key:{name?:string;ctrl?:boolean;shift?:boolean}|undefined):void=>{
-                if(viewing){return;}
+                if(viewing||Date.now()<from){return;}
                 if(key?.name==='paste-start'||key?.name==='paste-end'){pasting=key.name==='paste-start';return;}
                 if(pasting){return;}
                 burst.push({text,name:key?.name,ctrl:key?.ctrl,shift:key?.shift});
@@ -915,7 +950,7 @@ export async function main(argv:string[]):Promise<number> {
             };
             const onAbort=():void=>{viewing?.abort();finish('n');};
             if(signal?.aborted){resolve('n');return;}
-            stdin.on('keypress',onKey);
+            keySource.on('keypress',onKey);
             signal?.addEventListener('abort',onAbort,{once:true});
         });
         approving=false;
@@ -926,8 +961,8 @@ export async function main(argv:string[]):Promise<number> {
         if(answer==='a'&&category){approvals.add(category);}
         // The card has just shown this change: its result line need not show the diff again.
         if((answer==='y'||answer==='a')&&kind==='write'&&rest.length){renderer.diffShown=true;}
-        if(answer==='y'||answer==='a'){stderr.write(e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${KIND_NAME[category!]} approved for this session (/permissions)`:''}`)+'\n');}
-        else if(answer==='n'){stderr.write(flowItems([e.yellow('  denied'),e.gray('to tell Codico what to do instead, type it in the box')],e.gray(' · '),columns-1)+'\n');}
+        if(answer==='y'||answer==='a'){warn(e.green(`  ${SYMBOLS.check} approved${answer==='a'?` · ${KIND_NAME[category!]} approved for this session (/permissions)`:''}`));}
+        else if(answer==='n'){warn(flowItems([e.yellow('  denied'),e.gray('to tell Codico what to do instead, type it in the box')],e.gray(' · '),columns-1));}
         // Saying why or editing still waits for the person: the spinner comes back once Codico works again.
         if(spinning&&running&&!running.signal.aborted&&!['why','edit','always'].includes(answer)){renderer.spinner.start('Running');}
         return answer;
@@ -955,7 +990,7 @@ export async function main(argv:string[]):Promise<number> {
         if(!chosen){return false;}
         if(chosen.kind){approvals.add(chosen.kind);}
         else{saveCommandRules(addRule(commandRules,chosen.rule!));}
-        stderr.write(flowItems([pe.green(`${SYMBOLS.check} approved`),pe.gray(chosen.kind?`${KIND_NAME[chosen.kind]} no longer ask in this session`:`${truncate(chosen.rule!.replace(/\s+/g,' '),60)} no longer asks in this folder`),pe.gray('/permissions changes it')],pe.gray(' · '),(stdout.columns||80)-1,'  ')+'\n');
+        warn(flowItems([pe.green(`${SYMBOLS.check} approved`),pe.gray(chosen.kind?`${KIND_NAME[chosen.kind]} no longer ask in this session`:`${truncate(chosen.rule!.replace(/\s+/g,' '),60)} no longer asks in this folder`),pe.gray('/permissions changes it')],pe.gray(' · '),(stdout.columns||80)-1,'  '));
         if(running&&!running.signal.aborted){renderer.spinner.start('Running');}
         return true;
     };
@@ -967,9 +1002,15 @@ export async function main(argv:string[]):Promise<number> {
         if(opts.yes||opts.auto||allowedBy(approvals,category)||(rule&&!readOutside)){return {approved:true};}
         if(!stdin.isTTY){return {approved:false};}
         const canEdit=request.command!==undefined||(request.proposed!==undefined&&!!request.filepath);
+        // A file change opens as the /diff view shows it: with line numbers, against the file as it is now.
+        const view=request.proposed===undefined||!request.filepath?undefined:():void=>{
+            let before:string|undefined;
+            try{before=fs.readFileSync(agent!.workspace.resolve(request.filepath!),'utf8');}catch{/* a new file */}
+            openPager(diffView([diffFile(request.filepath!,before,request.proposed)],{paint:p,title:'The proposed change'}));
+        };
         const note=rule?'Always allowed here, but asked: this request has read web or MCP content.':undefined;
         for(;;){
-            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note});
+            const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note,view});
             if(answer==='always'){
                 if(await alwaysAllow(request.command!,category!)){return {approved:true};}
                 continue;
@@ -978,56 +1019,48 @@ export async function main(argv:string[]):Promise<number> {
             if(answer==='n'){return {approved:false};}
             if(answer==='why'){
                 const reason=await readLine(pe.yellow('why? '),'tell Codico what to do instead · enter sends · esc denies without a reason');
-                stderr.write(pe.yellow('  denied')+(reason?.trim()?pe.gray(` · Codico reads: ${truncate(reason.replace(/\s+/g,' ').trim(),80)}`):'')+'\n');
+                warn(pe.yellow('  denied')+(reason?.trim()?pe.gray(` · Codico reads: ${truncate(reason.replace(/\s+/g,' ').trim(),80)}`):''));
                 return {approved:false,reason:reason?.trim()||undefined};
             }
             if(request.command!==undefined){
                 const edited=await readLine(pe.yellow('run: '),'edit the command · enter runs it · esc goes back to the approval',request.command);
                 if(edited===undefined){continue;}
-                if(!edited.trim()){stderr.write(pe.yellow('  denied')+pe.gray(' · the command was emptied')+'\n');return {approved:false};}
-                stderr.write(pe.green(`  ${SYMBOLS.check} approved`)+pe.gray(edited.trim()===request.command.trim()?'':` · runs your version: ${truncate(edited.trim(),80)}`)+'\n');
+                if(!edited.trim()){warn(pe.yellow('  denied')+pe.gray(' · the command was emptied'));return {approved:false};}
+                warn(pe.green(`  ${SYMBOLS.check} approved`)+pe.gray(edited.trim()===request.command.trim()?'':` · runs your version: ${truncate(edited.trim(),80)}`));
                 return {approved:true,content:edited.trim()};
             }
             const edited=editInEditor(request.filepath!,request.proposed!);
-            if(edited.error){stderr.write(pe.red(`  ${edited.error}`)+'\n');continue;}
-            if(edited.content===undefined||edited.content===request.proposed){stderr.write(pe.gray('  No change was saved in the editor: approve or deny the proposal as it is.')+'\n');continue;}
-            stderr.write(pe.green(`  ${SYMBOLS.check} approved with your changes`)+'\n');
+            if(edited.error){warn(pe.red(`  ${edited.error}`));continue;}
+            if(edited.content===undefined||edited.content===request.proposed){warn(pe.gray('  No change was saved in the editor: approve or deny the proposal as it is.'));continue;}
+            warn(pe.green(`  ${SYMBOLS.check} approved with your changes`));
             return {approved:true,content:edited.content};
         }
     };
 
-    // A picker is open: it reads keys itself (Esc / Ctrl+C cancel it).
-    let modal=false;
-    const pick=async<T>(options:SelectOptions<T>):Promise<T|undefined>=>{
+    /** Something that reads the keys itself has the screen until it is done. What is printed meanwhile comes after it. */
+    const takeScreen=<T>(open:()=>Promise<T>):Promise<T>=>takeTurn(async()=>{
         await closeView();
         modal=true;
         const wasMuted=output.muted;
         output.muted=true;
-        // The menu redraws itself with cursor movement, so the pinned input box steps aside.
-        footer.suspend();
-        try{return await select(stdin,stdout,p,{...options,onClose:line=>footer.remember(line)});}
+        // It draws with cursor movement of its own, so the pinned input box steps aside.
+        footer.suspend(true);
+        try{return await open();}
         // Without the key router (no TTY input) readline saw the same keys: clear its line.
         finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
-    };
+    });
+    const pick=<T>(options:SelectOptions<T>):Promise<T|undefined>=>takeScreen(()=>select(keySource,footer.screen,p,{...options,onClose:line=>footer.remember(line)}));
     /** The same menu for several answers. */
-    const pickMany=async<T>(options:SelectOptions<T>):Promise<T[]|undefined>=>{
-        await closeView();
-        modal=true;
-        const wasMuted=output.muted;
-        output.muted=true;
-        footer.suspend();
-        try{return await selectMany(stdin,stdout,p,{...options,onClose:line=>footer.remember(line)});}
-        finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
-    };
+    const pickMany=<T>(options:SelectOptions<T>):Promise<T[]|undefined>=>takeScreen(()=>selectMany(keySource,footer.screen,p,{...options,onClose:line=>footer.remember(line)}));
+    /** The next key pressed, by its name ('' when it has none); esc gives undefined. */
+    const pressedKey=(label:string):Promise<string|undefined>=>takeScreen(async()=>{
+        footer.screen.write(truncate(label,(stdout.columns||80)-1));
+        const name=await new Promise<string>(resolve=>{keySource.once('keypress',(_text:string|undefined,key:Parameters<typeof keyName>[0]|undefined)=>resolve(keyName(key??{})??''));});
+        footer.screen.write('\r\x1b[2K');
+        return name==='escape'?undefined:name;
+    });
     /** An API key typed or pasted, drawn as dots; esc gives undefined. */
-    const secret=async(label:string):Promise<string|undefined>=>{
-        modal=true;
-        const wasMuted=output.muted;
-        output.muted=true;
-        footer.suspend();
-        try{return await readSecret(stdin,stdout,p,label);}
-        finally{if(!keys){clearLine();}output.muted=wasMuted;modal=false;footer.resume();}
-    };
+    const secret=(label:string):Promise<string|undefined>=>takeScreen(()=>readSecret(keySource,footer.screen,p,label));
 
     terminal.on('SIGINT',()=>{
         if(modal){return;}
@@ -1043,7 +1076,7 @@ export async function main(argv:string[]):Promise<number> {
         if(terminal.line){clearLine();lastInterrupt=0;return;}
         if(now-lastInterrupt<1500){idlePrompt?.abort();return;}
         lastInterrupt=now;
-        stdout.write('\n'+p.gray('  (press ctrl+c again to exit)')+'\n');
+        say('\n'+p.gray('  (press ctrl+c again to exit)'));
         terminal.prompt(true);
     });
 
@@ -1064,6 +1097,30 @@ export async function main(argv:string[]):Promise<number> {
      * and the checkpoint of the files taken before it (Agent and Auto modes).
      */
     const marks:RequestMark[]=[];
+    /** The same conversation for the full-screen view and /copy: what was said, and each step with its output. */
+    const conversation=new Conversation();
+    const steps=new Map<string,Extract<Block,{kind:'step'}>>();
+    const record=(e:StandaloneEvent):void=>{
+        if(!interactive){return;}
+        if(e.type==='text'&&e.text&&!/^Stopped after \d+ model requests/.test(e.text)){conversation.add({kind:'codico',text:e.text});return;}
+        if(e.type==='toolStart'){
+            const argument=sanitize(e.text??'').replace(/\s+/g,' ').trim();
+            const block:Extract<Block,{kind:'step'}>={kind:'step',title:toolLabel(e.tool??'tool')+(argument?`(${truncate(argument,100)})`:''),summary:'running',output:'',diff:false,failed:false,running:true};
+            conversation.add(block);
+            steps.set(e.callId??'',block);
+            return;
+        }
+        const block=steps.get(e.callId??'');
+        if(!block){return;}
+        conversation.touch();
+        if(e.type==='toolOutput'){block.output=(block.output+(e.text??'')).slice(-100_000);return;}
+        if(e.type!=='toolResult'){return;}
+        const ok=e.ok!==false;
+        const {summary,quiet}=summarizeResult(e.tool??'',e.text??'',ok);
+        const cut=e.diff?.lines?e.diff.lines-e.diff.text.split('\n').length:0;
+        Object.assign(block,{running:false,failed:!ok&&!quiet,diff:!!e.diff,summary:e.diff?`+${e.diff.added} −${e.diff.removed}`:summary,
+            output:e.diff?e.diff.text+(cut>0?`\n… ${cut} more lines: /diff last shows all of them`:''):e.text??''});
+    };
     /** Tool results this turn that may have changed files (edits, commands): only then are the changes counted. */
     let turnChanges=0;
     /** A command that runs for 30 seconds gets a notification (codico config set notify true). */
@@ -1071,10 +1128,10 @@ export async function main(argv:string[]):Promise<number> {
     const plainEvent=(e:StandaloneEvent):void=>{
         // Pieces of text and of a command's output come again whole, in the events after them.
         if(opts.json){if(e.type!=='delta'&&e.type!=='toolOutput'){stdout.write(JSON.stringify(e)+'\n');}return;}
-        if(e.type==='text'){stdout.write('\n'+questionsAsText(e.text??'')+'\n');}
-        else if(e.type==='toolStart'){stderr.write('  > '+e.tool+' '+(e.text??'')+'\n');}
-        else if(e.type==='toolResult'&&e.items){stderr.write(sanitize(e.text??'')+'\n');}
-        else if(e.type==='toolResult'&&!e.ok){stderr.write('  ! '+e.tool+': '+(e.text??'').slice(0,300)+'\n');}
+        if(e.type==='text'){say('\n'+questionsAsText(e.text??''));}
+        else if(e.type==='toolStart'){warn('  > '+e.tool+' '+(e.text??''));}
+        else if(e.type==='toolResult'&&e.items){warn(sanitize(e.text??''));}
+        else if(e.type==='toolResult'&&!e.ok){warn('  ! '+e.tool+': '+(e.text??'').slice(0,300));}
     };
     // The agent's own step-limit note is replaced by the friendly failure line.
     const event=(e:StandaloneEvent):void=>{
@@ -1086,22 +1143,41 @@ export async function main(argv:string[]):Promise<number> {
         }
         if(e.type==='compacted'&&e.ok&&e.completionTokens){lastPromptTokens=e.completionTokens;}
         // A compacted conversation has no earlier positions to go back to (the files still have theirs).
-        if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}}
+        if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}conversation.forgetPlaces();}
         if(e.type==='toolResult'&&e.items){todoItems=e.items;footer.render();}
         if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
         if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal')){turnChanges++;}
-        if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled){
+        if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled()){
             const command=e.text??'';
             if(commandTimer){clearTimeout(commandTimer);}
             commandTimer=setTimeout(()=>notify('A command is still running (30 s)',command),30_000);
             commandTimer.unref?.();
         }
         if(e.type==='toolResult'&&commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
+        record(e);
         if(!rich){plainEvent(e);return;}
         if(e.type==='text'&&/^Stopped after \d+ model requests/.test(e.text??'')){return;}
         renderer.handle(e);
     };
     try{
+        // Without a theme of the person's choice, the terminal is asked for its background: light text on white is
+        // hard to read. Its answer comes while the rest gets ready, and is waited for before the first thing drawn.
+        let themed:Promise<void>|undefined;
+        if(keys&&stdout.isTTY&&pe.enabled&&!background&&(config.theme??'auto')==='auto'&&!legacyConsole&&!['dumb','linux'].includes(process.env.TERM??'')){
+            themed=new Promise(resolve=>{
+                const timer=setTimeout(resolve,150);
+                keys.answered=reply=>{
+                    const found=backgroundFrom(reply);
+                    if(!found){return;}
+                    // Also when it comes late (a slow connection): what is drawn from then on suits it.
+                    background=found;
+                    if((config.theme??'auto')==='auto'){applyTheme(undefined);}
+                    clearTimeout(timer);
+                    resolve();
+                };
+            });
+            stdout.write('\x1b]11;?\x07');
+        }
         const store=opts.noSession?undefined:new SessionStore(opts.cwd);
         let resumed=false;
         if(opts.resume){
@@ -1116,8 +1192,8 @@ export async function main(argv:string[]):Promise<number> {
         // Project hooks run only once allowed: asked once per hook in a terminal (even in Auto mode), or --allow-hooks.
         const hooks=new CliHooks(opts.cwd,interactive&&stdin.isTTY?hook=>approve('command',
             `Run this project's ${hook.event} hook${hook.name?` "${hook.name}"`:''} (from .codico/hooks.json), now and each time it applies:\n${hook.command}`,true):undefined,opts.allowHooks);
-        if(hooks.problems.length){stderr.write(pe.yellow(`codico: .codico/hooks.json: ${hooks.problems[0]}`)+'\n');}
-        if(hooks.hooks.length&&!opts.allowHooks&&!(interactive&&stdin.isTTY)){stderr.write(pe.gray(`  This project has ${hooks.hooks.length} hook(s) in .codico/hooks.json; they run with --allow-hooks.`)+'\n');}
+        if(hooks.problems.length){warn(pe.yellow(`codico: .codico/hooks.json: ${hooks.problems[0]}`));}
+        if(hooks.hooks.length&&!opts.allowHooks&&!(interactive&&stdin.isTTY)){warn(pe.gray(`  This project has ${hooks.hooks.length} hook(s) in .codico/hooks.json; they run with --allow-hooks.`));}
         // Checkpoints before requests that may change files, for /undo.
         const checkpoints=new Checkpoints(opts.cwd);
         if(interactive){void checkpoints.prune();}
@@ -1125,7 +1201,7 @@ export async function main(argv:string[]):Promise<number> {
             // Servers turned off for this folder (/mcp) are listed but not started.
             mcp=new StdioMcp(opts.cwd,approve,new Set(workspaceSettings(opts.cwd).disabledMcp??[]));
             const issues=await mcp.connect(loadMcpConfig(opts.cwd,opts.mcpConfig));
-            for(const issue of issues){stderr.write(pe.yellow('codico: '+issue)+'\n');}
+            for(const issue of issues){warn(pe.yellow('codico: '+issue));}
         }
         if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal);}
         if(opts.allowWeb){web=new CliWeb(approve);}
@@ -1154,7 +1230,7 @@ export async function main(argv:string[]):Promise<number> {
             try{store.save(session);}
             catch(error){
                 const problem=(error as Error).message;
-                if(problem!==saveProblem){stderr.write(pe.yellow(`  This conversation is not saved: ${problem}`)+'\n');}
+                if(problem!==saveProblem){warn(pe.yellow(`  This conversation is not saved: ${problem}`));}
                 saveProblem=problem;
             }
         };
@@ -1167,7 +1243,7 @@ export async function main(argv:string[]):Promise<number> {
 
         const applyMode=(next:ChatMode):void=>{
             if(next==='auto'&&!opts.auto&&interactive){
-                stderr.write(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`)+'\n');
+                warn(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`));
             }
             opts.auto=next==='auto';
             opts.plan=next==='plan';
@@ -1219,7 +1295,7 @@ export async function main(argv:string[]):Promise<number> {
             let hint:string|undefined;
             // Where the conversation stands before this request: /rewind can go back to here.
             const mark:typeof marks[number]={label,typed,history:agent!.history.length,at:Date.now()};
-            if(interactive){marks.push(mark);}
+            if(interactive){marks.push(mark);conversation.add({kind:'you',text:typed??label,place:mark.history});}
             try{
                 let task=prompt;
                 let images:string[]=[];
@@ -1241,11 +1317,11 @@ export async function main(argv:string[]):Promise<number> {
                         images=[];
                         attached.notes.push('images cannot be sent through this login: use a model with an API key, or a local one that sees images');
                     }
-                    if(attached.attached.length){renderer.spinner.stop();stderr.write(pe.gray(`  ${SYMBOLS.branch}  attached ${attached.attached.join(', ')}`)+'\n');renderer.spinner.start('Thinking');}
+                    if(attached.attached.length){renderer.spinner.stop();warn(pe.gray(`  ${SYMBOLS.branch}  attached ${attached.attached.join(', ')}`));renderer.spinner.start('Thinking');}
                     if(attached.failed.length||attached.notes.length){
                         renderer.spinner.stop();
-                        if(attached.failed.length){stderr.write(pe.yellow(`  could not attach ${attached.failed.join(', ')} (missing, ignored or protected)`)+'\n');}
-                        for(const note of attached.notes){stderr.write(pe.yellow(`  ${note}`)+'\n');}
+                        if(attached.failed.length){warn(pe.yellow(`  could not attach ${attached.failed.join(', ')} (missing, ignored or protected)`));}
+                        for(const note of attached.notes){warn(pe.yellow(`  ${note}`));}
                         renderer.spinner.start('Thinking');
                     }
                     task=attached.prompt;
@@ -1292,6 +1368,8 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 persist();
                 if(commandTimer){clearTimeout(commandTimer);commandTimer=undefined;}
+                for(const block of steps.values()){if(block.running){block.running=false;block.summary='stopped';conversation.touch();}}
+                steps.clear();
                 // The task list belongs to this request: the box stops showing it.
                 todoItems=undefined;todoExpanded=false;
                 if(rich&&!(outcome!=='done'&&!interactive)){renderer.endTurn(outcome,message,hint,!!question);}
@@ -1328,8 +1406,8 @@ export async function main(argv:string[]):Promise<number> {
             await updateSessionStats(now);
             if(!turn?.files.length){return;}
             const count=turn.files.length;
-            stderr.write(pe.gray(`  ${count} file${count===1?'':'s'} changed · `)+pe.green('+'+turn.added)+' '+pe.red('−'+turn.removed)
-                +pe.gray(' · ')+pe.accent('/diff last')+pe.gray(' to review · ')+pe.accent('/undo')+pe.gray(` to put ${count===1?'it':'them'} back`)+'\n');
+            warn(flowItems([pe.gray(`${count} file${count===1?'':'s'} changed`),pe.green('+'+turn.added)+' '+pe.red('−'+turn.removed),
+                pe.accent('/diff last')+pe.gray(' to review'),pe.accent('/undo')+pe.gray(` to put ${count===1?'it':'them'} back`)],pe.gray(' · '),(stdout.columns||80)-1,'  '));
         };
 
         /** The requests of a conversation that is continued: /rewind, /undo and /diff know them again. */
@@ -1344,6 +1422,12 @@ export async function main(argv:string[]):Promise<number> {
         /** Print the latest part of a conversation that is continued, so the person sees where it was. */
         const showEarlier=(from:SavedSession):void=>{
             const items=replayItems(from.history,marks);
+            conversation.clear();
+            for(const item of items){
+                if(item.kind!=='tool'){conversation.add(item);continue;}
+                const {summary}=item.output===undefined?{summary:''}:summarizeResult(item.tool,item.output,!/^(?:Denied:|Tool error:|Exit code: [1-9])/.test(item.output));
+                conversation.add({kind:'step',title:toolLabel(item.tool)+(item.argument?`(${truncate(sanitize(item.argument),100)})`:''),summary,output:item.output??'(its output was not kept)',diff:false,failed:false});
+            }
             const count=items.filter(item=>item.kind==='you').length;
             if(!count){return;}
             footer.print(p.gray('  Earlier in this conversation:')+'\n\n'+replayText(items,{paint:p,width:terminalWidth(stdout),toolNames,link:renderer.link,more:`codico history show ${from.id.slice(0,8)}`})
@@ -1372,7 +1456,14 @@ export async function main(argv:string[]):Promise<number> {
         /** A command a shortcut runs at the prompt (esc esc: /rewind), as if typed. */
         let injected:string|undefined;
         let fromShortcut=false;
-        const ask=async(promptText:string):Promise<string|undefined>=>{
+        /** A request or command in the transcript, apart from what came before it, with the mode it was sent in. */
+        const echo=(text:string):void=>{
+            if(text){footer.gap();}
+            const label=promptLabel();
+            footer.above(label+text.split('\n').map(line=>p.bold(line)).join('\n'+' '.repeat(displayWidth(label)))+'\n');
+        };
+        /** `request`: the box as it always is, not a question of Codico's (the mode in its label may change while it waits). */
+        const ask=async(promptText:string,request=false):Promise<string|undefined>=>{
             idlePrompt=new AbortController();
             footer.setPrompt(promptText);
             try{
@@ -1384,7 +1475,7 @@ export async function main(argv:string[]):Promise<number> {
                 // readline hands line breaks back as \r.
                 const answer=(await pending).replace(/\r/g,'\n');
                 // The box is drawn by the footer, so the sent message is written into the transcript here.
-                if(footer.active){footer.above(promptText+answer.split('\n').join('\n'+' '.repeat(displayWidth(promptText)))+'\n');}
+                if(footer.active){if(request){echo(answer);}else{footer.above(promptText+answer+'\n');}}
                 return answer;
             }
             catch{
@@ -1397,18 +1488,36 @@ export async function main(argv:string[]):Promise<number> {
         const promptLabel=():string=>(opts.auto?p.yellow(MODE_TAG.auto+' '):opts.plan?p.cyan(MODE_TAG.plan+' '):p.gray(MODE_TAG[modeOf(opts)]+' '))+p.accent(SYMBOLS.prompt)+' ';
         currentPrompt=promptLabel;
 
+        /** Settings changed in the chat hold from now on, and for the next sessions. */
+        const saveSetting=<K extends keyof UserConfig>(key:K,value:UserConfig[K]):void=>{
+            if(value===undefined){delete config[key];}else{config[key]=value;}
+            try{setUserConfig(key,value===undefined?undefined:Array.isArray(value)?value.join(','):String(value));}
+            catch(error){warn(pe.yellow(`  Only for this session: ${(error as Error).message}`));}
+        };
+        const toggleFavorite=(model:string):void=>{
+            const now=config.favoriteModels??[];
+            saveSetting('favoriteModels',now.includes(model)?now.filter(item=>item!==model):[...now,model]);
+        };
+        const setupUi:SetupUi={p,pick,ask:label=>ask(label),secret,say:text=>{say(text);},
+            context:ollamaUrl=>({cwd:opts.cwd,json:false,p,out:stdout,err:stderr,ollamaUrl,interactive:true})};
         /**
          * Let the user pick a model that works on this machine; returns true when the model changed.
          * `target: 'plan'`: the model that writes plans.
          */
-        const setupUi:SetupUi={p,pick,ask:label=>ask(label),secret,say:text=>{stdout.write(text+'\n');},
-            context:ollamaUrl=>({cwd:opts.cwd,json:false,p,out:stdout,err:stderr,ollamaUrl,interactive:true})};
         const chooseModel=async(title:string,save:boolean,target:'model'|'plan'='model'):Promise<boolean>=>{
             renderer.spinner.start('Looking for models');
             const choices=await modelChoices(target==='plan'?opts.planModel??opts.model:opts.model,opts.ollamaUrl).finally(()=>renderer.spinner.stop());
             let result:SetupResult|undefined;
             if(choices.some(c=>isModel(c.value))){
-                const picked=await pick({title,choices,maxVisible:12,filter:true});
+                const recent=[...new Set((store?.list()??[]).map(saved=>saved.model))].slice(0,5);
+                const shown=arrangeModels(choices,config.favoriteModels??[],recent);
+                const picked=await pick({title,choices:shown,maxVisible:12,filter:true,footer:'type to filter · enter chooses · tab marks a favourite ★ · esc cancels',
+                    onKey:(_text,key,choice)=>{
+                        if(key?.name!=='tab'||!choice||!isModel(choice.value)){return false;}
+                        toggleFavorite(choice.value);
+                        shown.splice(0,shown.length,...arrangeModels(choices,config.favoriteModels??[],recent));
+                        return true;
+                    }});
                 result=picked===undefined?undefined:isModel(picked)?{model:picked}:await followChoice(setupUi,picked);
             }else{result=await setUpModel(setupUi,opts.ollamaUrl);}
             if(!result){return false;}
@@ -1422,11 +1531,11 @@ export async function main(argv:string[]):Promise<number> {
             const same=chosen===(target==='plan'?opts.planModel:opts.model)&&!result.ollamaUrl;
             if(same&&(target==='plan'||config.model===chosen)){return !!result.keyAdded;}
             const problem=await modelProblem(chosen,opts.ollamaUrl);
-            if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
+            if(problem){say(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.'));}
             if(target==='plan'){
                 opts.planModel=chosen;
                 if(save){
-                    try{setUserConfig('planModel',chosen);stdout.write(p.gray(`  Plans are written by ${chosen} from now on (/model plan off goes back to one model).`)+'\n');}
+                    try{setUserConfig('planModel',chosen);say(p.gray(`  Plans are written by ${chosen} from now on (/model plan off goes back to one model).`));}
                     catch{/* the session still uses it */}
                 }
                 return true;
@@ -1436,17 +1545,16 @@ export async function main(argv:string[]):Promise<number> {
             agent=makeAgent(agent!.history);
             if(session){session.model=chosen;persist();}
             if(save){
-                try{setUserConfig('model',chosen);stdout.write(p.gray(`  Saved as your default model. Change it any time with /model.`)+'\n');}
+                try{setUserConfig('model',chosen);say(p.gray(`  Saved as your default model. Change it any time with /model.`));}
                 catch{/* the session still uses it */}
             }
             return true;
         };
         const chooseMode=async(title:string,initial:ChatMode=modeOf(opts)):Promise<ChatMode|undefined>=>pick<ChatMode>({
             title,
-            choices:MODE_ORDER.map(m=>({value:m,label:MODE_LABEL[m],current:m===initial,
-                hint:m==='agent'?'recommended':m==='auto'?'no approvals':undefined})),
+            choices:MODE_ORDER.map(m=>({value:m,label:MODE_NAME[m],current:m===initial,hint:MODE_MEANS[m]+(m==='agent'?' (recommended)':'')})),
             initial:MODE_ORDER.indexOf(initial),
-            footer:'↑↓ to move · enter to choose · shift+tab switches later',
+            footer:`↑↓ to move · enter to choose${keymap.shown('mode')?` · ${keymap.shown('mode')} switches later`:''}`,
         });
 
         // Before every session: make sure the model works and ask what Codico may do
@@ -1454,19 +1562,20 @@ export async function main(argv:string[]):Promise<number> {
         const problem=opts.modelExplicit?undefined:await modelProblem(opts.model,opts.ollamaUrl);
         const remembered=opts.permissionsExplicit?undefined:normalizeMode(workspaceMode(opts.cwd));
         const askMode=!opts.permissionsExplicit;
-        if(problem||askMode){stdout.write(`\n${p.accent('✻')} ${p.bold(remembered?'Codico':'Welcome to Codico')} ${p.gray('v'+version)}\n\n`);}
+        await themed;
+        if(problem||askMode){footer.print(welcomeName(p,version,terminalWidth(stdout)));}
         if(problem){
             // What is wrong with the model matters to someone who chose it; a first run has not chosen one.
-            if(config.model){stdout.write(p.yellow(`  ${problem}`)+'\n');}
+            if(config.model){say(p.yellow(`  ${problem}`));}
             await chooseModel('Which model should Codico use?',true);
             stdout.write('\n');
         }
         if(askMode){
             const mode=await chooseMode(`How should Codico work in ${path.basename(opts.cwd)||opts.cwd} this session?`,remembered??'agent');
             applyMode(mode??remembered??'ask');
-            stdout.write(p.gray('  Press shift+tab or type /mode to change it at any time.')+'\n\n');
+            stdout.write('\n');
         }else if(opts.auto){
-            stdout.write(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`)+'\n');
+            say(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`));
         }
         // A recent conversation in this folder: offer to pick it up instead of starting from nothing.
         if(!resumed&&store){
@@ -1493,7 +1602,8 @@ export async function main(argv:string[]):Promise<number> {
                 stdout.write('\n');
             }
         }
-        footer.print(banner(p,version,opts.model,modeOf(opts),opts.cwd,session?.id,resumed));
+        footer.print(welcome(p,{version,model:shortModel(opts.model),local:opts.model.startsWith('ollama/'),mode:[MODE_NAME[modeOf(opts)],MODE_MEANS[modeOf(opts)]],
+            auto:opts.auto,folder:tildify(opts.cwd),resumed},terminalWidth(stdout),!!problem||askMode));
         if(resumed&&session){showEarlier(session);}
 
         /** After a failed turn: offer another model when the model is the problem, more steps when they ran out. */
@@ -1501,7 +1611,7 @@ export async function main(argv:string[]):Promise<number> {
             if(!ok&&lastFailure?.modelIssue){
                 const retry=lastFailure.prompt;
                 if(await chooseModel('Choose a model to retry with',true)){
-                    stdout.write(p.gray(`  Retrying with ${opts.model}…`)+'\n');
+                    say(p.gray(`  Retrying with ${opts.model}…`));
                     ok=await run(retry);
                 }
             }
@@ -1521,14 +1631,14 @@ export async function main(argv:string[]):Promise<number> {
             const OTHER='\u0000other';
             const longest=(stdout.columns||80)-12;
             // The menu has one line for each: an answer that is longer is written out first.
-            if(asked.options.some(option=>displayWidth(option)>longest)){stdout.write(asked.options.map((option,i)=>`  ${p.accent(`${i+1}.`)} ${option}`).join('\n')+'\n');}
+            if(asked.options.some(option=>displayWidth(option)>longest)){say(asked.options.map((option,i)=>`  ${p.accent(`${i+1}.`)} ${option}`).join('\n'));}
             const choices=[...asked.options.map(option=>({value:option,label:option.replace(/[*`]/g,'')})),{value:OTHER,label:'Something else…',hint:'type it in the box'}];
             const chosen=asked.multi?await pickMany({title:'Your answer',choices,quiet:true}):await pick({title:'Your answer',choices,quiet:true}).then(value=>value===undefined?undefined:[value]);
             const picked=(chosen??[]).filter(value=>value!==OTHER);
             if(chosen&&!chosen.includes(OTHER)&&picked.length){return picked.join(', ');}
             // What was marked so far starts the answer that is typed.
             if(picked.length){prefill=picked.join(', ')+', ';}
-            else{stdout.write(p.gray('  Type your answer. The options were:')+'\n'+flowItems(asked.options,' · ',(stdout.columns||80)-1,'  ')+'\n');}
+            else{say(p.gray('  Type your answer. The options were:')+'\n'+flowItems(asked.options,' · ',(stdout.columns||80)-1,'  '));}
             return undefined;
         };
         /** After a turn: recover from a failure, and pass the answers to the model's questions on. */
@@ -1538,7 +1648,7 @@ export async function main(argv:string[]):Promise<number> {
             while(ok&&question&&question.options.length&&!queuedInputs.length){
                 const reply=await askPerson(question);
                 if(reply===undefined){return false;}
-                footer.print(promptLabel()+reply+'\n');
+                echo(reply);
                 pendingTyped=reply;
                 ok=await recover(await run(reply));
             }
@@ -1595,7 +1705,7 @@ export async function main(argv:string[]):Promise<number> {
             }
             if(!opts.plan){applyMode('plan');}
             planReady=true;
-            stdout.write(p.gray('  Type what to change in the plan, or press shift+tab to switch mode.')+'\n');
+            say(p.gray(`  Type what to change in the plan, or switch mode${keymap.shown('mode')?` with ${keymap.shown('mode')}`:' with /mode'}.`));
         };
 
         /** Carry out a plan saved with "Save it as a file" (or any markdown plan): the file, or one chosen from .codico/plans. */
@@ -1605,7 +1715,7 @@ export async function main(argv:string[]):Promise<number> {
                 const dir=path.join(opts.cwd,'.codico','plans');
                 let saved:{name:string;at:number}[]=[];
                 try{saved=fs.readdirSync(dir).filter(f=>f.endsWith('.md')).map(name=>({name,at:fs.statSync(path.join(dir,name)).mtimeMs})).sort((a,b)=>b.at-a.at);}catch{/* none yet */}
-                if(!saved.length){stdout.write(p.gray('  No saved plans in .codico/plans yet: after a plan, choose "Save it as a file".')+'\n');return;}
+                if(!saved.length){say(p.gray('  No saved plans in .codico/plans yet: after a plan, choose "Save it as a file".'));return;}
                 const picked=await pick({title:'Carry out which plan?',maxVisible:12,filter:saved.length>9,
                     choices:saved.map(s=>({value:s.name,label:s.name.replace(/\.md$/,''),hint:timeAgo(new Date(s.at).toISOString())}))});
                 if(!picked){return;}
@@ -1613,12 +1723,12 @@ export async function main(argv:string[]):Promise<number> {
             }
             const absolute=path.resolve(opts.cwd,chosen);
             const inside=path.relative(opts.cwd,absolute);
-            if(inside.startsWith('..')||path.isAbsolute(inside)){stderr.write(pe.yellow('  The plan must be a file in this folder.')+'\n');return;}
+            if(inside.startsWith('..')||path.isAbsolute(inside)){warn(pe.yellow('  The plan must be a file in this folder.'));return;}
             let content:string;
             try{
-                if(fs.statSync(absolute).size>200_000){stderr.write(pe.yellow('  That file is too large to be a plan (200 kB at most).')+'\n');return;}
+                if(fs.statSync(absolute).size>200_000){warn(pe.yellow('  That file is too large to be a plan (200 kB at most).'));return;}
                 content=fs.readFileSync(absolute,'utf8');
-            }catch{stderr.write(pe.yellow(`  No plan at ${chosen}.`)+'\n');return;}
+            }catch{warn(pe.yellow(`  No plan at ${chosen}.`));return;}
             // Plans are carried out in Agent or Auto: from Ask or Plan, choose which.
             if(opts.permissions==='read'){
                 const next=await pick<'agent'|'auto'>({title:'Carry out the plan with:',choices:[
@@ -1641,7 +1751,7 @@ export async function main(argv:string[]):Promise<number> {
                 for(let n=2;fs.existsSync(path.join(dir,name));n++){name=`${new Date().toISOString().slice(0,10)}-${slug}-${n}.md`;}
                 fs.writeFileSync(path.join(dir,name),`# Plan: ${request.replace(/\s+/g,' ').trim().slice(0,200)}\n\n${plan.trim()}\n`);
                 return `.codico/plans/${name}`;
-            }catch(error){stderr.write(pe.red(`  Could not save the plan: ${(error as Error).message}`)+'\n');return undefined;}
+            }catch(error){warn(pe.red(`  Could not save the plan: ${(error as Error).message}`));return undefined;}
         };
 
         const runShell=(command:string,duringTurn=false):Promise<void>=>new Promise(resolve=>{
@@ -1651,22 +1761,23 @@ export async function main(argv:string[]):Promise<number> {
             const take=(chunk:Buffer,target:NodeJS.WriteStream)=>{
                 const text=chunk.toString('utf8');
                 target.write(text);
-                if(captured.length<12000){captured+=text;}
+                if(captured.length<100_000){captured+=text;}
             };
             child.stdout?.on('data',c=>take(c,stdout));
             child.stderr?.on('data',c=>take(c,stderr));
             const finish=(code:number|null,error?:Error)=>{
                 shell=undefined;
+                conversation.add({kind:'step',title:`You ran ${truncate(command.replace(/\s+/g,' '),90)}`,summary:error?'failed':`exit code ${code??'killed'}`,output:captured,diff:false,failed:!!error||code!==0});
                 const status=error?`failed: ${error.message}`:`exit code ${code??'killed'}`;
                 const context=`[The user ran a shell command in the workspace: ${command}]\n[${status}]\n${sanitize(captured).slice(-12000)}`;
                 if(duringTurn&&running){
                     // Codico is working: it reads the output at its next step.
                     shellSteers.add(context);
                     agent!.steer(context);
-                    stdout.write((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · Codico will see the output at its next step`)+'\n');
+                    say((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · Codico will see the output at its next step`));
                 }else{
                     shellContext=(shellContext?shellContext+'\n\n':'')+context;
-                    stdout.write((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · output will be shared with your next message`)+'\n');
+                    say((code===0?p.gray:p.yellow)(`  ${SYMBOLS.branch}  ${status} · output will be shared with your next message`));
                 }
                 resolve();
             };
@@ -1682,7 +1793,7 @@ export async function main(argv:string[]):Promise<number> {
         /** Open changed files side by side in VS Code: each as it was at the checkpoint, and as it is now. */
         const openDiffs=async(base:string,changed:string[]):Promise<void>=>{
             const code=onPath('code');
-            if(!code){stderr.write(pe.yellow('  /diff --editor needs VS Code\'s "code" command (in VS Code: "Shell Command: Install \'code\' command in PATH").')+'\n');return;}
+            if(!code){warn(pe.yellow('  /diff --editor needs VS Code\'s "code" command (in VS Code: "Shell Command: Install \'code\' command in PATH").'));return;}
             const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codico-diff-'));
             const shown=changed.slice(0,10);
             for(const file of shown){
@@ -1698,7 +1809,7 @@ export async function main(argv:string[]):Promise<number> {
                 child.on('error',()=>undefined);
                 child.unref();
             }
-            stdout.write(p.gray(`  Opened ${shown.length} file${shown.length===1?'':'s'} in VS Code, before on the left and now on the right`+(changed.length>shown.length?` (the first ${shown.length} of ${changed.length})`:'')+'.')+'\n');
+            say(p.gray(`  Opened ${shown.length} file${shown.length===1?'':'s'} in VS Code, before on the left and now on the right`+(changed.length>shown.length?` (the first ${shown.length} of ${changed.length})`:'')+'.'));
         };
 
         /** A unified diff for the transcript: headers, hunks, added and removed lines in their colours. */
@@ -1708,12 +1819,13 @@ export async function main(argv:string[]):Promise<number> {
                 :/^(?:\+\+\+|---|index |new file|deleted file|similarity|rename |Binary files)/.test(line)?p.gray(line)
                 :line.startsWith('@@')?p.cyan(line):line.startsWith('+')?p.green(line):line.startsWith('-')?p.red(line):line);
             stdout.write(colored.join('\n')+'\n');
-            if(lines.length>maxLines){stdout.write(p.gray(`  … ${lines.length-maxLines} more lines: /diff --editor shows them side by side`)+'\n');}
+            if(lines.length>maxLines){say(p.gray(`  … ${lines.length-maxLines} more lines: /diff --editor shows them side by side`));}
         };
 
         /** Another conversation: its requests are the ones /rewind and /diff know about. */
         const newConversation=():void=>{
             marks.length=0;
+            conversation.clear();
             sessionSnapshot=undefined;sessionStats=undefined;
             todoItems=undefined;planReady=false;
             footer.render();
@@ -1723,10 +1835,10 @@ export async function main(argv:string[]):Promise<number> {
         const mcpMenu=async():Promise<void>=>{
             let configs:ReturnType<typeof loadMcpConfig>;
             try{configs=loadMcpConfig(opts.cwd,opts.mcpConfig);}
-            catch(error){stderr.write(pe.red(`  MCP configuration: ${(error as Error).message}`)+'\n');return;}
+            catch(error){warn(pe.red(`  MCP configuration: ${(error as Error).message}`));return;}
             if(!configs.length){
-                stdout.write(p.gray('  No MCP servers for this folder. Add one with ')+p.accent('codico mcp add <name> -- <command>')
-                    +p.gray(' (or --url <address> for a remote one), or write .mcp.json.')+'\n');
+                say(p.gray('  No MCP servers for this folder. Add one with ')+p.accent('codico mcp add <name> -- <command>')
+                    +p.gray(' (or --url <address> for a remote one), or write .mcp.json.'));
                 return;
             }
             const refreshTools=():void=>{agent=makeAgent(agent!.history);};
@@ -1736,8 +1848,8 @@ export async function main(argv:string[]):Promise<number> {
                     choices:[{value:true,label:'Yes, start them',hint:'each one asks first; those turned off here stay off'},{value:false,label:'No'}]});
                 if(!start){return;}
                 mcp=new StdioMcp(opts.cwd,approve,new Set(workspaceSettings(opts.cwd).disabledMcp??[]));
-                stdout.write(p.gray('  Starting MCP servers…')+'\n');
-                for(const issue of await mcp.connect(configs)){stderr.write(pe.yellow('  '+issue)+'\n');}
+                say(p.gray('  Starting MCP servers…'));
+                for(const issue of await mcp.connect(configs)){warn(pe.yellow('  '+issue));}
                 refreshTools();
             }
             const server=mcp;
@@ -1773,25 +1885,25 @@ export async function main(argv:string[]):Promise<number> {
                 if(!action||action==='back'){continue;}
                 if(action==='tools'){
                     const tools=server.tools.filter(t=>t.server===name);
-                    stdout.write(tools.map(t=>`  ${p.bold(t.name)}  ${p.gray(truncate(t.description.replace(/\s+/g,' '),100))}`).join('\n')+'\n');
+                    say(tools.map(t=>`  ${p.bold(t.name)}  ${p.gray(truncate(t.description.replace(/\s+/g,' '),100))}`).join('\n'));
                     continue;
                 }
                 if(action==='log'){
                     const lines=server.log(name).slice(-40);
-                    stdout.write((lines.length?lines.map(l=>'  '+p.gray(sanitize(l))).join('\n'):p.gray('  Nothing logged yet.'))+'\n');
+                    say((lines.length?lines.map(l=>'  '+p.gray(sanitize(l))).join('\n'):p.gray('  Nothing logged yet.')));
                     continue;
                 }
                 if(action==='signin'){
                     // The browser does the sign-in; esc (or ctrl+c) stops waiting for it.
                     const controller=new AbortController();
                     running=controller;
-                    stdout.write(p.gray('  Opening the sign-in page in your browser… (esc stops waiting)')+'\n');
+                    say(p.gray('  Opening the sign-in page in your browser… (esc stops waiting)'));
                     try{
                         const issue=await server.signIn(name,{open:openInBrowser,signal:controller.signal,
-                            onUrl:url=>stdout.write(p.gray('  If no browser opened, go to: ')+url+'\n')});
-                        if(issue){stderr.write(pe.yellow('  '+issue)+'\n');}
-                        else{stdout.write(`${p.green(SYMBOLS.check)} Signed in to ${name}`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`)+'\n');}
-                    }catch(error){stderr.write((controller.signal.aborted?pe.yellow('  Sign-in stopped'):pe.red(`  Sign-in failed: ${(error as Error).message}`))+'\n');}
+                            onUrl:url=>say(p.gray('  If no browser opened, go to: ')+url)});
+                        if(issue){warn(pe.yellow('  '+issue));}
+                        else{say(`${p.green(SYMBOLS.check)} Signed in to ${name}`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`));}
+                    }catch(error){warn((controller.signal.aborted?pe.yellow('  Sign-in stopped'):pe.red(`  Sign-in failed: ${(error as Error).message}`)));}
                     finally{running=undefined;}
                     refreshTools();
                     continue;
@@ -1800,14 +1912,14 @@ export async function main(argv:string[]):Promise<number> {
                     forgetToken(status!.target);
                     await server.stop(name,'sign-in');
                     refreshTools();
-                    stdout.write(`${p.green(SYMBOLS.check)} Signed out of ${name}`+p.gray(' · its tokens are deleted')+'\n');
+                    say(`${p.green(SYMBOLS.check)} Signed out of ${name}`+p.gray(' · its tokens are deleted'));
                     continue;
                 }
                 if(action==='off'){
                     await server.stop(name,'off');
                     updateWorkspaceSettings(opts.cwd,{disabledMcp:[...turnedOff,name]});
                     refreshTools();
-                    stdout.write(`${p.green(SYMBOLS.check)} ${name} is off in ${tildify(opts.cwd)}`+p.gray(' · /mcp turns it on again')+'\n');
+                    say(`${p.green(SYMBOLS.check)} ${name} is off in ${tildify(opts.cwd)}`+p.gray(' · /mcp turns it on again'));
                     continue;
                 }
                 if(action==='on'){
@@ -1815,12 +1927,12 @@ export async function main(argv:string[]):Promise<number> {
                     updateWorkspaceSettings(opts.cwd,{disabledMcp:[...turnedOff]});
                 }
                 // Start, restart, or turned on: (re)connect now.
-                if(!cfg){stderr.write(pe.yellow(`  ${name} is no longer in the MCP configuration.`)+'\n');continue;}
-                stdout.write(p.gray(`  Starting ${name}…`)+'\n');
+                if(!cfg){warn(pe.yellow(`  ${name} is no longer in the MCP configuration.`));continue;}
+                say(p.gray(`  Starting ${name}…`));
                 const issue=action==='restart'?await server.restart(name):(await server.connect([cfg],true))[0];
                 refreshTools();
-                if(issue){stderr.write(pe.yellow('  '+issue)+'\n');}
-                else{stdout.write(`${p.green(SYMBOLS.check)} ${name} connected`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`)+'\n');}
+                if(issue){warn(pe.yellow('  '+issue));}
+                else{say(`${p.green(SYMBOLS.check)} ${name} connected`+p.gray(` · ${server.statuses.find(s=>s.name===name)?.tools??0} tools`));}
             }
         };
 
@@ -1837,7 +1949,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
                 ['config',configFile()],
             ];
-            stdout.write(rows.map(([k,v])=>`  ${p.gray(k.padEnd(12))}${v}`).join('\n')+'\n');
+            stdout.write(rows.map(([k,v])=>`  ${p.gray(k.padEnd(12))}`+wrapStyled(v,Math.max(20,(stdout.columns||80)-15)).join('\n'+' '.repeat(14))).join('\n')+'\n');
         };
 
         // CODICO_DEBUG_KEYS=1: record every key and the input state to ~/.codico/keys.log, to diagnose
@@ -1855,7 +1967,7 @@ export async function main(argv:string[]):Promise<number> {
             });
             terminal.on('line',()=>record('line'));
             setInterval(()=>{if(running){record('tick');}},5000).unref();
-            stderr.write(pe.gray(`  key log on: ${log}`)+'\n');
+            warn(pe.gray(`  key log on: ${log}`));
         }
 
         // ── The pinned input box ───────────────────────────────────────────────────────────────────────
@@ -1904,15 +2016,10 @@ export async function main(argv:string[]):Promise<number> {
             suggestionIndex=Math.min(suggestionIndex,found.items.length-1);
             return found;
         };
-        const SHORTCUTS:[string,string][]=[
-            ['ctrl+j','new line (or \\ then enter)'],['ctrl+r','search what you typed before'],
-            ['/','commands'],['@','attach a file'],['ctrl+v','paste an image'],
-            ['!','run a shell command'],['shift+tab','switch mode'],
-            ['esc','stop Codico'],['ctrl+c','clear the box, stop, quit'],
-            ['esc esc','go back to a message'],['ctrl+t','the whole task list'],
-            ['ctrl+o','tool output in full'],['ctrl+l','clear the screen'],
-            ['↑ ↓','history, lines of a message'],['ctrl+d','quit'],
-            ...(process.platform==='win32'?[]:[['ctrl+z','to the shell (fg returns)'] as [string,string]]),
+        const shortcuts=():[string,string][]=>[
+            ['/','commands'],['@','attach a file'],['!','run it in the shell'],
+            ...ACTIONS.filter(action=>keymap.shown(action.id)&&(action.id!=='shell'||process.platform!=='win32')).map((action):[string,string]=>[keymap.shown(action.id),action.short]),
+            ['esc','stop Codico'],['esc esc','go back in time'],['ctrl+c','clear, stop, quit'],['↑ ↓','past input, lines'],
         ];
         /** Put an image in the message: "[Image #1]" stands for it in the box. */
         const addImage=(data:Buffer,type:string):void=>{
@@ -1950,25 +2057,142 @@ export async function main(argv:string[]):Promise<number> {
             const count=Math.max(1,historyMatches().length);
             if(key.name==='escape'||(key.ctrl&&(key.name==='c'||key.name==='g'))){closeHistory();return;}
             if(key.name==='return'||key.name==='enter'||key.name==='tab'){closeHistory(historyMatches()[search.index]);return;}
-            if(key.name==='down'||(key.ctrl&&key.name==='r')){search.index=(search.index+1)%count;}
+            if(key.name==='down'||keymap.action(key)==='history'){search.index=(search.index+1)%count;}
             else if(key.name==='up'){search.index=(search.index-1+count)%count;}
             else if(key.name==='backspace'){search.query=search.query.slice(0,-1);search.index=0;}
             else if(key.ctrl&&key.name==='u'){search.query='';search.index=0;}
             else if(text&&text>=' '&&!key.ctrl&&!key.meta){search.query+=text;search.index=0;}
             footer.render();
         };
-        /** The output of commands, files read and diffs in full, scrolled to the latest. */
-        const openOutputs=():void=>{
-            if(!renderer.outputs.length){showFlash('no tool output to show yet');return;}
-            const lines:ViewLine[]=[];
-            let latest=0;
-            for(const output of renderer.outputs){
-                latest=lines.length;
-                lines.push({text:`${SYMBOLS.dot} ${output.title}`,style:p.bold});
-                for(const line of output.text.split('\n')){lines.push({text:'  '+line,style:output.diff?diffStyle(line,p):undefined});}
-                lines.push({text:''});
+        /** The conversation in full screen. `latest`: its latest step is open and in view (the output of what just ran). */
+        const openConversation=(options:PagerOptions={},latest=false):void=>{
+            const content=conversationView(conversation,{paint:p,toolNames,copy:text=>{void copy(text);}});
+            const step=[...conversation.blocks].reverse().find((block):block is Extract<Block,{kind:'step'}>=>block.kind==='step');
+            if(latest?!step:!conversation.blocks.length){showFlash(latest?'no tool output to show yet':'nothing has been said yet');return;}
+            if(latest){options={...options,item:content.show(step!)};}
+            openPager(content,options);
+        };
+        /** Alt+M: the next favourite model, for this session. */
+        const nextFavorite=():void=>{
+            const favorites=config.favoriteModels??[];
+            if(!favorites.length){showFlash('mark favourites with tab in /model');return;}
+            if(running){showFlash('the model can change once Codico is done');return;}
+            const next=favorites[(favorites.indexOf(opts.model)+1)%favorites.length];
+            if(next===opts.model){showFlash('your only favourite is in use');return;}
+            opts.model=next;
+            agent=makeAgent(agent!.history);
+            if(session){session.model=next;}
+            refreshContextWindow();
+            showFlash(`model: ${shortModel(next)}`);
+        };
+        /** A command chosen from the palette or by a key: it runs as if it had been typed. */
+        const runCommand=(command:string):void=>{
+            if(idlePrompt&&!running){injected=command;idlePrompt.abort();}
+            else{queuedInputs.push(command);showFlash('runs when Codico is done');}
+        };
+        const setTo=(theme:Theme|undefined):void=>{applyTheme(theme?.id);footer.render();};
+        /** /theme: the colours, tried on as the list moves. */
+        const chooseTheme=async(name:string):Promise<void>=>{
+            const wanted=name.toLowerCase();
+            const known=wanted==='auto'?'auto':THEMES.find(theme=>theme.id===wanted||theme.label.toLowerCase()===wanted)?.id;
+            if(name&&!known){warn(pe.yellow(`  No theme "${truncate(name,30)}": auto, ${THEMES.map(theme=>theme.id).join(', ')}`));return;}
+            const before=currentTheme();
+            const sample=():string[]=>['',`  ${p.accent('agent ❯')} fix the login page`,`  ${p.accent(SYMBOLS.dot)} ${p.bold('Update')}${p.gray('(')}src/login.ts${p.gray(')')}  ${p.green('+1')} ${p.red('−1')}`,
+                `     ${p.red('- if (user = null) {')}`,`     ${p.green('+ if (user === null) {')}`,`  ${p.yellow('?')} ${p.bold('Allow this command?')}  ${p.gray('enter approve · esc deny')}`,`  ${p.green(SYMBOLS.check+' Done')} ${p.gray('· 4.2s · 3 tools')}`,''];
+            const chosen=known??await pick<string>({title:'Which colours?',quiet:true,
+                choices:[{value:'auto',label:'Automatic',hint:'light or dark, to suit the terminal',current:(config.theme??'auto')==='auto'},
+                    ...THEMES.map(theme=>({value:theme.id,label:theme.label,hint:theme.hint,current:config.theme===theme.id}))],
+                onMove:choice=>applyTheme(choice.value),preview:sample});
+            if(!chosen){setTheme(before);footer.render();return;}
+            saveSetting('theme',chosen==='auto'?undefined:chosen);
+            setTo(themeById(chosen));
+            say(`  ${p.green(SYMBOLS.check)} ${chosen==='auto'?`Colours follow the terminal (now: ${currentTheme().label})`:`Theme: ${p.bold(currentTheme().label)}`}`);
+        };
+
+        type Setting=Exclude<keyof UserConfig,'favoriteModels'>;
+        const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels');
+        /** A setting as it is in use now. */
+        const settingNow=(name:Setting):string=>String({
+            model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
+            effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',theme:config.theme??'auto',accent:config.accent??'the theme\'s',
+        }[name]);
+        /** Change one setting, from now on and for later sessions. */
+        const changeSetting=async(name:Setting):Promise<void>=>{
+            // Those with a list of their own open it.
+            if(name==='model'){await chooseModel('Which model should Codico use?',true);return;}
+            if(name==='planModel'){await chooseModel('Which model should write plans?',true,'plan');return;}
+            if(name==='theme'){await chooseTheme('');return;}
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],verbose:['true','false'],notify:['true','false']}[name as string];
+            const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
+                    choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
+                :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();
+            if(!typed){return;}
+            try{Object.assign(config,{[name]:undefined},setUserConfig(name,typed==='default'?undefined:typed));}
+            catch(error){warn(pe.yellow('  '+(error as Error).message));return;}
+            if(name==='effort'){opts.effort=config.effort??'medium';}
+            else if(name==='maxSteps'){opts.maxSteps=config.maxSteps??50;}
+            else if(name==='commandTimeout'){opts.commandTimeoutSeconds=config.commandTimeout;}
+            else if(name==='ollamaUrl'){opts.ollamaUrl=config.ollamaUrl??'http://localhost:11434';}
+            else if(name==='verbose'){opts.verbose=!!config.verbose;renderer.verbose=opts.verbose;}
+            else if(name==='links'){setLinks();}
+            else if(name==='accent'){setAccent(config.accent);}
+            agent=makeAgent(agent!.history);
+        };
+        /** /settings: all of them with their values, or the one that is named. */
+        const settingsMenu=async(name:string):Promise<void>=>{
+            const named=SETTINGS.find(item=>item.toLowerCase()===name.toLowerCase());
+            if(name&&!named){warn(pe.yellow(`  No setting "${truncate(name,30)}": ${SETTINGS.join(', ')}`));return;}
+            if(named){await changeSetting(named);say(`  ${p.green(SYMBOLS.check)} ${named}: ${p.bold(settingNow(named))}`);footer.render();return;}
+            let index=0;
+            for(;;){
+                const chosen=await pick<Setting|'done'>({title:'Settings',quiet:true,maxVisible:14,initial:index,footer:'enter to change one · esc when done',choices:[
+                    ...SETTINGS.map(item=>({value:item as Setting|'done',label:item,hint:settingNow(item)})),{value:'done',label:'Done'}],
+                    preview:choice=>['',...choice.value==='done'?[]:wrapStyled(CONFIG_KEYS[choice.value],Math.max(20,(stdout.columns||80)-6)).map(line=>'  '+line)]});
+                if(!chosen||chosen==='done'){break;}
+                index=SETTINGS.indexOf(chosen);
+                await changeSetting(chosen);
             }
-            openView('Tool output in full · the latest is last',lines,latest);
+            footer.render();
+        };
+
+        /** ctrl+p: everything Codico can do from here, in one list that typing narrows. */
+        const palette=async():Promise<void>=>{
+            type Entry={command?:string;fill?:string;action?:Action};
+            const recent=(store?.list()??[]).filter(saved=>saved.id!==session?.id&&saved.requests).slice(0,15);
+            const entries:Choice<Entry>[]=[
+                ...COMMAND_INFO.filter(c=>c.name!=='/palette').map(c=>({value:c.arg?{fill:c.name+' '}:{command:c.name},label:c.name,hint:c.description,tag:'command'})),
+                ...(project?.extensions.skills??[]).map(skill=>({value:{fill:`/${skill.name} `},label:'/'+skill.name,hint:'',tag:'skill'})),
+                ...ACTIONS.filter(action=>action.id!=='palette'&&(action.id!=='shell'||process.platform!=='win32')).map(action=>({value:{action:action.id},label:action.what[0].toUpperCase()+action.what.slice(1),hint:keymap.keys(action.id).join(', '),tag:'shortcut'})),
+                ...SETTINGS.map(name=>({value:{command:'/settings '+name},label:`Setting: ${name}`,hint:truncate(settingNow(name),40),tag:'setting'})),
+                ...THEMES.map(theme=>({value:{command:'/theme '+theme.id},label:`Theme: ${theme.label}`,hint:theme.hint,tag:'setting'})),
+                ...MODE_ORDER.map(mode=>({value:{command:'/mode '+mode},label:`Mode: ${MODE_NAME[mode]}`,hint:MODE_MEANS[mode],tag:'setting'})),
+                ...(config.favoriteModels??[]).map(model=>({value:{command:'/model '+model},label:`Model: ${shortModel(model)}`,hint:'★ favourite',tag:'model'})),
+                ...recent.map(saved=>({value:{command:'/resume '+saved.id},label:truncate(saved.title.replace(/\s+/g,' '),60),hint:timeAgo(saved.updatedAt),tag:'conversation'})),
+            ];
+            const chosen=await pick<Entry>({title:'Find',choices:entries,filter:true,maxVisible:12,quiet:true,footer:'type to filter · ↑↓ · enter to choose · esc to cancel'});
+            if(!chosen){return;}
+            if(chosen.action){act(chosen.action);return;}
+            if(chosen.fill!==undefined){editable.line=chosen.fill;editable.cursor=chosen.fill.length;footer.render();return;}
+            runCommand(chosen.command!);
+        };
+        /** What a shortcut does; false when it has nothing to do here (the key goes on to the box). */
+        const act=(action:Action):boolean=>{
+            switch(action){
+                case 'palette':void palette();return true;
+                case 'find':openConversation({end:true,query:''});return true;
+                case 'output':openConversation({},true);return true;
+                case 'history':openHistory();return true;
+                case 'image':void pasteImage();return true;
+                case 'model':nextFavorite();return true;
+                case 'mode':if(idlePrompt&&!running){cycleMode();}else{showFlash('the mode can change once Codico is done');}return true;
+                case 'tasks':
+                    if(!todoItems?.length){showFlash('Codico has no task list in this request');return true;}
+                    todoExpanded=!todoExpanded;footer.render();return true;
+                case 'newline':keys!.insert('\n');return true;
+                case 'clear':footer.clearScreen();return true;
+                case 'shell':suspendToShell();return true;
+                case 'quit':if(!terminal.line&&!running){idlePrompt?.abort();}return true;
+            }
         };
         /** Ctrl+Z: give the terminal back to the shell; `fg` brings Codico back. */
         const suspendToShell=():void=>{
@@ -2004,13 +2228,9 @@ export async function main(argv:string[]):Promise<number> {
                     const selected=top+i===historySearch!.index;
                     const line=entry.replace(/\s*\n\s*/g,' ↵ ');
                     return `${selected?p.accent(SYMBOLS.prompt):' '} ${selected?p.bold(p.accent(line)):line}`;
-                }):[p.gray('  nothing matches')]),p.gray(`  ${matches.length?`${historySearch.index+1} of ${matches.length} · `:''}enter puts it in the box · ↑↓ or ctrl+r for others · esc goes back`)];
+                }):[p.gray('  nothing matches')]),p.gray(`  ${matches.length?`${historySearch.index+1} of ${matches.length} · `:''}enter puts it in the box · ↑↓ for others · esc goes back`)];
             }
-            if(shortcutsOpen){
-                const half=Math.ceil(SHORTCUTS.length/2);
-                const cell=([key,what]:[string,string]):string=>p.accent(padTo(key,11))+p.gray(padTo(what,28));
-                return Array.from({length:half},(_,i)=>'  '+cell(SHORTCUTS[i])+(SHORTCUTS[i+half]?cell(SHORTCUTS[i+half]):''));
-            }
+            if(shortcutsOpen){return keyColumns(p,shortcuts(),(stdout.columns||80)-1,rows,'more: /help · /keys changes them');}
             const found=currentSuggestions();
             if(!found){return [];}
             const labelWidth=Math.min(32,Math.max(...found.items.map(item=>displayWidth(item.label))));
@@ -2020,14 +2240,14 @@ export async function main(argv:string[]):Promise<number> {
                 return `${selected?p.accent(SYMBOLS.prompt):' '} ${selected?p.bold(p.accent(label)):label}  ${p.gray(item.hint??'')}`;
             },p.gray);
         };
-        footer.status=():string=>{
+        footer.status=(brief:boolean):string=>{
             const mode=modeOf(opts);
             const tag=mode==='auto'?p.yellow('⏵⏵ auto mode'):mode==='plan'?p.cyan('⏸ plan mode'):p.gray(MODE_TAG[mode]+' mode');
             if(flash){return `  ${tag} ${p.gray('·')} ${flash}`;}
             const hint=lineReader?lineHint
-                :approving?approvalHint
-                :running?'enter sends a message · esc stops'
-                :'? for shortcuts · shift+tab to switch mode';
+                :approving?brief?'enter approve · esc deny':approvalHint
+                :running?brief?'esc stops':'enter sends a message · esc stops'
+                :brief?'? shortcuts':`? for shortcuts${keymap.shown('mode')?` · ${keymap.shown('mode')} to switch mode`:''}`;
             return `  ${tag} ${p.gray('· '+hint)}`;
         };
         footer.statusRight=(room:number):string=>{
@@ -2047,14 +2267,21 @@ export async function main(argv:string[]):Promise<number> {
                 parts.splice(parts.reduce((worst,part,i)=>part.keep>parts[worst].keep?i:worst,0),1);
             }
         };
-        footer.placeholder=():string=>lineReader?'':historySearch?'type to search what you typed before':running?'Type a message for Codico while it works…':'Ask Codico to do something · / commands · @ files · ? shortcuts';
+        footer.placeholder=(room:number):string=>{
+            if(lineReader){return '';}
+            const forms=historySearch?['type to search what you typed before','search what you typed']
+                :running?['Type a message for Codico while it works…','A message for Codico…']
+                :['Ask Codico to do something · / commands · @ files · ? shortcuts','Ask Codico to do something · ? shortcuts','Ask Codico to do something','What should be done?'];
+            return forms.find(form=>displayWidth(form)<=room)??forms[forms.length-1];
+        };
         // The task list stays pinned above the box while Codico works: one line, or all of it (ctrl+t).
         footer.todo=():string[]=>{
             if(!running||!todoItems?.length){return [];}
             const label=p.accent('☰ ')+p.bold('Tasks')+' ';
-            if(!todoExpanded){return [label+p.gray(todoSummary(todoItems)+' · ctrl+t to see all')];}
+            const key=keymap.shown('tasks');
+            if(!todoExpanded){return [label+p.gray(todoSummary(todoItems)+(key?` · ${key} to see all`:''))];}
             const markers={active:'→',done:'✓',pending:'○',failed:'✗'};
-            return [label+p.gray('ctrl+t to fold'),...todoItems.map(item=>{
+            return [label+p.gray(key?`${key} to fold`:''),...todoItems.map(item=>{
                 const color=item.status==='active'?p.accent:item.status==='failed'?p.red:item.status==='done'?p.green:p.gray;
                 return '    '+color(markers[item.status]+' '+sanitize(item.text).replace(/\s+/g,' '));
             })];
@@ -2074,8 +2301,6 @@ export async function main(argv:string[]):Promise<number> {
                 return false;
             }
             if(historySearch){historyKey(text,key);return true;}
-            if(key.ctrl&&key.name==='r'){openHistory();return true;}
-            if((key.ctrl||key.meta)&&key.name==='v'){void pasteImage();return true;}
             // An image goes as a whole, not letter by letter.
             if(key.name==='backspace'&&!key.ctrl&&!key.meta){
                 const image=/\[Image #\d+\] ?$/.exec(terminal.line.slice(0,terminal.cursor));
@@ -2083,10 +2308,6 @@ export async function main(argv:string[]):Promise<number> {
                     editable.line=terminal.line.slice(0,image.index)+terminal.line.slice(terminal.cursor);
                     editable.cursor=image.index;footer.render();return true;
                 }
-            }
-            if(key.ctrl&&key.name==='t'){
-                if(!todoItems?.length){showFlash('Codico has no task list in this request');return true;}
-                todoExpanded=!todoExpanded;footer.render();return true;
             }
             // Esc twice in the idle box: go back to an earlier request (with text in the box, the first Esc clears it).
             if(key.name==='escape'&&!running&&idlePrompt&&!shortcutsOpen&&!currentSuggestions()){
@@ -2126,12 +2347,11 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 if(key.name==='escape'){dismissedFor=terminal.line;footer.render();return true;}
             }
-            if(key.name==='tab'){
-                if(key.shift&&idlePrompt&&!running){cycleMode();}
-                return true;   // completion is the live suggestion list
-            }
-            // A new line inside the message: Ctrl+J, Alt+Enter, or a backslash before Enter.
-            if(key.name==='enter'||(key.name==='return'&&key.meta)){keys!.insert('\n');return true;}
+            const action=keymap.action(key);
+            if(action){return act(action);}
+            if(key.name==='tab'){return true;}   // completion is the live suggestion list
+            // A line feed or Alt+Enter that is no shortcut of the person's: never "send".
+            if(key.name==='enter'||(key.name==='return'&&key.meta)){return true;}
             if(key.name==='return'&&terminal.cursor>0&&terminal.line[terminal.cursor-1]==='\\'){
                 editable.line=terminal.line.slice(0,terminal.cursor-1)+'\n'+terminal.line.slice(terminal.cursor);
                 footer.render();return true;
@@ -2139,10 +2359,8 @@ export async function main(argv:string[]):Promise<number> {
             // ↑↓ move between the lines of a multi-line message before they browse history.
             if((key.name==='up'||key.name==='down')&&!key.ctrl&&!key.meta&&moveVertical(editable,key.name==='up'?-1:1)){footer.render();return true;}
             if(text==='?'&&!terminal.line&&!key.ctrl&&!key.meta){shortcutsOpen=true;footer.render();return true;}
-            if(key.ctrl&&key.name==='l'){footer.clearScreen();return true;}
-            if(key.ctrl&&key.name==='o'){openOutputs();return true;}
-            if(key.ctrl&&key.name==='z'){suspendToShell();return true;}
-            if(key.ctrl&&key.name==='d'){if(!terminal.line&&!running){idlePrompt?.abort();}return true;}
+            // Keys readline would act on, given to something else or to nothing (/keys).
+            if(key.ctrl&&(key.name==='z'||key.name==='d')){return true;}
             if(key.name==='escape'&&running&&!terminal.line){renderer.spinner.stop();running.abort();return true;}
             return false;
         });
@@ -2199,18 +2417,19 @@ export async function main(argv:string[]):Promise<number> {
             // An image joins a request, not a message to one that runs.
             if((text.startsWith('/')&&!startsWithPath(text))||text.length>MAX_STEER_CHARS||imagesIn(text).length){
                 queuedInputs.push(text);
-                stderr.write(pe.gray(`  ${SYMBOLS.arrow} queued: runs when Codico finishes this turn`)+'\n');
+                warn(pe.gray(`  ${SYMBOLS.arrow} queued: runs when Codico finishes this turn`));
                 return;
             }
             agent!.steer(text);
-            stderr.write(pe.gray(`  ${SYMBOLS.arrow} sent: Codico will read it at its next step`)+'\n');
+            conversation.add({kind:'you',text});
+            warn(pe.gray(`  ${SYMBOLS.arrow} sent: Codico will read it at its next step`));
         });
         if(stdout.isTTY){
             output.forceMute=true;
             footer.attach();
             // The box shows the task list, so the transcript shows it once and then one line per update.
             renderer.compactTodos=true;
-            renderer.expandable=true;
+            renderer.expandKey=()=>keymap.shown('output');
             // What a running command prints is shown above the box until it ends.
             renderer.liveRows=true;
             footer.live=(rows,width)=>running?renderer.liveTail(rows,width):[];
@@ -2224,8 +2443,8 @@ export async function main(argv:string[]):Promise<number> {
         for(;;){
             // Lines typed during the last turn run first, shown as if typed at the prompt.
             const queued=queuedInputs.shift();
-            if(queued!==undefined){stdout.write(promptLabel()+queued+'\n');}
-            let prompt=queued??await ask(promptLabel());
+            if(queued!==undefined){echo(queued);}
+            let prompt=queued??await ask(promptLabel(),true);
             if(prompt===undefined){break;}
             while(prompt.endsWith('\\')){
                 const more=await ask(p.gray('… '));
@@ -2257,7 +2476,44 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(command==='/exit'||/^(exit|quit|bye|:q)$/i.test(prompt)){break;}
-            if(command==='/help'){stdout.write(chatHelp(p));continue;}
+            if(command==='/help'){openPager(styledText(`${p.accent('●')} ${p.bold('Help')}`,chatHelp(p,keymap)));await viewClosed;continue;}
+            if(command==='/find'){openConversation(rest?{query:rest}:{end:true,query:''});await viewClosed;continue;}
+            if(command==='/palette'){void palette();continue;}
+            if(command==='/copy'){
+                const answer=conversation.lastAnswer;
+                if(!answer){say(p.gray('  There is no answer to copy yet.'));continue;}
+                const code=codeBlocks(answer);
+                if(restWords[0]==='code'&&!code.length){say(p.gray('  The latest answer has no code block. /copy copies all of it.'));continue;}
+                // With several code blocks, which one.
+                const chosen=restWords[0]!=='code'?questionsAsText(answer):code.length===1?code[0].code:await pick({title:'Which code?',choices:code.map(block=>({value:block.code,label:truncate(block.code.split('\n').find(line=>line.trim())?.trim()??'',50),hint:`${block.lang?block.lang+' · ':''}${block.code.split('\n').length} lines`}))});
+                if(chosen===undefined){continue;}
+                await copy(chosen);
+                say(`  ${p.green(SYMBOLS.check)} Copied ${restWords[0]==='code'?'the code':'the latest answer'} ${p.gray(`· ${chosen.length} characters`)}`);
+                continue;
+            }
+            if(command==='/theme'){await chooseTheme(rest);continue;}
+            if(command==='/keys'){
+                let index=0;
+                for(;;){
+                    const shown=ACTIONS.filter(action=>action.id!=='shell'||process.platform!=='win32');
+                    const action=await pick<Action|'done'>({title:'Which shortcut should have another key?',quiet:true,maxVisible:14,initial:index,choices:[
+                        ...shown.map(item=>({value:item.id as Action|'done',label:item.what[0].toUpperCase()+item.what.slice(1),hint:(keymap.keys(item.id).join(', ')||'no key')+(keymap.changed(item.id)?' · yours':'')})),
+                        {value:'done',label:'Done'}],footer:'enter to change one · esc when done'});
+                    if(!action||action==='done'){break;}
+                    index=shown.findIndex(item=>item.id===action);
+                    const name=await pressedKey(`  Press the new key for "${shown[index].what}" ${p.gray('(esc: leave it · backspace: the usual one)')} `);
+                    if(name===undefined){continue;}
+                    if(name!=='backspace'){
+                        const problem=keyProblem(name);
+                        if(problem){say(p.yellow(`  ${problem[0].toUpperCase()+problem.slice(1)}.`));continue;}
+                    }
+                    try{keymap.set(action,name==='backspace'?undefined:name);}
+                    catch(error){warn(pe.yellow(`  Only for this session: ${(error as Error).message}`));}
+                }
+                footer.render();
+                continue;
+            }
+            if(command==='/settings'){await settingsMenu(rest);continue;}
             if(command==='/status'){status();continue;}
             if(command==='/verbose'){opts.verbose=!opts.verbose;renderer.verbose=opts.verbose;stdout.write(`  Verbose tool output ${opts.verbose?'on':'off'}\n`);continue;}
             if(command==='/cost'){
@@ -2271,30 +2527,30 @@ export async function main(argv:string[]):Promise<number> {
                     renderer.spinner.start('Redoing');
                     result=await checkpoints.redo().finally(()=>renderer.spinner.stop());
                 }else{
-                    if(!checkpoints.list.length){stdout.write(p.gray('  No checkpoint yet: one is saved before each request that may change files (Agent and Auto modes).')+'\n');continue;}
+                    if(!checkpoints.list.length){say(p.gray('  No checkpoint yet: one is saved before each request that may change files (Agent and Auto modes).'));continue;}
                     renderer.spinner.start('Comparing with the checkpoint');
                     const latest=await checkpoints.latestDifference().finally(()=>renderer.spinner.stop());
-                    if(!latest){stderr.write(pe.red(CHECKPOINT_GONE)+'\n');continue;}
+                    if(!latest){warn(pe.red(CHECKPOINT_GONE));continue;}
                     const {index,changes}=latest;
                     const target=checkpoints.list[index];
-                    if(!changes.length){stdout.write(p.gray(`  No file has changed since before "${target.label}".`)+'\n');continue;}
+                    if(!changes.length){say(p.gray(`  No file has changed since before "${target.label}".`));continue;}
                     stdout.write(`  Going back to before "${target.label}" changes:\n${describeChanges(changes)}\n`);
                     const sure=await pick({title:'Put these files back?',choices:[{value:true,label:'Yes, put them back'},{value:false,label:'No'}]});
                     if(!sure){continue;}
                     renderer.spinner.start('Putting the files back');
                     result=await checkpoints.undo(index).finally(()=>renderer.spinner.stop());
                 }
-                if('error' in result){stderr.write(pe.red(`  ${result.error}`)+'\n');continue;}
+                if('error' in result){warn(pe.red(`  ${result.error}`));continue;}
                 const files=result.restored.map(c=>c.path);
-                stdout.write(`${p.green(SYMBOLS.check)} ${command==='/redo'?'Redone':'Put back'}: ${files.length} file${files.length===1?'':'s'}${command==='/redo'?'':` as they were before "${result.label}"`}`
-                    +p.gray(command==='/redo'?'':' · /redo takes it back')+'\n');
+                say(`${p.green(SYMBOLS.check)} ${command==='/redo'?'Redone':'Put back'}: ${files.length} file${files.length===1?'':'s'}${command==='/redo'?'':` as they were before "${result.label}"`}`
+                    +p.gray(command==='/redo'?'':' · /redo takes it back'));
                 // The model is told, so it does not rely on changes that are gone.
                 if(files.length){shellContext=(shellContext?shellContext+'\n\n':'')+`[The user ${command==='/redo'?'redid':'undid'} the file changes of the request "${result.label}". Files now as they were ${command==='/redo'?'after':'before'} it: ${files.slice(0,40).join(', ')}]`;}
                 await updateSessionStats();
                 continue;
             }
             if(command==='/rewind'){
-                if(!marks.length){stdout.write(p.gray('  Nothing to go back to yet: each request you send in this conversation can be gone back to.')+'\n');continue;}
+                if(!marks.length){say(p.gray('  Nothing to go back to yet: each request you send in this conversation can be gone back to.'));continue;}
                 const chosen=await pick({title:'Go back to before which request?',maxVisible:12,filter:true,
                     choices:marks.map((m,i)=>({value:i,label:m.label||'(request)',
                         hint:timeAgo(new Date(m.at).toISOString())+(m.history===undefined?' · before the summary':'')})).reverse(),
@@ -2316,7 +2572,7 @@ export async function main(argv:string[]):Promise<number> {
                 if(canConversation){choices.push({value:'conversation',label:'Conversation only',hint:fileCount?'the files stay as they are now':'no file has changed since'});}
                 if(fileCount){choices.push({value:'files',label:'Files only',hint:`${filesHint}, the conversation stays`});}
                 if(!choices.length){
-                    stdout.write(p.gray(fileMark&&!changes?CHECKPOINT_GONE:'  No file has changed since then, and the conversation was summarised since (/compact), so it has nothing to go back to.')+'\n');
+                    say(p.gray(fileMark&&!changes?CHECKPOINT_GONE:'  No file has changed since then, and the conversation was summarised since (/compact), so it has nothing to go back to.'));
                     continue;
                 }
                 choices.push({value:'cancel',label:'Cancel'});
@@ -2326,17 +2582,18 @@ export async function main(argv:string[]):Promise<number> {
                 if(what==='both'||what==='files'){
                     renderer.spinner.start('Putting the files back');
                     const result=await checkpoints.restore(fileMark!.snapshot!,mark.label).finally(()=>renderer.spinner.stop());
-                    if('error' in result){stderr.write(pe.red(`  ${result.error}`)+'\n');continue;}
-                    stdout.write(`${p.green(SYMBOLS.check)} Put back ${result.restored.length} file${result.restored.length===1?'':'s'} as they were before "${mark.label}"`+p.gray(' · /redo takes it back')+'\n');
+                    if('error' in result){warn(pe.red(`  ${result.error}`));continue;}
+                    say(`${p.green(SYMBOLS.check)} Put back ${result.restored.length} file${result.restored.length===1?'':'s'} as they were before "${mark.label}"`+p.gray(' · /redo takes it back'));
                 }
                 if(what==='both'||what==='conversation'){
                     agent=makeAgent(agent!.history.slice(0,mark.history));
                     marks.splice(chosen);
+                    if(mark.history!==undefined){conversation.cutAt(mark.history);}
                     planReady=false;
                     persist();
                     // The request goes back in the box, to change and send again.
                     prefill=mark.typed;
-                    stdout.write(`${p.green(SYMBOLS.check)} Back to before "${mark.label}"`+p.gray(mark.typed?' · it is in the box: change it and press enter, or clear it':'')+'\n');
+                    say(`${p.green(SYMBOLS.check)} Back to before "${mark.label}"`+p.gray(mark.typed?' · it is in the box: change it and press enter, or clear it':''));
                     if(what==='conversation'&&fileCount){shellContext=(shellContext?shellContext+'\n\n':'')+'[The user went back in this conversation but kept the file changes made since: read files again before relying on what the conversation says about them.]';}
                 }else{
                     shellContext=(shellContext?shellContext+'\n\n':'')+`[The user put the files back as they were before the request "${mark.label}"; the conversation is unchanged. Read files again before relying on them: ${(changes??[]).slice(0,40).map(c=>c.path).join(', ')}]`;
@@ -2347,25 +2604,26 @@ export async function main(argv:string[]):Promise<number> {
             if(command==='/diff'){
                 // /diff: this conversation's changes · /diff last: the last request's · /diff git: all uncommitted ones.
                 // Paths narrow it; --editor opens the files side by side in VS Code.
-                const words=restWords.filter(Boolean);
+                const words=restWords.filter(word=>word&&word!=='--print');
+                const inTranscript=restWords.includes('--print');
                 const inEditor=words.includes('--editor');
                 const which=words[0]==='git'||words[0]==='last'?words[0]:'session';
                 const paths=words.filter((w,i)=>w!=='--editor'&&!(i===0&&which!=='session'));
                 if(which==='git'){
                     const git=(args:string[])=>spawnSync('git',args,{cwd:opts.cwd,encoding:'utf8',windowsHide:true,maxBuffer:16*1024*1024});
                     const inside=git(['rev-parse','--is-inside-work-tree']);
-                    if(inside.status!==0){stderr.write(pe.yellow('  '+(inside.error?'git is not installed':'Not a git repository: /diff git needs one (/diff shows what Codico changed)'))+'\n');continue;}
+                    if(inside.status!==0){warn(pe.yellow('  '+(inside.error?'git is not installed':'Not a git repository: /diff git needs one (/diff shows what Codico changed)')));continue;}
                     const diff=git(['--no-pager','diff',...(p.enabled?['--color=always']:[]),'--',...paths]);
                     const stat=git(['--no-pager','diff','--stat','--',...paths]);
                     const untracked=git(['ls-files','--others','--exclude-standard','--',...paths]).stdout.split('\n').filter(Boolean);
-                    if(diff.status!==0){stderr.write(pe.red('  git diff failed: '+(diff.stderr.split('\n')[0]||'').trim())+'\n');continue;}
-                    if(!diff.stdout.trim()&&!untracked.length){stdout.write(p.gray('  No uncommitted changes.')+'\n');continue;}
+                    if(diff.status!==0){warn(pe.red('  git diff failed: '+(diff.stderr.split('\n')[0]||'').trim()));continue;}
+                    if(!diff.stdout.trim()&&!untracked.length){say(p.gray('  No uncommitted changes.'));continue;}
                     if(inEditor){
                         const head=git(['rev-parse','HEAD']).stdout.trim();
                         const changed=git(['diff','--name-only','--',...paths]).stdout.split('\n').filter(Boolean);
-                        if(!head||!changed.length){stdout.write(p.gray('  Only untracked files: nothing to compare with.')+'\n');continue;}
+                        if(!head||!changed.length){say(p.gray('  Only untracked files: nothing to compare with.'));continue;}
                         const code=onPath('code');
-                        if(!code){stderr.write(pe.yellow('  /diff --editor needs VS Code\'s "code" command on PATH.')+'\n');continue;}
+                        if(!code){warn(pe.yellow('  /diff --editor needs VS Code\'s "code" command on PATH.'));continue;}
                         const dir=fs.mkdtempSync(path.join(os.tmpdir(),'codico-diff-'));
                         for(const file of changed.slice(0,10)){
                             const left=path.join(dir,'HEAD',file);
@@ -2379,18 +2637,28 @@ export async function main(argv:string[]):Promise<number> {
                                 :spawn(code,['--diff',left,right],{detached:true,stdio:'ignore'});
                             child.on('error',()=>undefined);child.unref();
                         }
-                        stdout.write(p.gray(`  Opened ${Math.min(10,changed.length)} file${changed.length===1?'':'s'} in VS Code: the last commit on the left, now on the right.`)+'\n');
+                        say(p.gray(`  Opened ${Math.min(10,changed.length)} file${changed.length===1?'':'s'} in VS Code: the last commit on the left, now on the right.`));
                         continue;
                     }
-                    if(diff.stdout.trim()){stdout.write(diff.stdout+'\n'+stat.stdout);}
-                    if(untracked.length){stdout.write(p.gray(`  ${untracked.length} untracked file${untracked.length===1?'':'s'}: `)+untracked.slice(0,20).join(', ')+(untracked.length>20?' …':'')+'\n');}
+                    if(!inTranscript){
+                        const files=parseUnified(git(['-c','core.quotePath=false','--no-pager','diff','--no-color','--no-ext-diff','--src-prefix=a/','--dst-prefix=b/','--',...paths]).stdout);
+                        for(const file of untracked.slice(0,100)){
+                            let text:string|undefined;
+                            try{if(fs.statSync(path.join(opts.cwd,file)).size<500_000){text=fs.readFileSync(agent!.workspace.resolve(file),'utf8');}}catch{/* not for reading */}
+                            files.push(text===undefined||text.includes('\0')?{path:file,hunks:[],state:'new',note:'Not in git yet; its content is not shown.'}:diffFile(file,undefined,text));
+                        }
+                        openPager(diffView(files,{paint:p,title:'Uncommitted changes'}));
+                        await viewClosed;
+                    }else if(diff.stdout.trim()){stdout.write(diff.stdout+'\n');}
+                    if(stat.stdout.trim()){stdout.write(stat.stdout);}
+                    if(untracked.length){say(p.gray(`  ${untracked.length} untracked file${untracked.length===1?'':'s'}: `)+untracked.slice(0,20).join(', ')+(untracked.length>20?' …':''));}
                     continue;
                 }
                 const lastMark=[...marks].reverse().find(m=>m.snapshot);
                 const base=which==='last'?lastMark?.snapshot:sessionSnapshot;
                 if(!base){
-                    stdout.write(p.gray(`  Codico has not changed files in this conversation${opts.permissions==='read'?' (it does not in Ask and Plan modes)':''}. `)
-                        +p.accent('/diff git')+p.gray(' shows all uncommitted changes.')+'\n');
+                    say(p.gray(`  Codico has not changed files in this conversation${opts.permissions==='read'?' (it does not in Ask and Plan modes)':''}. `)
+                        +p.accent('/diff git')+p.gray(' shows all uncommitted changes.'));
                     continue;
                 }
                 renderer.spinner.start('Comparing');
@@ -2398,15 +2666,21 @@ export async function main(argv:string[]):Promise<number> {
                 const stats=now?await checkpoints.statsSince(base,paths,now):undefined;
                 const text=now&&stats?.files.length&&!inEditor?await checkpoints.diffSince(base,paths,now):'';
                 renderer.spinner.stop();
-                if(!stats||text===undefined){stderr.write(pe.red(CHECKPOINT_GONE)+'\n');continue;}
+                if(!stats||text===undefined){warn(pe.red(CHECKPOINT_GONE));continue;}
                 const since=which==='last'?`before "${lastMark!.label}"`:'the start of this conversation';
-                if(!stats.files.length){stdout.write(p.gray(`  No file differs from ${since}.`)+'\n');continue;}
+                if(!stats.files.length){say(p.gray(`  No file differs from ${since}.`));continue;}
                 if(inEditor){await openDiffs(base,stats.files.map(f=>f.path));continue;}
-                printDiff(text);
-                stdout.write('\n'+stats.files.slice(0,30).map(f=>`  ${p.green(('+'+f.added).padStart(6))} ${p.red(('−'+f.removed).padEnd(6))} ${hyperlink(sanitize(f.path),renderer.link?.(f.path))}`).join('\n')
-                    +(stats.files.length>30?p.gray(`\n  … ${stats.files.length-30} more`):'')+'\n');
-                stdout.write(flowItems([p.gray(`${stats.files.length} file${stats.files.length===1?'':'s'} changed since ${since}`),p.green('+'+stats.added)+' '+p.red('−'+stats.removed),
-                    p.accent('/diff --editor')+p.gray(' side by side'),p.accent('/rewind')+p.gray(' goes back')],p.gray(' · '),terminalWidth(stdout)-1,'  ')+'\n');
+                if(inTranscript){printDiff(text);}
+                else{
+                    const files:DiffFile[]=parseUnified(text);
+                    openPager(diffView(files,{paint:p,title:which==='last'?'Changes of the last request':'Changes in this conversation',
+                        edit:file=>{if(!onPath('code')){return 'this needs VS Code\'s "code" command';}void openDiffs(base,[file]);return `opening ${file} in VS Code`;}}));
+                    await viewClosed;
+                }
+                say('\n'+stats.files.slice(0,30).map(f=>`  ${p.green(('+'+f.added).padStart(6))} ${p.red(('−'+f.removed).padEnd(6))} ${hyperlink(sanitize(f.path),renderer.link?.(f.path))}`).join('\n')
+                    +(stats.files.length>30?p.gray(`\n  … ${stats.files.length-30} more`):''));
+                say(flowItems([p.gray(`${stats.files.length} file${stats.files.length===1?'':'s'} changed since ${since}`),p.green('+'+stats.added)+' '+p.red('−'+stats.removed),
+                    p.accent('/diff --editor')+p.gray(' side by side'),p.accent('/rewind')+p.gray(' goes back')],p.gray(' · '),terminalWidth(stdout)-1,'  '));
                 continue;
             }
             if(command==='/permissions'){
@@ -2440,20 +2714,20 @@ export async function main(argv:string[]):Promise<number> {
                     if(choice==='add'){
                         const wanted=(await ask(p.gray('  Command (end with * for any arguments): ')))?.trim();
                         if(wanted&&isValidRule(wanted)){saveCommandRules(addRule(commandRules,wanted));}
-                        else if(wanted){stderr.write(pe.yellow('  A command with * must be one program and its arguments, without ; | > $ or quotes.')+'\n');}
+                        else if(wanted){warn(pe.yellow('  A command with * must be one program and its arguments, without ; | > $ or quotes.'));}
                         index=APPROVAL_KINDS.length;
                         continue;
                     }
                     if(choice==='save'){
                         updateWorkspaceSettings(opts.cwd,{approvals:[...approvals]});
-                        stdout.write(`${p.green(SYMBOLS.check)} Saved for ${tildify(opts.cwd)}: `+(approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', '):'ask for everything')+'\n');
+                        say(`${p.green(SYMBOLS.check)} Saved for ${tildify(opts.cwd)}: `+(approvals.size?[...approvals].map(k=>KIND_NAME[k]).join(', '):'ask for everything'));
                         break;
                     }
                     if(approvals.has(choice)){approvals.delete(choice);}else{approvals.add(choice);}
                     index=APPROVAL_KINDS.findIndex(k=>k.kind===choice);
                 }
                 const without=[...[...approvals].map(k=>KIND_NAME[k]),...commandRules];
-                stdout.write(p.gray(`  Without asking: ${without.length?truncate(without.join(', '),(stdout.columns||80)-20):'nothing'}`)+'\n');
+                say(p.gray(`  Without asking: ${without.length?truncate(without.join(', '),(stdout.columns||80)-20):'nothing'}`));
                 footer.render();
                 continue;
             }
@@ -2463,8 +2737,8 @@ export async function main(argv:string[]):Promise<number> {
                 for(;;){
                     const rules=new ProjectContext(opts.cwd,agent!.touchedFiles).rules;
                     if(!rules.length){
-                        stdout.write(p.gray('  No instruction or rule files yet. Codico reads AGENTS.md, .codico/instructions.md and .codico/rules/*.md here, and ~/.codico/AGENTS.md and ~/.codico/rules/*.md for every project. ')
-                            +p.accent('/newrule')+p.gray(' writes one.')+'\n');
+                        say(p.gray('  No instruction or rule files yet. Codico reads AGENTS.md, .codico/instructions.md and .codico/rules/*.md here, and ~/.codico/AGENTS.md and ~/.codico/rules/*.md for every project. ')
+                            +p.accent('/newrule')+p.gray(' writes one.'));
                         break;
                     }
                     const choice=await pick<number>({
@@ -2500,14 +2774,14 @@ export async function main(argv:string[]):Promise<number> {
                 try{answer=await agent!.complete(newRulePrompt(request,conversation),NEWRULE_SYSTEM,controller.signal);}
                 catch(error){
                     renderer.spinner.stop();
-                    stderr.write((controller.signal.aborted?pe.yellow('  Stopped'):pe.red('  Could not write the rule: '+friendlyError((error as Error).message,currentModel(),opts.ollamaUrl).title))+'\n');
+                    warn((controller.signal.aborted?pe.yellow('  Stopped'):pe.red('  Could not write the rule: '+friendlyError((error as Error).message,currentModel(),opts.ollamaUrl).title)));
                     continue;
                 }finally{running=undefined;renderer.spinner.stop();}
                 const named=/^\s*name:\s*([^\n]+)\n/i.exec(answer);
                 const slug=(named?.[1]??request).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,48)||'rule';
                 const body=(named?answer.slice(named[0].length):answer).replace(/^```(?:markdown|md)?\n([\s\S]*?)\n```\s*$/,'$1').trim()+'\n';
-                if(!body.trim()){stderr.write(pe.red('  The model wrote an empty rule; try again with more detail.')+'\n');continue;}
-                stdout.write('\n'+body.split('\n').map(line=>'    '+line).join('\n')+'\n');
+                if(!body.trim()){warn(pe.red('  The model wrote an empty rule; try again with more detail.'));continue;}
+                say('\n'+body.split('\n').map(line=>'    '+line).join('\n'));
                 const where=await pick<'project'|'global'|'cancel'>({title:`Save as ${slug}.md?`,choices:[
                     {value:'project',label:'For this project',hint:`.codico/rules/${slug}.md`},
                     {value:'global',label:'For every project',hint:`~/.codico/rules/${slug}.md`},
@@ -2522,19 +2796,19 @@ export async function main(argv:string[]):Promise<number> {
                     fs.writeFileSync(file,body);
                     const shown=where==='project'?path.relative(opts.cwd,file).replace(/\\/g,'/'):tildify(file);
                     stdout.write(`${p.green(SYMBOLS.check)} Saved ${hyperlink(shown,where==='project'?renderer.link?.(shown):undefined)} ${p.gray('· it applies from the next request · /rules lists it')}\n`);
-                }catch(error){stderr.write(pe.red(`  Could not save the rule: ${(error as Error).message}`)+'\n');}
+                }catch(error){warn(pe.red(`  Could not save the rule: ${(error as Error).message}`));}
                 continue;
             }
             if(command==='/sessions'){
                 if(!store){stdout.write('  Session storage disabled\n');continue;}
                 const list=store.list().slice(0,25);
-                if(!list.length){stdout.write(p.gray('  No saved sessions.')+'\n');}
+                if(!list.length){say(p.gray('  No saved sessions.'));}
                 for(const s of list){stdout.write(`  ${s.id===session?.id?p.accent(SYMBOLS.dot):' '} ${p.bold(s.id.slice(0,8))}  ${p.gray(new Date(s.updatedAt).toLocaleString())}  ${s.model}\n`);}
                 continue;
             }
             if(command==='/skills'){
-                stdout.write('  Project agents: '+(project.extensions.agents.map(x=>'@'+x.name).join(', ')||p.gray('(none)'))+'\n');
-                stdout.write('  Project skills: '+(project.extensions.skills.map(x=>'/'+x.name).join(', ')||p.gray('(none)'))+'\n');
+                say('  Project agents: '+(project.extensions.agents.map(x=>'@'+x.name).join(', ')||p.gray('(none)')));
+                say('  Project skills: '+(project.extensions.skills.map(x=>'/'+x.name).join(', ')||p.gray('(none)')));
                 continue;
             }
             if(command==='/mcp'){
@@ -2546,7 +2820,7 @@ export async function main(argv:string[]):Promise<number> {
                 session=store?.create(opts.model);
                 agent=makeAgent([]);
                 newConversation();
-                stdout.write(p.gray('  Started a new conversation'+(session?' '+session.id.slice(0,8):''))+'\n');
+                say(p.gray('  Started a new conversation'+(session?' '+session.id.slice(0,8):'')));
                 continue;
             }
             if(command==='/resume'){
@@ -2556,7 +2830,7 @@ export async function main(argv:string[]):Promise<number> {
                     // This folder's earlier conversations: favourites first, then the newest; typing filters them.
                     const all=store.list().filter(s=>s.id!==session?.id);
                     const recent=[...all.filter(s=>s.starred),...all.filter(s=>!s.starred)].slice(0,50);
-                    if(!recent.length){stdout.write(p.gray('  No earlier conversations in this folder.')+'\n');continue;}
+                    if(!recent.length){say(p.gray('  No earlier conversations in this folder.'));continue;}
                     const choices=recent.map(s=>({value:s.id,label:truncate(s.title.replace(/\s+/g,' ').trim()||s.id.slice(0,8),70),
                         hint:`${s.starred?'★ ':''}${timeAgo(s.updatedAt)} · ${s.requests} request${s.requests===1?'':'s'} · ${shortModel(s.model)}`}));
                     const chosen=await pick({title:'Which conversation?',choices,maxVisible:12,filter:true,
@@ -2574,7 +2848,7 @@ export async function main(argv:string[]):Promise<number> {
                     adoptMarks(match);
                     stdout.write(p.gray(`  Resumed ${match.id.slice(0,8)} · ${opts.model}`)+'\n\n');
                     showEarlier(match);
-                }catch(error){stderr.write(pe.red('  '+String((error as Error).message))+'\n');}
+                }catch(error){warn(pe.red('  '+String((error as Error).message)));}
                 continue;
             }
             if(command==='/model'&&restWords[0]==='plan'){
@@ -2588,15 +2862,15 @@ export async function main(argv:string[]):Promise<number> {
                     continue;
                 }
                 const problem=await modelProblem(value,opts.ollamaUrl);
-                if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
+                if(problem){say(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.'));}
                 opts.planModel=value;
-                stdout.write(`  Plan model: ${p.bold(value)}`+p.gray(' (this session; codico config set planModel keeps it)')+'\n');
+                say(`  Plan model: ${p.bold(value)}`+p.gray(' (this session; codico config set planModel keeps it)'));
                 continue;
             }
             if(command==='/model'){
                 if(!rest){await chooseModel('Which model should Codico use?',true);continue;}
                 const problem=await modelProblem(rest,opts.ollamaUrl);
-                if(problem){stdout.write(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.')+'\n');}
+                if(problem){say(p.yellow(`  ! ${problem}`)+p.gray(' Using it anyway.'));}
                 persist();opts.model=rest;
                 agent=makeAgent(agent!.history);
                 if(session){session.model=rest;persist();}
@@ -2605,19 +2879,19 @@ export async function main(argv:string[]):Promise<number> {
             if(command==='/effort'){
                 const levels=[{value:'low' as const,label:'Low',hint:'quick answers, fewer tokens'},{value:'medium' as const,label:'Medium',hint:'the usual'},{value:'high' as const,label:'High',hint:'hard bugs and design work · slower, more tokens'}];
                 const typedLevel=levels.find(level=>level.value===rest.toLowerCase())?.value;
-                if(rest&&!typedLevel){stderr.write(pe.yellow('  Use /effort low, medium or high, or just /effort to choose from a list')+'\n');continue;}
+                if(rest&&!typedLevel){warn(pe.yellow('  Use /effort low, medium or high, or just /effort to choose from a list'));continue;}
                 const level=typedLevel??await pick({title:'How hard should the model think?',choices:levels.map(choice=>({...choice,current:choice.value===opts.effort}))});
                 if(!level){continue;}
                 opts.effort=level;
                 agent=makeAgent(agent!.history);
                 if(!typedLevel){try{setUserConfig('effort',level);}catch{/* only this session then */}}
-                stdout.write(`  ${p.green(SYMBOLS.check)} Effort: ${p.bold(level)}`+p.gray(typedLevel?' (this session; codico config set effort keeps it)':' · saved as your default · models that do not reason ignore it')+'\n');
+                say(`  ${p.green(SYMBOLS.check)} Effort: ${p.bold(level)}`+p.gray(typedLevel?' (this session; codico config set effort keeps it)':' · saved as your default · models that do not reason ignore it'));
                 continue;
             }
             if(command==='/mode'){
                 const aliases:Record<string,ChatMode>={ask:'ask',read:'ask','read-only':'ask',plan:'plan',agent:'agent',all:'agent',run:'agent',edit:'edits',edits:'edits',auto:'auto',yolo:'auto'};
                 const next=rest?aliases[rest.toLowerCase()]:await chooseMode('How should Codico work?');
-                if(rest&&!next){stderr.write(pe.yellow('  Use /mode ask, plan, agent or auto, or just /mode to choose from a list')+'\n');continue;}
+                if(rest&&!next){warn(pe.yellow('  Use /mode ask, plan, agent or auto, or just /mode to choose from a list'));continue;}
                 if(!next){continue;}
                 applyMode(next);
                 if(rest){stdout.write(`  ${p.green(SYMBOLS.check)} ${MODE_LABEL[next]}\n`);}
@@ -2631,16 +2905,16 @@ export async function main(argv:string[]):Promise<number> {
                 try{
                     const done=await agent!.compact(controller.signal);
                     renderer.spinner.stop();
-                    if(!done){stdout.write(p.gray('  Nothing to compact yet.')+'\n');}
+                    if(!done){say(p.gray('  Nothing to compact yet.'));}
                     persist();
                 }catch(error){
                     renderer.spinner.stop();
-                    stderr.write((controller.signal.aborted?pe.yellow('  Compaction interrupted'):pe.red('  Compaction failed: '+friendlyError((error as Error).message,opts.model,opts.ollamaUrl).title))+'\n');
+                    warn((controller.signal.aborted?pe.yellow('  Compaction interrupted'):pe.red('  Compaction failed: '+friendlyError((error as Error).message,opts.model,opts.ollamaUrl).title)));
                 }finally{running=undefined;}
                 continue;
             }
             if(command==='/init'){
-                if(opts.permissions==='read'){stderr.write(pe.yellow('  /init writes AGENTS.md; switch to Agent first (shift+tab or /mode agent)')+'\n');continue;}
+                if(opts.permissions==='read'){warn(pe.yellow('  /init writes AGENTS.md; switch to Agent first (shift+tab or /mode agent)'));continue;}
                 await converse(await run(INIT_PROMPT+(rest?'\n\nAlso: '+rest:'')));
                 continue;
             }
@@ -2649,14 +2923,14 @@ export async function main(argv:string[]):Promise<number> {
                 continue;
             }
             if(command==='/plan'||command==='/review'){
-                if(!rest){stderr.write(pe.yellow(`  Usage: ${command} <task>`+(command==='/plan'?' · /plan run [file] carries out a saved plan':''))+'\n');continue;}
+                if(!rest){warn(pe.yellow(`  Usage: ${command} <task>`+(command==='/plan'?' · /plan run [file] carries out a saved plan':'')));continue;}
                 if(command==='/plan'){planReady=false;await planFlow(rest);}
                 else{await converse(await run(REVIEW_PROMPT+'\n\n'+rest));}
                 continue;
             }
             if(command.startsWith('/')&&!project.extensions.skills.some(s=>command==='/'+s.name)&&!startsWithPath(prompt)){
                 const meant=closestCommand(command,[...COMMAND_INFO.map(c=>c.name),...project.extensions.skills.map(s=>'/'+s.name)]);
-                stderr.write(pe.yellow(`  Unknown command ${truncate(command,40)}.`)+(meant?` Did you mean ${pe.accent(meant)}?`:pe.gray(' Type /help for the list.'))+'\n');
+                warn(pe.yellow(`  Unknown command ${truncate(command,40)}.`)+(meant?` Did you mean ${pe.accent(meant)}?`:pe.gray(' Type /help for the list.')));
                 continue;
             }
             if(opts.plan){await planFlow(prompt);continue;}
@@ -2670,7 +2944,7 @@ export async function main(argv:string[]):Promise<number> {
         releaseTerminal();
         const message=error instanceof Error?error.message:String(error);
         if(opts.json){stdout.write(JSON.stringify({type:'error',message})+'\n');}
-        else if(!(error as {reported?:boolean}).reported){stderr.write('codico: '+message+'\n');}
+        else if(!(error as {reported?:boolean}).reported){warn('codico: '+message);}
         return 1;
     }finally{
         renderer.spinner.stop();

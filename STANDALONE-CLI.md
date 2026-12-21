@@ -82,11 +82,11 @@ Answers stream live with Markdown rendering. Each tool call is one line with a s
 | **Esc** (or `n`) | Deny |
 | **Ctrl+C** | Deny and stop Codico |
 | **Tab** | Deny and say why: type what to do instead in the box; Codico reads it with the refusal and tries again |
-| `v` | See all of it, when a change or a command is too long for the screen (the card says how many lines are not shown) |
+| `v` | See all of it. A file change opens with line numbers, next to the file as it is now; a command that is too long for the card (it says how many lines are not shown) opens in full |
 | `e` | Change it before it happens. A file change opens in your editor (`$VISUAL`, `$EDITOR`, VS Code, else Notepad or vi): save and close it, and your version is written. A command is put in the box to edit: Enter runs your version. Codico is told what you changed |
 | `a` | On a command: choose what never asks again. This exact command or, for well-known build and test tools, the command with any arguments (`npm test *`), in this folder; or every command until Codico closes. On anything else: approve, and stop asking for that kind of action this session (file edits, MCP tools, browser actions or web pages). `/permissions` shows and changes them |
 
-Only keys pressed after the approval appears count, one at a time, so text typed while Codico works or pasted can never approve anything.
+Only keys pressed after the approval appears count, one at a time, so text typed while Codico works or pasted can never approve anything. When an approval takes the place of a view or menu you were in, it waits a moment before it takes keys.
 
 | Input | Effect |
 | --- | --- |
@@ -94,6 +94,8 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | `@path/file.ts`, `@path/file.ts:10-40`, `@src/components` | Attach a file, some of its lines, or the list of a folder's files (read through the same workspace guard as the tools) |
 | Ctrl+V, or a file dropped on the terminal | Attach a screenshot or an image (see [Attaching files and images](#attaching-files-and-images)) |
 | Ctrl+R | Search what you typed before |
+| Ctrl+P (or F1, Alt+P) | Find any command, setting, shortcut, skill or earlier conversation |
+| Ctrl+F (or Alt+/) | Search the conversation and move through it |
 | `!git status` | Run a command yourself; its output is shared with your next message |
 | `/` | Open the command menu |
 | line ending in `\` | Continue the prompt on the next line |
@@ -102,7 +104,8 @@ Only keys pressed after the approval appears count, one at a time, so text typed
 | typing during a turn | Message Codico while it works (see below); `!command` runs at once |
 | Esc | Stop the turn (when the box is empty) |
 | Esc Esc | In the empty box: go back to before an earlier request (`/rewind`). With text in the box: clear it |
-| Ctrl+O | What commands printed, the files read and the diffs, in full |
+| Ctrl+O | The latest step in full: what a command printed (also while it runs), a file that was read, a diff |
+| Alt+M | The next of your favourite models |
 | Ctrl+T | Codico's task list, pinned above the box while it works: one line, or all of it |
 | Ctrl+C | Interrupt the turn; at an empty prompt, press twice to quit (`exit` also quits) |
 
@@ -120,8 +123,7 @@ When a reply reaches the model's output limit, Codico runs none of its tool call
 move between its lines, then through history. Pasted text stays one message. Typing `/` lists the matching commands
 under the box and `@` the matching files and agents: ↑↓ to choose, Tab or Enter to take one, Esc to hide the list. `?` in
 the empty box lists every shortcut. Ctrl+R searches what you typed before, in any folder: type a few words, ↑↓ to choose,
-Enter to put it in the box. Ctrl+O opens what commands printed, the files read and the diffs in full
-(↑↓ to scroll, Esc to close), Ctrl+L clears the screen, Ctrl+Z goes back to the shell for a moment (`fg` returns; not on
+Enter to put it in the box. Ctrl+L clears the screen, Ctrl+Z goes back to the shell for a moment (`fg` returns; not on
 Windows), Ctrl+D quits.
 
 **The status line** under the box shows the mode and the keys that apply now; on the right, what this conversation
@@ -149,18 +151,61 @@ When a task needs more than its step budget (50 model requests per turn by defau
 
 On Windows, commands run in `cmd.exe`; the model is told so, and output in the console's code page (accented messages from `cmd.exe` and `dir`) is decoded correctly.
 
+### Finding your way
+
+**Ctrl+P** opens one list of everything: commands, settings, themes, modes, shortcuts, skills, favourite models and earlier
+conversations. Type a few letters to narrow it, Enter to choose. It also opens while Codico works; what it prints, or needs
+approval for, waits until the list closes.
+
+**The conversation in full screen** (Ctrl+F to search it, Ctrl+O for the latest step) shows what you asked, the answers and
+every step folded to one line. **`/diff`** shows changes the same way, and `/help` the help. In these views:
+
+| Key | Effect |
+| --- | --- |
+| ↑↓, PgUp PgDn, Home End | Scroll |
+| `/` | Search: type, Enter, then `n` and `N` for the next match and the one before. A step that holds the text opens |
+| ← → | The previous or next message (conversation) or change (diff) |
+| Tab, Shift+Tab | The next step or file, or the one before |
+| Enter | Open or fold it |
+| `a`, `c` | In the conversation: open every step; copy the chosen step's output, or the latest answer |
+| `s`, `e` | In a diff: before and after side by side (from 70 columns); open the file's diff in VS Code |
+| Esc | End the search, or close |
+
+What Codico does meanwhile keeps coming in, and an approval closes the view.
+
+**`/copy`** copies the latest answer, `/copy code` only its code. Over SSH, and where the system has no clipboard tool, the
+terminal is asked to do it.
+
+**Colours.** `/theme` tries them on as you move through the list: Codico, Light, High contrast, Colour-blind friendly (added
+is blue and removed is orange), Amber, Violet and Plain (bold and dim only). Without a choice, Codico asks the terminal
+for its background and takes Light on a light one. `codico config set accent "#ff8800"` sets an accent of your own.
+`NO_COLOR` and `--no-color` turn colours off.
+
+**Shortcuts of your own.** `/keys` lists the shortcuts and gives any of them another key (kept in `~/.codico/keys.json`; an
+empty list there turns one off). VS Code's terminal keeps Ctrl+P, Ctrl+F, Ctrl+J and F1 for the editor, so the hints there
+name the other keys: Alt+P, Alt+/ and Alt+Enter.
+
+**Settings.** `/settings` shows them all with their values and changes them, for now and for later sessions;
+`/settings maxSteps` goes straight to one. They are the ones of `codico config`.
+
 ### Commands
 
 | Command | Does |
 | --- | --- |
-| `/model [id]` | Choose the model from a list (or set it by ID); keeps the conversation and saves it as the default |
+| `/model [id]` | Choose the model from a list (or set it by ID); keeps the conversation and saves it as the default. Type to filter; Tab marks a favourite ★, which is then listed first and reached with Alt+M |
 | `/model plan [id\|off]` | The model that writes plans (see [Modes](#modes)) |
 | `/effort [low\|medium\|high]` | How hard the model thinks: chosen from the list it becomes the default, typed it is for this session |
 | `/mode [ask\|plan\|agent\|auto]` | Switch mode |
 | `/plan <task>` | Plan read-only, then approve the plan to carry it out |
 | `/plan run [file]` | Carry out a saved plan (without a file: choose one of `.codico/plans/`) |
 | `/review <task>` | Review code for bugs and risks |
-| `/diff [last\|git] [paths] [--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git; `--editor` opens them side by side in VS Code |
+| `/diff [last\|git] [paths] [--print\|--editor]` | What changed in the files: in this conversation, in the last request, or uncommitted in git. Opens in full screen; `--print` puts it in the transcript, `--editor` opens the files side by side in VS Code |
+| `/find [words]` | Search the conversation, and move through it |
+| `/copy [code]` | Copy the latest answer, or only its code |
+| `/palette` | Find any command, setting, shortcut or conversation (Ctrl+P) |
+| `/theme [name\|auto]` | Choose the colours |
+| `/settings [name]` | See and change Codico's settings |
+| `/keys` | Choose the keys for the shortcuts |
 | `/init` | Write an `AGENTS.md` that explains the project to agents (needs Agent) |
 | `/new`, `/clear` | Start a new conversation |
 | `/sessions`, `/resume [id-prefix\|last]` | List or reopen saved conversations (`codico -c` continues the latest) and show their latest part again; the `/resume` list shows favourites first and filters as you type |
@@ -197,9 +242,11 @@ and goes back to before the one you choose:
 `/redo` takes back the files of a rewind. After `/compact`, the conversation before the summary can no longer be gone
 back to; its files still can.
 
-**`/diff`** shows what this conversation changed in the files, as a diff, with a count per file. `/diff last` shows the
-last request's changes, `/diff git` everything uncommitted in git (with untracked files), and paths narrow any of them
-(`/diff src/api`). `--editor` opens each changed file side by side in VS Code (as it was, and as it is now) instead.
+**`/diff`** shows what this conversation changed in the files, in full screen with line numbers, and leaves a count per
+file in the transcript. `/diff last` shows the last request's changes, `/diff git` everything uncommitted in git (with
+untracked files), and paths narrow any of them (`/diff src/api`). `--print` puts the diff in the transcript instead, and
+`--editor` opens each changed file side by side in VS Code (as it was, and as it is now). [Finding your
+way](#finding-your-way) lists the keys.
 
 ### Attaching files and images
 

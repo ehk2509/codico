@@ -1,7 +1,16 @@
 /** Arrow-key picker for the terminal. Works alongside an active readline interface. */
 import { Paint, SYMBOLS, displayWidth, truncate } from './ansi';
 
-export interface Choice<T> { label: string; value: T; hint?: string; current?: boolean }
+export interface Choice<T> {
+    label: string;
+    value: T;
+    hint?: string;
+    current?: boolean;
+    /** What kind of entry it is, at the right edge (a list that mixes several). */
+    tag?: string;
+    /** A mark before the label (★ for a favourite). */
+    mark?: string;
+}
 
 interface KeyInput {
     on(event: 'keypress', listener: (text: string | undefined, key: Key | undefined) => void): unknown;
@@ -29,13 +38,39 @@ export interface SelectOptions<T> {
     onClose?: (line: string) => void;
     /** Leave no line behind (a menu shown again after each choice). */
     quiet?: boolean;
+    /** Lines shown under the list for the highlighted choice. */
+    preview?: (choice: Choice<T>) => string[];
+    /** Told when another choice is highlighted, before it is drawn. */
+    onMove?: (choice: Choice<T>) => void;
+    /** Keys the list has of its own: true when one did something (the choices may have changed in place). */
+    onKey?: (text: string | undefined, key: Key | undefined, choice: Choice<T> | undefined) => boolean;
 }
 
-/** The choices whose label or hint contains every typed word (case ignored), in their order. */
+/**
+ * The choices whose label, hint or tag contains every typed word (case ignored): those whose label starts
+ * with what was typed first, then those with it in the label, then the others. When there are none, those
+ * that have the letters in their order ("snt55" for Claude Sonnet 5.5).
+ */
 export function filterChoices<T>(choices: Choice<T>[], query: string): Choice<T>[] {
-    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const typed = query.toLowerCase().trim();
+    const words = typed.split(/\s+/).filter(Boolean);
     if (!words.length) { return choices; }
-    return choices.filter(c => { const text = (c.label + ' ' + (c.hint ?? '')).toLowerCase(); return words.every(w => text.includes(w)); });
+    const ranked = choices.flatMap((choice, at) => {
+        const label = choice.label.toLowerCase();
+        const all = `${label} ${choice.hint ?? ''} ${choice.tag ?? ''}`.toLowerCase();
+        if (!words.every(word => all.includes(word))) { return []; }
+        const starts = label.split(/[^\p{L}\p{N}]+/u).some(part => part.startsWith(words[0]));
+        return [{ choice, at, rank: label.startsWith(typed) || label.startsWith('/' + typed) ? 0 : !words.every(word => label.includes(word)) ? 3 : starts ? 1 : 2 }];
+    });
+    if (ranked.length) { return ranked.sort((a, b) => a.rank - b.rank || a.at - b.at).map(item => item.choice); }
+    const letters = words.join('');
+    if (letters.length < 3) { return []; }
+    return choices.filter(choice => {
+        const label = choice.label.toLowerCase();
+        let at = 0;
+        for (const letter of letters) { at = label.indexOf(letter, at) + 1; if (!at) { return false; } }
+        return true;
+    });
 }
 
 /**
@@ -78,19 +113,26 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
         top = Math.max(0, Math.min(top, shown.length - visible));
         // Every row must fit on one terminal line, or the menu cannot redraw itself in place.
         const width = (out.columns || 80) - 1;
+        // The hints start in one column; after a long label they start further on.
+        const wide = (c: Choice<T>): number => displayWidth(c.label) + (c.mark ? 2 : 0) + (c.current ? 2 : 0);
+        const column = Math.max(0, ...shown.filter(c => c.hint).map(wide).filter(size => size <= Math.min(22, width / 2)));
         const search = options.filter ? (query ? ` ${p.accent('› ' + query)}` : p.gray('  (type to filter)')) : '';
         const lines = [truncate(`${p.accent('?')} ${p.bold(options.title)}${search}`, width)];
         if (!shown.length) { lines.push(p.gray('    nothing matches')); }
         for (let i = top; i < top + visible && i < shown.length; i++) {
             const c = shown[i];
             const active = i === index;
-            const number = i < 9 && !options.filter ? `${i + 1}.` : '  ';
+            const number = options.filter ? '' : i < 9 ? `${i + 1}. ` : '   ';
             const mark = c.current ? p.green(' ' + SYMBOLS.check) : '';
             const box = !many ? '' : marked.has(c) ? p.green('[✓] ') : '[ ] ';
-            const label = box + (active ? p.accent(p.bold(c.label)) : c.label);
-            const hint = c.hint ? p.gray('  ' + c.hint) : '';
-            lines.push(truncate(`${active ? p.accent(SYMBOLS.prompt) : ' '} ${p.gray(number)} ${label}${mark}${hint}`, width));
+            const label = box + (c.mark ? p.yellow(c.mark) + ' ' : '') + (active ? p.accent(p.bold(c.label)) : c.label);
+            const hint = c.hint ? p.gray(' '.repeat(Math.max(0, column - wide(c)) + 2) + c.hint) : '';
+            const row = `${active ? p.accent(SYMBOLS.prompt) : ' '} ${p.gray(number)}${label}${mark}${hint}`;
+            if (!c.tag || width < 50) { lines.push(truncate(row, width)); continue; }
+            const fitted = truncate(row, width - displayWidth(c.tag) - 2);
+            lines.push(fitted + ' '.repeat(Math.max(2, width - displayWidth(fitted) - displayWidth(c.tag))) + p.gray(c.tag));
         }
+        if (options.preview && shown[index]) { for (const line of options.preview(shown[index])) { lines.push(truncate(line, width)); } }
         const more = shown.length > visible ? `${index + 1}/${shown.length} · ` : '';
         lines.push(truncate(p.gray(`  ${more}${options.footer ?? (many ? '↑↓ to move · space to mark · enter when done · esc to cancel' : '↑↓ to move · enter to choose · esc to cancel')}`), width));
         out.write(lines.join('\n') + '\n');
@@ -117,17 +159,27 @@ function menu<T>(input: KeyInput, out: Out, paint: Paint, options: SelectOptions
             if (c) { finish(many && marked.size ? options.choices.filter(choice => marked.has(choice)) : [c]); }
         };
         const mark = (): void => { const c = shown[index]; if (c) { if (!marked.delete(c)) { marked.add(c); } render(); } };
-        const refilter = (): void => { shown = filterChoices(options.choices, query); index = 0; top = 0; render(); };
+        const refilter = (): void => { shown = filterChoices(options.choices, query); index = 0; top = 0; moved(); render(); };
+        const moved = (): void => { if (shown[index]) { options.onMove?.(shown[index]); } };
+        const move = (to: number): void => { index = to; moved(); render(); };
         const onKey = (text: string | undefined, key: Key | undefined): void => {
             const name = key?.name;
             const count = Math.max(1, shown.length);
             // Pasted text can filter the list, but a line break in it is not an Enter.
             if (name === 'paste-start' || name === 'paste-end') { pasting = name === 'paste-start'; return; }
             if (pasting && !(options.filter && text && text >= ' ')) { return; }
-            if (name === 'up' || (!options.filter && text === 'k')) { index = (index - 1 + count) % count; render(); }
-            else if (name === 'down' || (!options.filter && text === 'j') || (name === 'tab' && !key?.shift)) { index = (index + 1) % count; render(); }
-            else if (name === 'pageup') { index = Math.max(0, index - visibleRows()); render(); }
-            else if (name === 'pagedown') { index = Math.min(count - 1, index + visibleRows()); render(); }
+            // Taken before the list may be arranged anew: the same entry stays highlighted, wherever it is then.
+            const value = shown[index]?.value;
+            if (!pasting && options.onKey?.(text, key, shown[index])) {
+                shown = filterChoices(options.choices, query);
+                index = Math.max(0, shown.findIndex(c => c.value === value));
+                render();
+                return;
+            }
+            if (name === 'up' || (!options.filter && text === 'k')) { move((index - 1 + count) % count); }
+            else if (name === 'down' || (!options.filter && text === 'j') || (name === 'tab' && !key?.shift)) { move((index + 1) % count); }
+            else if (name === 'pageup') { move(Math.max(0, index - visibleRows())); }
+            else if (name === 'pagedown') { move(Math.min(count - 1, index + visibleRows())); }
             else if (many && name === 'space') { mark(); }
             else if (name === 'return' || name === 'enter') { choose(); }
             else if (name === 'escape' || (key?.ctrl && name === 'c') || (!options.filter && text === 'q')) { finish(undefined); }

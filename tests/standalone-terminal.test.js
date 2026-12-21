@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { KEYS, ctrl, paste, fakeModel, start, tempDir, shellEscaped } = require('./helpers/terminalSession.js');
+const { KEYS, ctrl, paste, fakeModel, start, tempDir, shellEscaped, plain } = require('./helpers/terminalSession.js');
+const { displayWidth } = require('../dist/standalone.js');
 
 const hasGit = cp.spawnSync('git', ['--version']).status === 0;
 const READY = /\? shortcuts/;
@@ -49,7 +50,7 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       assert.equal(shown + Number(card[1]), 200, 'the lines shown and the lines counted are all 200');
       await session.send(paste('yes to all of it\r'));
       await session.send('v');
-      await session.until(/1–\d+ of 200 lines/, 'the full view');
+      await session.until(/The proposed change · 1 file · \+200 −0[\s\S]* 1 \+ export const value1 = 1;/, 'the full view, with line numbers');
       await session.send(KEYS.end);
       await session.until(/value200 = 200;/, 'its last line');
       await session.send('q');
@@ -58,7 +59,7 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.until(/Made it\./, 'the end of the turn');
       assert.equal(fs.readFileSync(path.join(cwd, 'values.txt'), 'utf8'), long);
       await session.send(ctrl('o'));
-      await session.until(/Write\(values\.txt\)[\s\S]*of \d+ lines/, 'the tool output in full');
+      await session.until(/▾ \S+ Write\(values\.txt\) {2}\+200 −0\s+\+export const value1 = 1;/, 'the step, open');
       await session.send(KEYS.esc);
     }),
 
@@ -71,8 +72,15 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.until(/Allow this command\?[\s\S]*enter approve/, 'the first approval');
       await session.send(KEYS.enter);
       await session.send(ctrl('o'));
-      await session.until(/Read\(readme\.txt\)[\s\S]*the text of the file/, 'the view, while the command runs');
+      await session.until(/▸ \S+ Read\(readme\.txt\)[\s\S]*▾ … Bash\([\s\S]*no output yet/, 'the view, while the command runs');
+      await session.send('a');
+      await session.until(/▾ \S+ Read\(readme\.txt\)[\s\S]*the text of the file/, 'every step open');
       await session.until(/Completed with no output[\s\S]*Allow this change\?\s+Write last\.txt[\s\S]*enter approve/, 'the result and the next approval');
+      // An Enter meant for the view that was open a moment ago does not approve what took its place.
+      await session.send(KEYS.enter);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      assert.ok(!fs.existsSync(path.join(cwd, 'last.txt')), 'not approved by it');
+      await new Promise(resolve => setTimeout(resolve, 600));
       await session.send(KEYS.enter);
       await session.until(/All three done\./, 'the end of the turn');
       assert.ok(fs.existsSync(path.join(cwd, 'last.txt')));
@@ -319,12 +327,140 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       const { session } = await setUp(t, { cwd, home, args: ['--resume', id, '--ollama-url', first.url, '--allow-edits', '--allow-commands'] });
       await session.until(/❯ make the note\s+● Write\(notes\/zebra\.md\)\s+Note made\.\s+❯ and a question\s+A short answer\.\s+── 2 requests restored/, 'the earlier conversation');
       await session.type('/diff', KEYS.enter);
-      await session.until(/\+# Zebra/, 'what it changed');
+      await session.until(/Changes in this conversation · 1 file · \+1 −0[\s\S]*1 \+ # Zebra/, 'what it changed');
+      await session.send(KEYS.esc);
+      await session.until(/\+1 −0 +notes\/zebra\.md/, 'the list of files');
+      await session.type('/diff --print', KEYS.enter);
+      await session.until(/\+# Zebra/, 'the same in the transcript');
       await session.type('/undo', KEYS.enter);
       await session.until(/Going back to before "make the note" changes:\s+delete\s+notes\/zebra\.md/, 'the request that changed something');
       await session.send(KEYS.enter);
       await session.until(/Put back: 1 file/, 'the undo');
       assert.equal(fs.existsSync(path.join(cwd, 'notes', 'zebra.md')), false);
+    }),
+
+    t.test('ctrl+p finds commands, settings and shortcuts; a theme and a key of one\'s own are kept', async t => {
+      const { home, session } = await setUp(t);
+      const settings = () => JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8'));
+      await session.until(READY, 'the prompt');
+      await session.send(ctrl('p'));
+      await session.until(/Find[\s\S]*\/model[\s\S]*type to filter/, 'the list');
+      await session.type('amber');
+      await session.until(/❯ Theme: Amber/, 'the theme');
+      await session.send(KEYS.enter);
+      await session.until(/Theme: Amber/, 'the choice');
+      assert.equal(settings().theme, 'amber');
+      await session.type('/keys', KEYS.enter);
+      await session.until(/Search the conversation +ctrl\+f/, 'the shortcuts');
+      await session.send('2');
+      await session.until(/Press the new key for "search the conversation"/, 'the question for the key');
+      await session.send('x');
+      await session.until(/Use ctrl or alt with a letter/, 'that x is for typing');
+      await session.send(KEYS.enter);
+      await session.until(/Press the new key/, 'the question again');
+      await session.send(ctrl('g'));
+      await session.until(/❯ 2\. Search the conversation +ctrl\+g · yours/, 'the new key');
+      await session.send(KEYS.esc);
+      await session.type('hello', KEYS.enter);
+      await session.until(/A short answer\.[\s\S]*Done/, 'an answer');
+      await session.send(ctrl('g'));
+      await session.until(/Conversation · 1 request[\s\S]*search ❯/, 'the conversation');
+      await session.type('SHORT', KEYS.enter);
+      await session.until(/"short" 1 of 1/, 'what was found');
+      await session.send(KEYS.esc);
+      await session.send(KEYS.esc);
+      await session.type('/settings maxSteps', KEYS.enter);
+      await session.until(/maxSteps \(now 50/, 'the question for the value');
+      await session.type('70', KEYS.enter);
+      await session.until(/maxSteps: 70/, 'the setting');
+      assert.equal(settings().maxSteps, 70);
+      await session.type('/settings nothing', KEYS.enter);
+      await session.until(/No setting "nothing"/, 'the names there are');
+    }),
+
+    t.test('models marked with tab come first, and alt+m goes through them', async t => {
+      const { home, requests, session } = await setUp(t, { models: ['test-model', 'alpha', 'beta', 'gamma'] });
+      await session.until(READY, 'the prompt');
+      await session.type('/model', KEYS.enter);
+      await session.until(/gamma/, 'the list');
+      await session.type('gam');
+      await session.send(KEYS.tab);
+      await session.until(/★ gamma/, 'the star');
+      await session.send(ctrl('c'));
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8')).favoriteModels, ['ollama/gamma']);
+      await session.send('\x1bm');
+      await session.until(/model: gamma/, 'the model');
+      await session.type('hello', KEYS.enter);
+      await session.until(/A short answer\./, 'an answer');
+      assert.equal(requests.at(-1).model, 'gamma');
+      await session.type('/model', KEYS.enter);
+      await session.until(/❯ ★ gamma/, 'the favourite first');
+    }),
+
+    t.test('a menu opened while Codico works: what is printed and asked meanwhile waits for it', async t => {
+      const cwd = tempDir(t, 'codico-term-');
+      fs.writeFileSync(path.join(cwd, 'readme.txt'), 'the text of the file\n');
+      const { session } = await setUp(t, { cwd });
+      await session.until(READY, 'the prompt');
+      await session.type('do three things', KEYS.enter);
+      await session.until(/Allow this command\?[\s\S]*enter approve/, 'the first approval');
+      await session.send(KEYS.enter);
+      await session.send(ctrl('p'));
+      await session.until(/type to filter/, 'the menu, while the command runs');
+      const from = session.text().length;
+      await new Promise(resolve => setTimeout(resolve, 2200));
+      assert.doesNotMatch(session.text().slice(from), /Completed|Allow/, 'nothing is drawn into the menu');
+      await session.send(KEYS.esc);
+      await session.until(/Completed with no output[\s\S]*Allow this change\?\s+Write last\.txt[\s\S]*enter approve/, 'what waited');
+      await new Promise(resolve => setTimeout(resolve, 900));
+      await session.send(KEYS.enter);
+      await session.until(/All three done\./, 'the end of the turn');
+    }),
+
+    t.test('the colours suit the background the terminal names; its answer is not typed', async t => {
+      const answer = '\x1b]11;rgb:ffff/ffff/ffff\x07';
+      const env = { NO_COLOR: '', FORCE_COLOR: '1', COLORTERM: 'truecolor' };
+      const { session } = await setUp(t, { env });
+      for (let i = 0; i < 200 && !session.raw().includes('\x1b]11;?\x07'); i++) { await new Promise(resolve => setTimeout(resolve, 10)); }
+      await session.send(answer);
+      await session.until(READY, 'the prompt');
+      assert.match(session.raw(), /\x1b\[38;2;5;80;174m/, 'the accent of the light theme');
+      assert.doesNotMatch(session.text(), /rgb:/);
+      await session.type('hello', KEYS.enter);
+      await session.until(/agent ❯ hello\s[\s\S]*A short answer\./, 'the answer to exactly that');
+      // A theme that was chosen stays, and the terminal is not asked.
+      const home = tempDir(t, 'codico-term-home-');
+      fs.mkdirSync(path.join(home, '.codico'));
+      fs.writeFileSync(path.join(home, '.codico', 'config.json'), '{"theme":"amber"}');
+      const chosen = (await setUp(t, { env, home })).session;
+      await chosen.until(READY, 'the prompt');
+      assert.doesNotMatch(chosen.raw(), /\x1b\]11;\?/);
+      assert.match(chosen.raw(), /\x1b\[38;2;255;193;77m/, 'the accent of Amber');
+    }),
+
+    t.test('in a narrow terminal nothing is wider than it', async t => {
+      await Promise.all([68, 50].map(async columns => {
+        const { session } = await setUp(t, { columns });
+        await session.until(READY, 'the prompt');
+        await session.send('?');
+        await session.until(/more: \/help/, 'the shortcuts');
+        await session.send(KEYS.esc);
+        await session.type('make the note', KEYS.enter);
+        await session.until(/Allow this change\?[\s\S]*esc deny/, 'the approval');
+        await session.send(KEYS.enter);
+        await session.until(/Note made\./, 'the reply');
+        for (const [command, seen] of [['/help', /Just say what/], ['/status', /max steps/], ['/settings', /accent/], ['/diff', /Zebra|has not changed/]]) {
+          await session.until(READY, 'the prompt');
+          await session.type(command, KEYS.enter);
+          await session.until(seen, command);
+          await session.send(KEYS.esc);
+        }
+        // Each row as it was drawn: from one placing of the cursor, or line break, to the next.
+        // eslint-disable-next-line no-control-regex
+        const rows = session.raw().split(/\x1b\[\d*(?:;\d+)?[HA]|\x1b[78]|\r|\n/).map(row => plain(row));
+        const wide = rows.filter(row => displayWidth(row) > columns);
+        assert.deepEqual(wide.map(row => row.trim()).filter(row => !/^\S+$/.test(row)), [], `at ${columns} columns`);
+      }));
     }),
 
     t.test('a new size draws the screen again, without the old input box', async t => {

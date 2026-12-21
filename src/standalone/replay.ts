@@ -13,21 +13,24 @@ import { Paint, SYMBOLS, hyperlink, sanitize, truncate } from './tui/ansi';
 import { MarkdownStream } from './tui/markdown';
 import { PATH_TOOLS, toolLabel } from './tui/renderer';
 
-export type ReplayItem = { kind: 'you'; text: string } | { kind: 'codico'; text: string } | { kind: 'tool'; tool: string; argument: string };
+export type ReplayItem = { kind: 'you'; text: string; place: number } | { kind: 'codico'; text: string }
+    /** `output`: its result, when the history has it apart. */
+    | { kind: 'tool'; tool: string; argument: string; output?: string };
 
 /** What a conversation holds, as a person saw it. `marks` give what was typed where Codico added to it. */
 export function replayItems(history: ChatMessage[], marks: RequestMark[] = []): ReplayItem[] {
     const typed = new Map(marks.filter(mark => mark.history !== undefined).map(mark => [mark.history!, mark.typed ?? mark.label]));
     const items: ReplayItem[] = [];
-    const tool = (call: ToolCall | string | null): void => {
-        if (call && typeof call !== 'string') { items.push({ kind: 'tool', tool: call.type, argument: toolArgument(call) }); }
+    const results = new Map(history.filter(message => message.role === 'tool').map(message => [(message as { toolCallId?: string }).toolCallId, messageText(message)]));
+    const tool = (call: ToolCall | string | null, id?: string): void => {
+        if (call && typeof call !== 'string') { items.push({ kind: 'tool', tool: call.type, argument: toolArgument(call), output: id === undefined ? undefined : results.get(id) }); }
     };
     history.forEach((message, index) => {
         if (message.role === 'user') {
             const known = typed.get(index);
             const text = known ?? (isUserRequest(message) ? userRequestText(message, 2000).split(/\n\n\[(?:Piped input|Attached by the user)/)[0] : '');
             // Codico's own notes to the model ([The user ran a command…], [Tool Results]) are not what the person said.
-            if (text.trim() && (known !== undefined || !text.startsWith('['))) { items.push({ kind: 'you', text: text.trim() }); }
+            if (text.trim() && (known !== undefined || !text.startsWith('['))) { items.push({ kind: 'you', text: text.trim(), place: index }); }
             return;
         }
         if (message.role !== 'assistant') { return; }
@@ -35,8 +38,8 @@ export function replayItems(history: ChatMessage[], marks: RequestMark[] = []): 
         const written = writtenToolCalls(text, 0, true);
         const said = written.reduceRight((value, item) => value.slice(0, item.start) + value.slice(item.end), text).trim();
         if (said && !/^\[(?:No answer|Interrupted by the user|This request failed|Reply cut off)/.test(said)) { items.push({ kind: 'codico', text: said }); }
-        for (const call of (message as { nativeToolCalls?: { name: string; arguments?: Record<string, unknown> }[] }).nativeToolCalls ?? []) {
-            tool(nativeToolCallToToolCall(call as Parameters<typeof nativeToolCallToToolCall>[0]));
+        for (const call of (message as { nativeToolCalls?: { id?: string; name: string; arguments?: Record<string, unknown> }[] }).nativeToolCalls ?? []) {
+            tool(nativeToolCallToToolCall(call as Parameters<typeof nativeToolCallToToolCall>[0]), call.id);
         }
         for (const { tool: call } of written) { tool(call); }
     });
