@@ -212,6 +212,9 @@ skips it (for a CI runner that leaves standard input open).
 | `--allow-hooks` | Run the project's hooks without asking about each |
 | `--worktree` | Work in a new git worktree of the repository (under `~/.codico/worktrees`), so your checkout stays as it is; commit there, or remove it with `git worktree remove` |
 | `--background` | With `codico agent`: start the task as a background job and return at once |
+| `--cwd <directory>` | Work in this folder instead of the current one |
+| `--mcp-config <file>` | Read the MCP servers from this file instead of `.mcp.json` (with `--allow-mcp`) |
+| `--browser-path <file>` | The Chrome or Chromium program that `--allow-browser` uses |
 
 ### Background jobs and schedules
 

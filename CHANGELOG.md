@@ -2,6 +2,17 @@
 
 All notable changes to Codico will be documented in this file.
 
+## 0.13.2 - 2026-12-21
+
+### Changed
+
+- The README of the `codico_cli` npm package has a new layout and a picture of a session, and now covers the Node.js SDK (permissions, approvals, events), API keys in CI, continuing conversations, updating, and the PowerShell script error. Its links point to the repository's new address.
+- The standalone CLI guide describes `--cwd`, `--mcp-config` and `--browser-path`.
+
+### Fixed
+
+- SDK types: `createCodicoAgent` accepts `review`, `effort`, `extraInstructions` and `compaction`, which already worked but were missing from the TypeScript types.
+
 ## 0.13.1 - 2026-12-21
 
 ### Fixed

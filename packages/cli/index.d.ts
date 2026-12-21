@@ -9,12 +9,25 @@ export interface CheckReport {
 }
 /** `delta` streams visible model text as it arrives; `text` is the complete visible text of one model reply. */
 export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
+/** What is asked: a file and its complete proposed content, or a command. */
+export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
+/** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
+export interface ReviewAnswer { approved: boolean; reason?: string; content?: string }
+export type CliReview = (kind: 'write' | 'command', description: string, request: ReviewRequest) => Promise<ReviewAnswer>;
 export interface StandaloneConfig {
   cwd: string;
   model: string;
   permissions?: CliPermission;
   approve?: (kind: 'write' | 'command', description: string) => Promise<boolean>;
+  /** Like `approve`, but the answer can carry a reason, or your own version of the change or command. */
+  review?: CliReview;
   maxSteps?: number;
+  /** How hard models that reason think (default medium). */
+  effort?: 'low' | 'medium' | 'high';
+  /** Text added to the system prompt. */
+  extraInstructions?: string;
+  /** 'off': never summarise the conversation to fit the model's window (default 'auto'). */
+  compaction?: 'auto' | 'off';
   contextWindow?: number;
   ollamaUrl?: string;
   onEvent?: (event: StandaloneEvent) => void;

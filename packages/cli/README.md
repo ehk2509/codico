@@ -1,100 +1,177 @@
-# Codico: a coding agent for your terminal, with the model you choose
+<p align="center">
+  <a href="https://github.com/elyrix-dev/codico"><img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/media/logo-128.png" width="96" alt="Codico logo" /></a>
+</p>
 
-[![npm version](https://img.shields.io/npm/v/codico_cli)](https://www.npmjs.com/package/codico_cli)
-[![MIT license](https://img.shields.io/npm/l/codico_cli)](https://github.com/ehk2509/codico/blob/main/LICENSE)
-[![Node.js 20+](https://img.shields.io/node/v/codico_cli)](https://nodejs.org)
+<h1 align="center">Codico</h1>
 
-Say what you want in plain words. Codico reads your project, edits files, runs your tests, and shows you each change before it makes it. Use a free local model, your own API key, or the Claude Code or Codex login you already have.
+<p align="center"><strong>The coding agent for your terminal that runs on the model you choose.</strong><br />
+Local or cloud. You approve every change, and you can undo it.</p>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/codico_cli"><img src="https://img.shields.io/npm/v/codico_cli?style=flat-square&color=4c8dff" alt="npm version" /></a>
+  <a href="https://github.com/elyrix-dev/codico/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/codico_cli?style=flat-square&color=4c8dff" alt="MIT license" /></a>
+  <a href="https://nodejs.org"><img src="https://img.shields.io/node/v/codico_cli?style=flat-square&color=4c8dff" alt="Node.js 20 or later" /></a>
+  <img src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20macOS%20%7C%20Linux-4c8dff?style=flat-square" alt="Runs on Windows, macOS and Linux" />
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#choose-a-model">Models</a> ·
+  <a href="#stay-in-control">Control</a> ·
+  <a href="#scripts-and-ci">Scripts and CI</a> ·
+  <a href="#nodejs-sdk">SDK</a> ·
+  <a href="https://github.com/elyrix-dev/codico/blob/main/STANDALONE-CLI.md">Full guide</a>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/elyrix-dev/codico/main/.github/assets/codico-terminal.png" width="820" alt="An example session: asked to fix a leap year bug, Codico reads the file, shows the change as a diff to approve, runs the tests, and explains the fix" />
+</p>
+
+## Quick start
 
 ```sh
 npm install -g codico_cli
 codico
 ```
 
-Just trying it? `npx codico_cli` runs it without installing. It needs Node.js 20 or later, on Windows, macOS or Linux. No editor and no Codico account.
+Run it in your project folder and say what you want, in plain words. You need Node.js 20 or later. You don't need an editor or a Codico account.
 
-```
-agent ❯ the date parser fails on leap years, fix it and run the tests
-● Read(src/date.ts)
-  ⎿  Read 40 lines
-● Edit(src/date.ts)          you see the diff: Enter approves, Tab says what to do instead
-● Bash(npm test)
-✓ Done · 3 tools · +4 −1 · /undo puts it back
-```
+To try it without installing, run `npx codico_cli`. If something is missing, `codico doctor` says what and how to fix it.
 
 ## Why Codico
 
-- **Any model.** Switch with `/model`, even in the middle of a conversation. One model can plan and another carry the plan out.
-- **It can stay on your computer.** With Ollama or another local server, your code goes to no cloud model and costs nothing per request. Codico collects no telemetry.
-- **You decide what happens.** By default, every edit and command waits for one key. You can edit a change before it is written, or say why not and Codico tries again.
-- **Mistakes are cheap.** `/undo` puts the files back. `/rewind` takes the files and the conversation back to any earlier request.
-- **Made for scripts too.** Pipe text in, get JSON out, run jobs in the background or on a schedule.
-- **Open source**, under the MIT license.
+| Feature | What you get |
+| --- | --- |
+| **Your choice of model** | Run a local model, use your own API key, or use the Claude Code or Codex login you already have. Switch with `/model` during a conversation. |
+| **Private if you want it** | With a model on your computer, your code isn't sent to a cloud model. Codico collects no telemetry. |
+| **You approve changes** | You see the diff before a file changes and the command before it runs. Approve it, edit it, or say what to do instead. |
+| **Easy to go back** | `/undo` puts files back. `/rewind` takes the files and the conversation back to an earlier request. Both need git installed. |
+| **Checks its work** | After a change, Codico tells you whether the project's tests or checks passed, or that nothing was verified. |
+| **Works in scripts** | Pipe text in, get JSON out, and run tasks in the background or on a schedule. |
 
-## Pick a model
+## Choose a model
 
 | You have | Do this |
 | --- | --- |
-| Nothing yet, and want it free and local | Install [Ollama](https://ollama.com), then `ollama pull qwen3:14b` and `codico --model ollama/qwen3:14b` |
-| An API key (Anthropic, OpenAI, Google, Groq, DeepSeek, Mistral, xAI, Cerebras, OpenRouter) | `codico auth`, then choose a model with `/model` |
-| Claude Code or Codex, signed in | `codico`, then choose it with `/model` |
-| LM Studio, llama.cpp, vLLM or another OpenAI-compatible server | `codico --model ollama/<name> --ollama-url <url>` |
+| Nothing yet, and want it free and local | Install [Ollama](https://ollama.com), then run `ollama pull qwen3:14b` and `codico --model ollama/qwen3:14b` |
+| An API key for Anthropic, OpenAI, Google, Groq, DeepSeek, Mistral, xAI, Cerebras or OpenRouter | Run `codico auth`, then choose with `/model` |
+| Claude Code or Codex, signed in | Run `codico`, then choose with `/model` |
+| LM Studio, llama.cpp, vLLM or another OpenAI-compatible server | Run `codico --model ollama/<name> --ollama-url <url>` |
 
-Keep your choice with `codico config set model ollama/qwen3:14b`. If something is missing, `codico doctor` says what and how to fix it.
+Make it your default with `codico config set model ollama/qwen3:14b`.
 
-## Things to try
+## Stay in control
 
-```sh
-codico agent "Explain how this project is organised" --ask
-git diff | codico "review this"
-codico agent "Fix the failing tests" --worktree --allow-edits --allow-commands
-codico agent "Summarise src/" --json
-codico schedule add "0 9 * * 1-5" "Summarise yesterday's commits"
-```
+Shift+Tab changes how much Codico may do:
 
-In a conversation:
+| Mode | What it does |
+| --- | --- |
+| **Ask** | Answers questions. Cannot change files or run commands. |
+| **Plan** | Writes a plan for you to approve. Cannot change files or run commands. |
+| **Agent** | Edits files and runs commands, asking before each one. |
+| **Auto** | Works without asking. Only for folders you trust. |
+
+In Agent mode, `/permissions` chooses what no longer needs asking, such as commands that only read. Commands you allow run with your account's rights and are not sandboxed.
+
+## Everyday use
 
 | Type | To |
 | --- | --- |
-| `@src/app.ts` or `@shot.png` | attach a file or an image |
+| `@src/app.ts` or `@screenshot.png` | attach a file or an image |
 | `!npm test` | run a command yourself and share its output |
-| Shift+Tab | change mode |
 | `/diff` | see what changed |
-| `/undo`, `/rewind` | go back |
+| `/undo` or `/rewind` | go back |
+| `/resume` | open an earlier conversation |
 | `/` or `?` | see every command or shortcut |
 
-## Four modes
+```sh
+codico -c                          # continue the latest conversation
+codico history search oauth        # find an old one
+codico update                      # get the latest version
+```
 
-| Mode | What Codico may do |
-| --- | --- |
-| **Ask** | Read and answer. It cannot change files or run commands. |
-| **Plan** | Write a plan for you to approve. It cannot change files or run commands. |
-| **Agent** | Edit files and run commands, asking before each one. |
-| **Auto** | The same without asking. |
+## Scripts and CI
 
-`/permissions` chooses kinds of action that no longer ask, such as read-only commands. Approved commands run with your account's rights and are not sandboxed, so use Auto and `--yes` only in folders and environments you trust.
+```sh
+git diff | codico "Review these changes"
+codico agent "Summarise src/" --json
+codico agent "Fix the failing tests" --worktree --auto --timeout 900
+codico schedule add "0 9 * * 1-5" "Summarise yesterday's commits"
+```
+
+`codico agent` runs one task and exits. Where nobody can approve, changes are refused unless you pass `--auto`, or `--allow-edits` or `--allow-commands` with `--yes`. `--worktree` keeps your checkout as it is. Scheduled tasks run while `codico schedule run` is running.
+
+In CI, give the key as an environment variable: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `CEREBRAS_API_KEY` or `OPENROUTER_API_KEY`.
 
 ## Make it yours
 
-- **Project instructions:** `AGENTS.md`, and rules in `.codico/rules/` that can apply to some files only.
-- **MCP servers,** local or over HTTP, with sign-in: `codico mcp add`, then `/mcp`.
-- **Skills and agents:** `codico skill add owner/repo`, or your own in `.codico/skills` and `.codico/agents`.
-- **Web and browser tools,** off until you turn them on with `--allow-web` and `--allow-browser` (needs Chromium or Chrome).
-- **Hooks, notifications, saved conversations** and more are in the [full guide](https://github.com/ehk2509/codico/blob/main/STANDALONE-CLI.md).
+- **Instructions and rules:** write `AGENTS.md`, or add files to `.codico/rules/` that can apply to some paths only.
+- **MCP servers:** add local or remote ones with `codico mcp add`, then manage and sign in from `/mcp`.
+- **Skills and agents:** install skills with `codico skill add owner/repo`, or write your own in `.codico/skills` and `.codico/agents`.
+- **Web and browser:** turn them on with `--allow-web` and `--allow-browser` (which needs Chrome or Chromium).
 
-## Use it from Node.js
+## Node.js SDK
+
+Put the same agent in your own tools. TypeScript types are included, and both `import` and `require` work.
 
 ```js
-const { createCodicoAgent } = require('codico_cli');
+import { createCodicoAgent } from 'codico_cli';
 
 const agent = createCodicoAgent({ cwd: process.cwd(), model: 'ollama/qwen3:14b' });
-console.log(await agent.run('Review the current project'));
+console.log(await agent.run('Review this project'));
 ```
 
-(In a CommonJS file, put the `await` inside an async function.) `agent.runStream(prompt)` gives the reply and the tool calls as they happen, and an `AbortSignal` stops a request. TypeScript types are included.
+**An SDK agent can only read** until you allow more. Give it `permissions`, and an `approve` function that decides on each action:
 
-## Links
+```js
+const agent = createCodicoAgent({
+  cwd: process.cwd(),
+  model: 'direct:anthropic/claude-sonnet-5-5',   // reads ANTHROPIC_API_KEY
+  permissions: 'all',
+  approve: async (kind, description) =>
+    kind === 'write' || description === 'Run command: npm test',
+});
 
-[Guide](https://github.com/ehk2509/codico/blob/main/STANDALONE-CLI.md) · [Changelog](https://github.com/ehk2509/codico/blob/main/CHANGELOG.md) · [Report a problem](https://github.com/ehk2509/codico/issues) · [VS Code extension and source](https://github.com/ehk2509/codico)
+for await (const event of agent.runStream('Fix the failing tests')) {
+  if (event.type === 'delta') process.stdout.write(event.text ?? '');
+  if (event.type === 'toolStart') console.log(`\n> ${event.tool} ${event.text ?? ''}`);
+}
 
-If Codico helps you, a star on [GitHub](https://github.com/ehk2509/codico) helps others find it.
+console.log(agent.lastVerification?.status);     // 'passed', 'failed' or 'unverified'
+```
+
+| Option | Meaning |
+| --- | --- |
+| `cwd`, `model` | The project folder and the model ID (required) |
+| `permissions` | `'read'` (default), `'edits'` to also change files, or `'all'` to also run commands |
+| `approve` | Called before each edit or command. Return `true` to allow it. Without it, everything is refused. |
+| `review` | Like `approve`, but can also give a reason or a replacement: `{ approved, reason, content }` |
+| `ollamaUrl` | Address of a local OpenAI-compatible server |
+| `maxSteps`, `effort` | The most model requests per run, and how hard the model thinks: `'low'`, `'medium'` or `'high'` |
+| `extraInstructions` | Text added to the system prompt |
+
+| Event | Carries |
+| --- | --- |
+| `delta`, `text` | `text`: a piece of the reply as it arrives, then the whole reply |
+| `toolStart`, `toolResult` | `tool`, and `text`: the file or command, then the result. Results also have `ok`. |
+| `usage` | `promptTokens` and `completionTokens` |
+| `verification` | `report`: whether checks passed after a change |
+
+The SDK reads API keys from the environment, not the ones saved with `codico auth`. To stop a run, pass an `AbortSignal` as the second argument of `run` or `runStream`.
+
+## Troubleshooting
+
+- **PowerShell says "running scripts is disabled on this system":** delete `%APPDATA%\npm\codico.ps1`, so PowerShell uses `codico.cmd` instead.
+- **A model doesn't answer:** run `codico doctor`. It checks the model, keys, git and search tools.
+- **Something else:** [open an issue](https://github.com/elyrix-dev/codico/issues).
+
+---
+
+<p align="center">
+  <a href="https://github.com/elyrix-dev/codico/blob/main/STANDALONE-CLI.md">Full guide</a> ·
+  <a href="https://github.com/elyrix-dev/codico/blob/main/CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/elyrix-dev/codico">Source and VS Code extension</a> ·
+  <a href="https://github.com/elyrix-dev/codico/blob/main/LICENSE">MIT license</a>
+</p>
+
+<p align="center">If Codico helps you, a <a href="https://github.com/elyrix-dev/codico">star on GitHub</a> helps others find it.</p>
