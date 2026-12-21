@@ -3,7 +3,7 @@ import type { FileDiff, StandaloneEvent } from '../agent';
 import { Paint, SYMBOLS, hyperlink, sanitize, truncate, terminalWidth } from './ansi';
 
 /** Tools whose argument is a path in the workspace (shown as a link to the file). */
-const PATH_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'list_directory']);
+export const PATH_TOOLS = new Set(['read_file', 'write_file', 'edit_file', 'list_directory']);
 
 /** A task list in one line: how far it is, and what is being done (or comes next). */
 export function todoSummary(items: { status: string; text: string }[]): string {
@@ -21,7 +21,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 /** Characters of the model's thinking shown on the spinner line: it stays within 80 columns. */
 const THOUGHT_CHARS = 40;
-import { MarkdownStream } from './markdown';
+import { MarkdownStream, wrap } from './markdown';
 
 interface Out { write(text: string): unknown; isTTY?: boolean; columns?: number }
 
@@ -177,6 +177,10 @@ export function colorDiff(text: string, paint: Paint, maxLines = 60): string {
     return shown.map(l => '    ' + l).join('\n');
 }
 
+/** A tool result as it came, for the full-screen view (ctrl+o): the transcript shows most of them shortened. */
+export interface FullOutput { title: string; text: string; diff: boolean }
+const MAX_FULL_OUTPUTS = 60;
+
 export interface TurnStats { tools: number; failed: number; promptTokens: number; completionTokens: number; started: number; costUsd?: number }
 
 export function formatTokens(n: number): string {
@@ -194,6 +198,10 @@ export class TranscriptRenderer {
     /** The last tool call started: a result for another one (tools run together) names its tool. */
     private lastStarted: string | undefined;
     private verification?: 'passed' | 'failed' | 'unverified';
+    /** The latest tool results in full, oldest first. */
+    readonly outputs: FullOutput[] = [];
+    /** They can be opened from here (ctrl+o, in a chat): shortened results say so. */
+    expandable = false;
     /** The next file change was just shown on an approval card: its result line skips the diff. */
     diffShown = false;
     /** The task list is pinned above the input box: the transcript shows it in full once, then one line per update. */
@@ -365,8 +373,16 @@ export class TranscriptRenderer {
                     break;
                 }
                 const ok = event.ok !== false;
+                const named = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
+                const full = ok && event.diff ? event.diff.text : event.text ?? '';
+                if (full.trim()) {
+                    const cut = ok && event.diff?.lines ? event.diff.lines - full.split('\n').length : 0;
+                    this.outputs.push({ title: `${toolLabel(event.tool ?? 'tool')}${named ? `(${truncate(named, 100)})` : ''}`,
+                        text: full + (cut > 0 ? `\n… ${cut} more lines: /diff last shows all of them` : ''), diff: ok && !!event.diff });
+                    if (this.outputs.length > MAX_FULL_OUTPUTS) { this.outputs.shift(); }
+                }
                 if (ok && event.diff) {
-                    this.showDiff(event.diff, event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg);
+                    this.showDiff(event.diff, named);
                     this.spinner.start('Thinking');
                     break;
                 }
@@ -375,12 +391,13 @@ export class TranscriptRenderer {
                 if (!ok && !quiet) { this.turn.failed++; }
                 const denied = /^Denied:/.test(event.text ?? '');
                 const color = ok || quiet ? p.gray : denied ? p.yellow : p.red;
-                const argument = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
-                const notFound = summary === 'Not found' && argument ? `Not found: ${argument}` : summary;
+                const notFound = summary === 'Not found' && named ? `Not found: ${named}` : summary;
                 const shown = event.callId && this.lastStarted && event.callId !== this.lastStarted
-                    ? `${toolLabel(event.tool ?? 'tool')}${argument ? `(${truncate(argument, 40)})` : ''}: ${notFound}` : notFound;
-                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 8))}\n`);
+                    ? `${toolLabel(event.tool ?? 'tool')}${named ? `(${truncate(named, 40)})` : ''}: ${notFound}` : notFound;
                 const extra = this.verbose ? sanitize(event.text ?? '').split('\n').slice(0, 40) : preview;
+                const bodyLines = sanitize(event.text ?? '').split('\n').filter(line => line.trim() && !/^Exit code:/.test(line)).length;
+                const more = this.expandable && preview.length > 0 && bodyLines > extra.length ? p.gray(' · ctrl+o shows all') : '';
+                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 28))}${more}\n`);
                 for (const line of extra) { this.err.write('     ' + p.gray(truncate(line, terminalWidth(this.err) - 8)) + '\n'); }
                 this.spinner.start('Thinking');
                 break;
@@ -412,7 +429,8 @@ export class TranscriptRenderer {
             const color = line.startsWith('@@') ? p.cyan : line.startsWith('+') ? p.green : line.startsWith('-') ? p.red : p.gray;
             this.err.write('     ' + color(truncate(line, width - 8)) + '\n');
         }
-        if (lines.length > limit) { this.err.write('     ' + p.gray(`… ${plural(lines.length - limit, 'more line')} · ctrl+o for full output`) + '\n'); }
+        const hidden = Math.max(diff.lines ?? 0, lines.length) - Math.min(limit, lines.length);
+        if (hidden > 0) { this.err.write('     ' + p.gray(`… ${plural(hidden, 'more line')}${this.expandable ? ' · ctrl+o shows all' : ''}`) + '\n'); }
     }
 
     endTurn(outcome: 'done' | 'stopped' | 'failed', message?: string, hint?: string): void {
@@ -431,7 +449,7 @@ export class TranscriptRenderer {
         if (this.turn.costUsd) { parts.push(`$${this.turn.costUsd < 0.01 ? this.turn.costUsd.toFixed(4) : this.turn.costUsd.toFixed(2)}`); }
         if (outcome === 'failed' && message) {
             this.err.write(`\n${p.red(SYMBOLS.cross)} ${p.bold(sanitize(message))}\n`);
-            if (hint) { this.err.write(`  ${p.gray(sanitize(hint))}\n`); }
+            if (hint) { for (const line of wrap(sanitize(hint), terminalWidth(this.err) - 3)) { this.err.write(`  ${p.gray(line)}\n`); } }
             if (this.turn.tools || this.turn.promptTokens) { this.err.write(p.gray(`  ${parts.join(' · ')}`) + '\n'); }
             return;
         }

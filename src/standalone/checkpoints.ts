@@ -36,6 +36,18 @@ export class Checkpoints {
     }
 
     /**
+     * The checkpoints of a conversation that is continued, oldest first: /undo can go back to them again.
+     * Not when this session has its own already: they are newer.
+     */
+    adopt(checkpoints: Checkpoint[]): void {
+        if (this.stack.length) { return; }
+        for (const checkpoint of checkpoints) {
+            if (this.stack[this.stack.length - 1]?.id !== checkpoint.id) { this.stack.push(checkpoint); }
+        }
+        this.stack.splice(0, Math.max(0, this.stack.length - MAX_CHECKPOINTS));
+    }
+
+    /**
      * Record the folder before a request. Returns the id of the checkpoint that holds the folder as it is
      * now (a new one, or the last one when nothing changed since), or undefined when git is missing or failed.
      */
@@ -59,10 +71,30 @@ export class Checkpoints {
         return target ? this.changesSinceId(target.id) : undefined;
     }
 
-    /** The files that differ now from the checkpoint with this id. */
+    /**
+     * What /undo goes back to: the latest checkpoint the files differ from now, and how they differ. A
+     * request that changed nothing (a question) is passed over; none that differs gives the latest with no
+     * changes. Undefined: there is none, it is gone, or git is missing.
+     */
+    async latestDifference(): Promise<{ index: number; changes: ChangedFile[] } | undefined> {
+        const last = this.stack.length - 1;
+        try {
+            const current = last >= 0 ? await this.now() : undefined;
+            if (!current) { return undefined; }
+            for (let index = last; index >= 0; index--) {
+                const changes = await changesBetween(this.root, this.cwd, this.stack[index].id, current);
+                if (changes.length) { return { index, changes }; }
+            }
+            return { index: last, changes: [] };
+        } catch { return undefined; }
+    }
+
+    /** The files that differ now from the checkpoint with this id (undefined: it is gone, or git is missing). */
     async changesSinceId(id: string): Promise<ChangedFile[] | undefined> {
-        const current = await this.now();
-        return current ? changesBetween(this.root, this.cwd, id, current) : undefined;
+        try {
+            const current = await this.now();
+            return current ? await changesBetween(this.root, this.cwd, id, current) : undefined;
+        } catch { return undefined; }
     }
 
     /**

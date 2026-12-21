@@ -1,0 +1,181 @@
+'use strict';
+// The chat as a person uses it: the packaged CLI in a simulated terminal, with a fake local model.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const { KEYS, ctrl, paste, fakeModel, start, tempDir } = require('./helpers/terminalSession.js');
+
+const hasGit = cp.spawnSync('git', ['--version']).status === 0;
+const READY = /\? shortcuts/;
+const long = Array.from({ length: 200 }, (_, i) => `export const value${i + 1} = ${i + 1};`).join('\n') + '\n';
+
+/** A fake model that does what the message names. */
+const script = ({ said, steps }) => {
+  if (/make the long file/.test(said)) { return steps ? { text: 'Made it.' } : { tool: ['write_file', { filepath: 'values.txt', content: long }] }; }
+  if (/make the note/.test(said)) { return steps ? { text: 'Note made.' } : { tool: ['write_file', { filepath: 'notes/zebra.md', content: '# Zebra\n' }] }; }
+  if (/do three things/.test(said)) {
+    return [{ tool: ['read_file', { filepath: 'readme.txt' }] }, { tool: ['run_terminal', { command: `"${process.execPath}" -e "setTimeout(()=>{},1500)"` }] },
+      { tool: ['write_file', { filepath: 'last.txt', content: 'x\n' }] }, { text: 'All three done.' }][steps];
+  }
+  if (/which database/.test(said)) { return { text: 'One thing first.\n\n<clarify>\nquestion: Which database should I use?\ntype: single\noptions:\n- PostgreSQL\n- SQLite\n</clarify>' }; }
+  return { text: 'A short answer.' };
+};
+
+const setUp = async (t, options = {}) => {
+  const { url, requests } = await fakeModel(t, script, options.models);
+  const cwd = options.cwd ?? tempDir(t, 'codico-term-');
+  const home = options.home ?? tempDir(t, 'codico-term-home-');
+  return { cwd, home, url, requests, session: start(t, { url, cwd, home, ...options }) };
+};
+
+test('the chat in a terminal', { concurrency: 4 }, async t => {
+  await Promise.all([
+    t.test('an approval counts every hidden line, shows all of them, and pasted text does not answer it', async t => {
+      const { cwd, session } = await setUp(t);
+      await session.until(READY, 'the prompt');
+      await session.type('make the long file', KEYS.enter);
+      const card = await session.until(/Write values\.txt[\s\S]*?… (\d+) more lines not shown[\s\S]*v view it all/, 'the approval');
+      const shown = (card[0].match(/\+export const value\d+ /g) ?? []).length;
+      assert.equal(shown + Number(card[1]), 200, 'the lines shown and the lines counted are all 200');
+      await session.send(paste('yes to all of it\r'));
+      await session.send('v');
+      await session.until(/1–\d+ of 200 lines/, 'the full view');
+      await session.send(KEYS.end);
+      await session.until(/value200 = 200;/, 'its last line');
+      await session.send('q');
+      assert.equal(fs.existsSync(path.join(cwd, 'values.txt')), false, 'nothing has approved it yet');
+      await session.send(KEYS.enter);
+      await session.until(/Made it\./, 'the end of the turn');
+      assert.equal(fs.readFileSync(path.join(cwd, 'values.txt'), 'utf8'), long);
+      await session.send(ctrl('o'));
+      await session.until(/Write\(values\.txt\)[\s\S]*of \d+ lines/, 'the tool output in full');
+      await session.send(KEYS.esc);
+    }),
+
+    t.test('an approval closes the full-screen view, and nothing printed meanwhile is lost', async t => {
+      const cwd = tempDir(t, 'codico-term-');
+      fs.writeFileSync(path.join(cwd, 'readme.txt'), 'the text of the file\n');
+      const { session } = await setUp(t, { cwd });
+      await session.until(READY, 'the prompt');
+      await session.type('do three things', KEYS.enter);
+      await session.until(/Allow this command\?[\s\S]*enter approve/, 'the first approval');
+      await session.send(KEYS.enter);
+      await session.send(ctrl('o'));
+      await session.until(/Read\(readme\.txt\)[\s\S]*the text of the file/, 'the view, while the command runs');
+      await session.until(/Completed with no output[\s\S]*Allow this change\?\s+Write last\.txt[\s\S]*enter approve/, 'the result and the next approval');
+      await session.send(KEYS.enter);
+      await session.until(/All three done\./, 'the end of the turn');
+      assert.ok(fs.existsSync(path.join(cwd, 'last.txt')));
+    }),
+
+    t.test('a first run offers ways to get a model; a pasted key is saved and never shown', async t => {
+      // Nothing answers at this address, and no provider has a key.
+      const env = Object.fromEntries(Object.keys(process.env).filter(name => /_API_KEY$/.test(name)).map(name => [name, '']));
+      const nowhere = tempDir(t, 'codico-term-path-');
+      const { home, session } = await setUp(t, { args: ['--ollama-url', 'http://127.0.0.1:9'], env: { ...env, PATH: nowhere, Path: nowhere } });
+      await session.until(/No model is set up on this computer yet[\s\S]*With an API key[\s\S]*With a free model/, 'the choices');
+      await session.send(KEYS.enter);
+      await session.until(/Which provider is the key from/, 'the providers');
+      await session.type('openrouter', KEYS.enter);
+      await session.until(/Paste the key/, 'the question for the key');
+      await session.send(paste('sk-test-0123456789'));
+      await session.send(KEYS.enter);
+      await session.until(/Which OpenRouter model/, 'its models');
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, '.codico', 'credentials.json'), 'utf8')), { OPENROUTER_API_KEY: 'sk-test-0123456789' });
+      await session.type('sonnet 5.5', KEYS.enter);
+      await session.until(/How should Codico work/, 'the mode question');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8')).model, 'anthropic/claude-sonnet-5.5');
+      assert.doesNotMatch(session.text(), /sk-test/, 'the key is not on the screen');
+      await session.send(KEYS.enter);
+      await session.until(READY, 'the prompt');
+      assert.doesNotMatch(session.text(), /❯ \s*\n\s*agent ❯ \s*\n/, 'the Enter of the last question is not an empty message');
+    }),
+
+    t.test('typing searches the model list; a digit does not choose', async t => {
+      const models = Array.from({ length: 40 }, (_, i) => `model-${String(i + 1).padStart(2, '0')}`);
+      const { home, session } = await setUp(t, { models: ['test-model', ...models] });
+      await session.until(READY, 'the prompt');
+      await session.type('/model', KEYS.enter);
+      await session.until(/Which model should Codico use[\s\S]*Add an API key|type to filter[\s\S]*\d+\/\d+/, 'the list');
+      await session.type('32');
+      await session.until(/› 32\s+❯\s+model-32/, 'the one that matches');
+      assert.equal(fs.existsSync(path.join(home, '.codico', 'config.json')), false, 'nothing chosen yet');
+      await session.send(KEYS.enter);
+      await session.until(/Saved as your default model/, 'the choice');
+      assert.equal(JSON.parse(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8')).model, 'ollama/model-32');
+    }),
+
+    t.test('files, folders, dropped files, questions, commands', async t => {
+      const cwd = tempDir(t, 'codico-term-');
+      fs.mkdirSync(path.join(cwd, 'src', '[slug]'), { recursive: true });
+      fs.writeFileSync(path.join(cwd, 'Makefile'), 'all:\n');
+      fs.writeFileSync(path.join(cwd, 'src', 'my file.js'), 'let mine = 1;\n');
+      fs.writeFileSync(path.join(cwd, 'src', '[slug]', 'page.tsx'), 'export {}\n');
+      const { requests, session } = await setUp(t, { cwd });
+      await session.until(READY, 'the prompt');
+      await session.send('/');
+      await session.until(/1 of 2\d · ↑↓ for more/, 'that there are more commands');
+      await session.send(ctrl('u'));
+      await session.type('@myf');
+      await session.until(/❯ @my file\.js/, 'the file');
+      await session.send(KEYS.enter);
+      await session.type('and @Makefile, @src', KEYS.esc);   // esc hides the list, so enter sends
+      await session.send(KEYS.enter);
+      const attached = await session.until(/attached ([^\n]+)/, 'what was attached');
+      assert.match(attached[1], /src\/my file\.js, Makefile, src\/ \(2 files, listed\)/);
+      await session.until(/A short answer\./, 'the answer');
+      assert.match(JSON.stringify(requests.at(-1).messages.at(-1).content), /let mine = 1;/);
+      const dropped = path.join(cwd, 'src', 'my file.js');
+      await session.send(paste(process.platform === 'win32' ? `"${dropped}"` : dropped.replace(/ /g, '\\ ')));
+      await session.until(/@"src\/my file\.js"/, 'the dropped file as a mention');
+      await session.send(ctrl('u'));
+      await session.type('/modle', KEYS.enter);
+      await session.until(/Unknown command \/modle\. Did you mean \/model\?/, 'the suggestion');
+      await session.type('which database fits', KEYS.enter);
+      await session.until(/\? Which database should I use\?\s+1\. PostgreSQL\s+2\. SQLite/, 'the question');
+      assert.doesNotMatch(session.text(), /<clarify>|free_input/);
+      await session.type('/exit', KEYS.enter);
+      assert.equal(await session.exited, 0);
+    }),
+
+    t.test('a continued conversation is shown again, and can be gone back in', { skip: !hasGit && 'git is not installed' }, async t => {
+      const cwd = tempDir(t, 'codico-term-');
+      const home = tempDir(t, 'codico-term-home-');
+      const first = await setUp(t, { cwd, home });
+      await first.session.until(READY, 'the prompt');
+      await first.session.type('make the note', KEYS.enter);
+      await first.session.until(/Allow this change/, 'the approval');
+      await first.session.send(KEYS.enter);
+      await first.session.until(/1 file changed/, 'the end of the turn');
+      await first.session.type('and a question', KEYS.enter);
+      await first.session.until(/A short answer\./, 'the answer');
+      await first.session.type('/exit', KEYS.enter);
+      await first.session.exited;
+
+      const id = fs.readdirSync(path.join(home, '.codico', 'sessions')).flatMap(dir => fs.readdirSync(path.join(home, '.codico', 'sessions', dir)))[0].slice(0, 8);
+      const { session } = await setUp(t, { cwd, home, args: ['--resume', id, '--ollama-url', first.url, '--allow-edits', '--allow-commands'] });
+      await session.until(/❯ make the note\s+● Write\(notes\/zebra\.md\)\s+Note made\.\s+❯ and a question\s+A short answer\.\s+── 2 requests restored/, 'the earlier conversation');
+      await session.type('/diff', KEYS.enter);
+      await session.until(/\+# Zebra/, 'what it changed');
+      await session.type('/undo', KEYS.enter);
+      await session.until(/Going back to before "make the note" changes:\s+delete\s+notes\/zebra\.md/, 'the request that changed something');
+      await session.send(KEYS.enter);
+      await session.until(/Put back: 1 file/, 'the undo');
+      assert.equal(fs.existsSync(path.join(cwd, 'notes', 'zebra.md')), false);
+    }),
+
+    t.test('a new size draws the screen again, without the old input box', async t => {
+      const { session } = await setUp(t, { columns: 100 });
+      await session.until(READY, 'the prompt');
+      await session.type('hello there', KEYS.enter);
+      await session.until(/A short answer\.[\s\S]*Done/, 'the answer');
+      const before = session.raw().length;
+      await session.resize({ columns: 70, rows: 24 });
+      const frame = session.raw().slice(before);
+      assert.match(frame, /\x1b\[24;1H\x1b\[2K\x1b\[H/, 'every row is cleared first');
+      assert.match(frame, /hello there[\s\S]*A short answer\.[\s\S]*─{69}(?!─)/, 'then the transcript and a box of the new width');
+    }),
+  ]);
+});

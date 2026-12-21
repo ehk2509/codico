@@ -58,6 +58,15 @@ export class KeyRouter {
     /** The last pasted key was a Return (so a Line Feed right after it is the same line break). */
     private lastWasReturn = false;
     private disposed = false;
+    /** Where the text of the paste in progress starts in the line. */
+    private pasteStart = 0;
+    /**
+     * A menu, an approval or a full-screen view is open: it reads the keys itself. Checked when the key
+     * arrives, so the Enter that closes a menu is not taken as an Enter in the box after it.
+     */
+    blocked: () => boolean = () => false;
+    /** Text was pasted (marked as such by the terminal): it is in the line from `start` to `end`. */
+    pasted: (start: number, end: number) => void = () => undefined;
 
     constructor(private readonly input: KeySource, private readonly target: EditableLine, private readonly changed: () => void) {
         // Take readline's keypress listener off the input and call it ourselves, after the handlers.
@@ -81,8 +90,14 @@ export class KeyRouter {
 
     private readonly dispatch: Listener = (text, rawKey) => {
         const key = rawKey ?? {};
-        if (key.name === 'paste-start') { this.pasting = true; this.lastWasReturn = false; return; }
-        if (key.name === 'paste-end') { this.pasting = false; this.changed(); return; }
+        if (this.blocked()) { this.pasting = false; this.heldReturn = undefined; return; }
+        if (key.name === 'paste-start') { this.pasting = true; this.lastWasReturn = false; this.pasteStart = this.target.cursor; return; }
+        if (key.name === 'paste-end') {
+            if (this.pasting && this.target.cursor > this.pasteStart) { this.pasted(this.pasteStart, this.target.cursor); }
+            this.pasting = false;
+            this.changed();
+            return;
+        }
         if (this.pasting) { this.typed(text, key); return; }
         if (this.heldReturn) {
             // A terminal that sends CR LF for Enter: the LF belongs to the same key press.

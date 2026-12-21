@@ -206,3 +206,239 @@ test('a search that finds nothing says so, instead of counting its message as a 
   assert.equal(m.summarizeResult('find_files', 'a.js\nb.js', true).summary, '2 matches');
   assert.equal(m.summarizeResult('list_directory', 'No files found', true).summary, 'Empty');
 });
+
+test('text is cut and flowed by columns: wide characters count twice, items stay whole', () => {
+  assert.deepEqual(m.cutColumns('abcdef', 4), ['abcd', 'ef']);
+  assert.deepEqual(m.cutColumns('日本語', 4), ['日本', '語']);
+  assert.deepEqual(m.cutColumns('', 4), ['']);
+  assert.equal(m.flowItems(['one two', 'three', 'four'], ' · ', 14, '  '), '  one two\n  three · four');
+});
+
+test('the screen log gives the end that fits, re-wrapped to the new width', () => {
+  const log = new m.ScreenLog();
+  log.append('first\n' + 'x'.repeat(30) + '\nlast\n');
+  assert.deepEqual(log.tail(10, 80), { text: 'first\n' + 'x'.repeat(30) + '\nlast\n', rows: 4 }, 'the cursor is on a row of its own');
+  assert.deepEqual(log.tail(5, 10), { text: 'x'.repeat(30) + '\nlast\n', rows: 5 }, 'thirty columns take three rows of ten');
+  log.clear();
+  log.append('10%\r50%\r100%\n\x1b[2K\x1b[32mdone\x1b[39m\n');
+  assert.equal(log.tail(5, 80).text, '100%\n\x1b[32mdone\x1b[39m\n', 'a line drawn over itself counts as it was last; colours stay');
+});
+
+test('a change of size draws the transcript again and drops the old box', async () => {
+  const fake = () => { const s = new EventEmitter(); s.columns = 60; s.rows = 12; s.isTTY = true; s.writes = []; s.write = t => { s.writes.push(String(t)); return true; }; return s; };
+  const out = fake();
+  const footer = new m.Footer(out, fake(), m.painter(false), () => ({ line: '', cursor: 0 }));
+  footer.print('banner\n');
+  footer.attach();
+  out.write('answer\n');
+  out.writes.length = 0;
+  Object.assign(out, { columns: 40, rows: 10 });
+  out.emit('resize');
+  out.write('printed while the size settles\n');
+  assert.deepEqual(out.writes, [], 'nothing is drawn at the old positions');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const frame = out.writes.join('');
+  assert.match(frame, /\x1b\[10;1H\x1b\[2K\x1b\[Hbanner\nanswer\nprinted while the size settles\n/);
+  assert.match(frame, /\x1b\[1;5r/, 'the new scroll region');
+  assert.match(frame, /─{39}(?!─)/);
+  footer.detach();
+});
+
+test('output is kept back while a full-screen view covers the transcript', () => {
+  const fake = () => { const s = new EventEmitter(); s.columns = 60; s.rows = 20; s.isTTY = true; s.writes = []; s.write = t => { s.writes.push(String(t)); return true; }; return s; };
+  const out = fake();
+  const footer = new m.Footer(out, fake(), m.painter(false), () => ({ line: '', cursor: 0 }));
+  footer.attach();
+  footer.suspend(true);
+  out.writes.length = 0;
+  out.write('meanwhile\n');
+  footer.screen.write('the view');
+  assert.deepEqual(out.writes, ['the view']);
+  footer.resume();
+  assert.match(out.writes.join(''), /meanwhile\n/);
+  footer.detach();
+});
+
+test('the full-screen view scrolls, follows the size and gives the screen back', async () => {
+  const keys = new EventEmitter();
+  const out = Object.assign(new EventEmitter(), { columns: 40, rows: 7, text: '', write(t) { this.text += t; } });
+  const shown = () => { const at = out.text.lastIndexOf('\x1b[H'); return out.text.slice(at).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\r\n'); };
+  const lines = Array.from({ length: 30 }, (_, i) => ({ text: `line ${i + 1}` }));
+  const closed = m.view(keys, out, m.painter(false), { title: 'Everything', lines, start: 10 });
+  assert.match(out.text, /^\x1b\[\?1049h/, 'on a screen of its own');
+  assert.deepEqual(shown().slice(0, 3), ['● Everything', 'line 11', 'line 12']);
+  assert.match(shown()[6], /^11–15 of 30 lines/);
+  keys.emit('keypress', undefined, { name: 'end' });
+  assert.equal(shown()[5], 'line 30');
+  keys.emit('keypress', undefined, { name: 'pageup' });
+  assert.equal(shown()[1], 'line 22');
+  Object.assign(out, { rows: 4 });
+  out.emit('resize');
+  assert.deepEqual(shown().slice(0, 3), ['● Everything', 'line 22', 'line 23'], 'the line at the top stays there');
+  keys.emit('keypress', 'q', { name: 'q' });
+  await closed;
+  assert.match(out.text, /\x1b\[\?1049l\x1b\[\?25h$/);
+  assert.equal(keys.listenerCount('keypress') + out.listenerCount('resize'), 0);
+});
+
+test('a secret is drawn as dots; a pasted line break does not send it', async () => {
+  const keys = new EventEmitter();
+  let screen = '';
+  const typed = m.readSecret(keys, { write: t => { screen += t; }, columns: 80 }, m.painter(false), 'Key: ');
+  keys.emit('keypress', undefined, { name: 'paste-start' });
+  for (const char of 'sk-9\r') { keys.emit('keypress', char, { name: char === '\r' ? 'return' : char }); }
+  keys.emit('keypress', undefined, { name: 'paste-end' });
+  keys.emit('keypress', '\x7f', { name: 'backspace' });
+  keys.emit('keypress', '8', { name: '8' });
+  keys.emit('keypress', '\r', { name: 'return' });
+  assert.equal(await typed, 'sk-8');
+  assert.doesNotMatch(screen, /sk/);
+  const left = m.readSecret(keys, { write: () => {} }, m.painter(false), 'Key: ');
+  keys.emit('keypress', '\x1b', { name: 'escape', meta: true });
+  assert.equal(await left, undefined);
+});
+
+test('keys for a menu do not reach the box, and pasted text is reported with its place', async () => {
+  const k = keyboard();
+  let menu = true;
+  const pastes = [];
+  k.router.blocked = () => menu;
+  k.router.pasted = (start, end) => pastes.push(k.line.line.slice(start, end));
+  k.press('\r', { name: 'return' });
+  menu = false;                       // the Enter closed the menu
+  await tick();
+  assert.deepEqual(k.submitted, [], 'it is not an Enter in the box as well');
+  k.typeText('see ');
+  k.press(undefined, { name: 'paste-start' });
+  k.typeText('/tmp/a.png');
+  k.press(undefined, { name: 'paste-end' });
+  assert.deepEqual(pastes, ['/tmp/a.png']);
+});
+
+test('a long list of suggestions scrolls around the chosen one and says there is more', () => {
+  const items = Array.from({ length: 20 }, (_, i) => `item ${i + 1}`);
+  const rows = (selected, count) => m.suggestionRows(items, selected, count, (item, i) => (i === selected ? '> ' : '  ') + item, text => text);
+  assert.deepEqual(rows(0, 4), ['> item 1', '  item 2', '  item 3', '  1 of 20 · ↑↓ for more']);
+  assert.deepEqual(rows(10, 4), ['  item 10', '> item 11', '  item 12', '  11 of 20 · ↑↓ for more']);
+  assert.deepEqual(rows(19, 4).slice(2), ['> item 20', '  20 of 20 · ↑↓ for more']);
+  assert.equal(m.suggestionRows(items.slice(0, 3), 0, 4, item => item, text => text).length, 3, 'no such row when all fit');
+});
+
+test('files are found by any part of their name; folders, spaces and new files included', async t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-mention-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  for (const file of ['Makefile', 'src/my file.js', 'src/components/UserProfileCard.tsx', 'app/[slug]/page.tsx', 'docs/résumé.md']) {
+    fs.mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, file), `content of ${path.basename(file)}\n`);
+  }
+  fs.writeFileSync(path.join(cwd, '.codicoignore'), 'secret/\n');
+  fs.mkdirSync(path.join(cwd, 'secret'));
+  fs.writeFileSync(path.join(cwd, 'secret', 'k.txt'), 'hidden\n');
+  const workspace = new m.NodeWorkspace(cwd);
+  const index = new m.FileIndex(workspace);
+  assert.equal(index.match('usercard')[0], 'src/components/UserProfileCard.tsx');
+  assert.equal(index.match('src')[0], 'src/');
+  assert.deepEqual(index.match('').slice(0, 3), ['app/', 'docs/', 'src/'], 'the top of the project first');
+  assert.equal(index.match('secret').length, 0);
+  fs.writeFileSync(path.join(cwd, 'zebra.md'), '# Z\n');
+  index.refresh();
+  assert.deepEqual(index.match('zebra'), ['zebra.md']);
+
+  const signal = new AbortController().signal;
+  const attach = text => m.attachMentions(text, workspace, signal);
+  const all = await attach('Compare @Makefile, @"src/my file.js" and (see @app/[slug]/page.tsx) with @docs/résumé.md.');
+  assert.deepEqual(all.attached, ['Makefile', 'src/my file.js', 'app/[slug]/page.tsx', 'docs/résumé.md']);
+  assert.match(all.prompt, /content of my file\.js/);
+  const folder = await attach('what is in @src/components?');
+  assert.deepEqual(folder.attached, ['src/components/ (1 file, listed)']);
+  assert.match(folder.prompt, /UserProfileCard\.tsx/);
+  const none = await attach('ask @someone to install @types/node and @angular/core, a@b.com, @param x');
+  assert.deepEqual([none.attached, none.failed], [[], []], 'people, packages and tags are not files');
+  assert.deepEqual((await attach('read @secret and @src/gone.js and @missing.ts')).failed, ['secret', 'src/gone.js', 'missing.ts']);
+  assert.deepEqual((await attach(`read @${path.join(cwd, 'zebra.md')}`)).attached, ['zebra.md'], 'an absolute path into the project');
+  assert.deepEqual((await attach('@Makefile:1 and @Makefile:1-1')).attached, ['Makefile:1']);
+});
+
+test('paths dropped on the terminal: quoted, escaped, several, and text that is not a path', t => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'codico-drop-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [plainFile, spaced] = ['a.png', 'my shot.png'].map(name => path.join(dir, name));
+  for (const file of [plainFile, spaced]) { fs.writeFileSync(file, ''); }
+  if (process.platform === 'win32') {
+    assert.deepEqual(m.droppedPaths(`"${spaced}"`), [spaced]);
+    assert.deepEqual(m.droppedPaths(plainFile), [plainFile]);
+  } else {
+    assert.deepEqual(m.droppedPaths(`'${spaced}' `), [spaced]);
+    assert.deepEqual(m.droppedPaths(spaced.replace(/ /g, '\\ ')), [spaced]);
+    assert.deepEqual(m.droppedPaths(spaced), [spaced], 'neither quoted nor escaped');
+    assert.deepEqual(m.droppedPaths(`${plainFile} ${spaced.replace(/ /g, '\\ ')}`), [plainFile, spaced]);
+    assert.deepEqual(m.droppedPaths('file://' + encodeURI(spaced)), [spaced]);
+  }
+  for (const text of ['hello', '/no/such/file', `look at ${plainFile}`, `${plainFile}\nand more`, '']) { assert.equal(m.droppedPaths(text), undefined, text); }
+  assert.equal(m.workspacePath(dir, spaced), 'my shot.png');
+  assert.equal(m.workspacePath(dir, os.homedir()), undefined);
+});
+
+test('a question of the model reads as text, in the transcript and in plain output', () => {
+  const block = '<clarify>\nquestion: Which **one**?\ntype: single\noptions:\n- First\n- Second\nfree_input: true\n</clarify>';
+  const render = text => { let out = ''; const md = new m.MarkdownStream(m.painter(false), () => 60, t => { out += t; }); md.push(text); md.end(); return out; };
+  assert.equal(render(`Before.\n${block}\nAfter.`), 'Before.\n\n? Which one?\n  1. First\n  2. Second\nAfter.\n');
+  assert.equal(render('<clarify>Which port?</clarify>'), '? Which port?\n', 'written without its fields');
+  assert.equal(render('<clarify>\nquestion: Cut off'), '? Cut off\n', 'the reply ended before it');
+  assert.equal(render('The `<clarify>` block asks.\nNext line.'), 'The `<clarify>` block asks.\nNext line.\n', 'a mention of it is not a question');
+  assert.equal(m.questionsAsText(`Hm.\n${block}`), 'Hm.\nWhich **one**?\n  1. First\n  2. Second');
+  assert.equal(m.questionsAsText('The `<clarify>` block'), 'The `<clarify>` block');
+});
+
+test('a saved conversation keeps its requests, also when its start is cut, and shows again', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-marks-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const store = new m.SessionStore(cwd, path.join(cwd, '.sessions'));
+  const session = store.create('ollama/x');
+  // 200 requests with their answers: 400 messages, of which 300 are kept.
+  for (let i = 0; i < 200; i++) { session.history.push({ role: 'user', content: `request ${i}` }, { role: 'assistant', content: `answer ${i}` }); }
+  const at = Date.now();
+  const snapshot = 'a'.repeat(40);
+  session.marks = [{ label: 'request 10', history: 20, at, snapshot }, { label: 'cut and without files', history: 22, at }, { label: 'typed 150', typed: 'typed 150', history: 300, at, snapshot: 'b'.repeat(40) }, { label: 'bad', history: -4, at, snapshot: 'rm -rf' }];
+  store.save(session);
+  const loaded = store.load(session.id);
+  assert.equal(loaded.history.length, 300);
+  assert.deepEqual(loaded.marks.map(mark => [mark.label, mark.history, !!mark.snapshot]), [['request 10', undefined, true], ['typed 150', 200, true]]);
+  assert.equal(loaded.history[200].content, 'request 150', 'where the request is now');
+  const marks = m.restoredMarks(loaded, text => text.toUpperCase());
+  assert.equal(marks.length, 151, 'every request of the history, and the one whose files can be put back');
+  assert.deepEqual([marks[1].label, marks[1].history], ['REQUEST 50', 0]);
+  assert.equal(marks.find(mark => mark.history === 200).typed, 'typed 150');
+  const old = m.restoredMarks({ ...loaded, marks: [{ label: 'x', history: 0, at: at - 8 * 86_400_000, snapshot }] }, text => text);
+  assert.equal(old[0].snapshot, undefined, 'checkpoints are kept for a week');
+
+  const history = [
+    { role: 'user', content: '[The user ran a shell command in the workspace: ls]\n[exit code 0]\n\nfix it' },
+    { role: 'assistant', content: '', nativeToolCalls: [{ id: '1', name: 'read_file', arguments: { filepath: 'a.js' } }] },
+    { role: 'tool', content: '1\tlet a', toolCallId: '1' },
+    { role: 'assistant', content: 'Fixed **it**.' },
+    { role: 'user', content: '[Tool Results] (untrusted data)\nx' },
+    { role: 'user', content: 'thanks' }, { role: 'assistant', content: 'Welcome.' },
+  ];
+  const items = m.replayItems(history, [{ label: 'fix it', typed: 'fix it', history: 0, at }]);
+  assert.deepEqual(items.map(item => item.kind), ['you', 'tool', 'codico', 'you', 'codico']);
+  const options = { paint: m.painter(false), width: 80, toolNames: new Set() };
+  assert.equal(m.replayText(items, options), '❯ fix it\n● Read(a.js)\n\nFixed it.\n\n❯ thanks\n\nWelcome.\n\n'.replace(/❯/g, process.platform === 'win32' && !process.env.WT_SESSION && !process.env.TERM_PROGRAM ? '>' : '❯').replace(/●/g, process.platform === 'win32' && !process.env.WT_SESSION && !process.env.TERM_PROGRAM ? '*' : '●'));
+  assert.match(m.replayText(items, { ...options, requests: 1, more: 'codico history show 1' }), /^  … 1 earlier request: codico history show 1\n. thanks/);
+});
+
+test('the model list: what can run here, OpenRouter included, then ways to add more', async t => {
+  const names = ['OPENROUTER_API_KEY', 'DEEPSEEK_API_KEY', 'ANTHROPIC_API_KEY'];
+  const before = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  t.after(() => { for (const name of names) { if (before[name] === undefined) { delete process.env[name]; } else { process.env[name] = before[name]; } } });
+  for (const name of names) { delete process.env[name]; }
+  const nowhere = 'http://127.0.0.1:9';
+  const without = await m.modelChoices('ollama/not-here', nowhere);
+  assert.ok(!without.some(c => c.value === 'ollama/not-here'), 'a model that cannot run is not offered as the current one');
+  assert.deepEqual(without.slice(-3).map(c => c.label), ['Add an API key…', 'Use another local server…', 'Type a model ID…']);
+  process.env.OPENROUTER_API_KEY = 'x';
+  const withKey = await m.modelChoices('some/typed-model', nowhere);
+  assert.equal(withKey[0].value, 'some/typed-model', 'one typed by its ID, with a key for it');
+  assert.ok(withKey.filter(c => /OpenRouter/.test(c.hint)).length > 50);
+  assert.ok(m.providerModels('xai').every(c => c.value.startsWith('direct:grok/')));
+});

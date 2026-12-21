@@ -28,3 +28,17 @@ export function lastQuestion(text: string): Question | undefined {
 
 /** A reply without its question block (shown apart, as a question). */
 export const withoutQuestion = (text: string) => text.replace(BLOCK, '').trim();
+
+/**
+ * A reply with its question blocks written out as text: the question, then its options as a numbered list.
+ * For places that show plain text (the terminal, a script's output, a saved conversation).
+ */
+export function questionsAsText(text: string): string {
+    // Not a mention of the block in `code`.
+    return text.replace(/(?<!`)<clarify>(?!`)([\s\S]*?)(?:<\/clarify>|$)/g, (block, inside: string) => {
+        const asked = lastQuestion(block.endsWith('</clarify>') ? block : block + '</clarify>');
+        // Written without the fields the block should have: what it says is the question.
+        if (!asked) { return inside.trim(); }
+        return [asked.question, ...asked.options.map((option, i) => `  ${i + 1}. ${option}`)].filter(Boolean).join('\n');
+    });
+}

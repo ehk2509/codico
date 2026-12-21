@@ -41,6 +41,16 @@ export { APPROVAL_KINDS, approvalKind, allowedBy, isReadOnlyCommand, commandWord
 export { notificationFor, showNotification } from './notify';
 export { signIn, discover, parseChallenge, probeChallenge, storedToken, forgetToken, accessToken, canonicalResource, McpAuthRequired } from './mcpAuth';
 export { filterChoices } from './tui/select';
+export { mentionText, suggestionRows } from './tui/suggest';
+export { findMentions, droppedPaths, workspacePath } from './tui/input';
+export { ScreenLog } from './tui/screenLog';
+export { view } from './tui/viewer';
+export { readSecret } from './tui/secret';
+export { cutColumns, flowItems, displayWidth } from './tui/ansi';
+export { replayItems, replayText } from './replay';
+export { restoredMarks } from './sessions';
+export { providerModels } from './models';
+export { questionsAsText } from '../clarify';
 export { hyperlink } from './tui/ansi';
 export { todoSummary } from './tui/renderer';
 export { workspaceSettings, updateWorkspaceSettings, CONFIG_KEYS } from './config';

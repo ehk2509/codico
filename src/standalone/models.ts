@@ -7,7 +7,18 @@ import { KEY_FOR_PROVIDER } from './agent';
 import { locate } from './cliProviders';
 import type { Choice } from './tui/select';
 
+/** Entries of the model list that are not models: they lead to one. */
 export const CUSTOM_MODEL = '\u0000custom';
+export const ADD_KEY = '\u0000key';
+export const OTHER_SERVER = '\u0000server';
+export const isModel = (value: string): boolean => !value.startsWith('\u0000');
+
+/** The model list the editor's menu shows too (media/models.json), bundled with the CLI. */
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const CATALOG = require('../../media/models.json') as { tier: string; provider: string; models: { id: string; label: string }[] }[];
+
+const catalog = (tier: string): { id: string; label: string; provider: string }[] =>
+    CATALOG.filter(group => group.tier === tier).flatMap(group => group.models.map(model => ({ ...model, provider: group.provider })));
 
 /**
  * Models served at the local endpoint: Ollama's /api/tags, or the OpenAI-compatible /v1/models that
@@ -40,30 +51,47 @@ function cliFound(model: 'claude-code' | 'chatgpt'): boolean {
     return path.isAbsolute(cli.command) && fs.existsSync(cli.command);
 }
 
-/** Everything this machine can use right now: pulled Ollama models, logged-in CLIs, providers with keys. */
+/** The models of one provider's key: its own API, or everything OpenRouter offers of the bundled list. */
+export function providerModels(provider: string): Choice<string>[] {
+    if (provider === 'openrouter') {
+        return [...catalog('premium').map(m => ({ value: m.id, label: m.label, hint: `${m.provider} · OpenRouter` })),
+            ...catalog('free').map(m => ({ value: m.id, label: m.label, hint: `${m.provider} · OpenRouter · free` }))];
+    }
+    const id = provider === 'xai' ? 'grok' : provider;
+    const found = DIRECT_PROVIDERS.find(p => p.id === id);
+    return (found?.models ?? []).map(m => ({ value: `direct:${found!.id}/${m.id}`, label: m.displayName, hint: `${found!.name} · your API key` }));
+}
+
+/**
+ * Everything this machine can use right now: pulled Ollama models, logged-in CLIs, providers with keys.
+ * The entries after them lead to more: an API key, another server, an ID to type.
+ */
 export async function modelChoices(current: string, ollamaUrl: string): Promise<Choice<string>[]> {
     const choices: Choice<string>[] = [];
-    const add = (value: string, label: string, hint: string): void => {
-        if (!choices.some(c => c.value === value)) { choices.push({ value, label, hint, current: value === current }); }
+    const add = (choice: Choice<string>): void => {
+        if (!choices.some(c => c.value === choice.value)) { choices.push({ ...choice, current: choice.value === current }); }
     };
     const local = await ollamaModels(ollamaUrl);
     if (Array.isArray(local)) {
-        for (const name of local) { add('ollama/' + name, name, 'runs on this computer'); }
+        for (const name of local) { add({ value: 'ollama/' + name, label: name, hint: 'runs on this computer' }); }
     }
     if (cliFound('claude-code')) {
-        for (const name of CLAUDE_CODE_MODELS) { add('claude-code/' + name, `Claude ${name[0].toUpperCase() + name.slice(1)}`, 'your Claude Code login'); }
+        for (const name of CLAUDE_CODE_MODELS) { add({ value: 'claude-code/' + name, label: `Claude ${name[0].toUpperCase() + name.slice(1)}`, hint: 'your Claude Code login' }); }
     }
-    if (cliFound('chatgpt')) { add('chatgpt/gpt-5', 'ChatGPT (Codex)', 'your ChatGPT login'); }
+    if (cliFound('chatgpt')) { for (const m of catalog('chatgpt')) { add({ value: m.id, label: m.label, hint: 'your ChatGPT login' }); } }
     for (const provider of DIRECT_PROVIDERS) {
         const key = KEY_FOR_PROVIDER[provider.id];
-        if (!key || !process.env[key]) { continue; }
-        for (const model of provider.models.slice(0, 4)) { add(`direct:${provider.id}/${model.id}`, model.displayName, `${provider.name} · ${key}`); }
+        if (key && process.env[key]) { providerModels(provider.id).forEach(add); }
     }
-    if (current && !choices.some(c => c.value === current)) {
+    if (process.env.OPENROUTER_API_KEY) { providerModels('openrouter').forEach(add); }
+    // A model typed by its ID is not in any list; one that cannot run here is not offered as if it could.
+    if (current && !choices.some(c => c.value === current) && !await modelProblem(current, ollamaUrl)) {
         choices.unshift({ value: current, label: current, hint: 'current', current: true });
     }
-    choices.push({ value: CUSTOM_MODEL, label: 'Other…', hint: 'type a model ID (OpenRouter, direct:provider/model, ollama/name)' });
-    return choices;
+    return [...choices,
+        { value: ADD_KEY, label: 'Add an API key…', hint: 'Anthropic, OpenAI, Google, OpenRouter and others' },
+        { value: OTHER_SERVER, label: 'Use another local server…', hint: 'LM Studio, llama.cpp, vLLM' },
+        { value: CUSTOM_MODEL, label: 'Type a model ID…', hint: 'direct:provider/model, ollama/name, or an OpenRouter ID' }];
 }
 
 /** Why the model cannot be used right now, in plain words, or undefined if it looks usable. */
@@ -81,7 +109,7 @@ export async function modelProblem(model: string, ollamaUrl: string): Promise<st
     if (model.startsWith('direct:') && !direct) { return `"${model}" isn't a valid model ID (expected direct:provider/model).`; }
     const key = direct ? KEY_FOR_PROVIDER[direct.providerId] : 'OPENROUTER_API_KEY';
     if (!key) { return `Codico doesn't know the provider "${direct?.providerId}".`; }
-    if (!process.env[key]) { return `${key} isn't set, so ${direct ? direct.providerId : 'OpenRouter'} can't be used.`; }
+    if (!process.env[key]) { return `${key} isn't set, so ${direct ? DIRECT_PROVIDERS.find(p => p.id === direct.providerId)?.name ?? direct.providerId : 'OpenRouter'} can't be used.`; }
     return undefined;
 }
 
@@ -99,9 +127,9 @@ export function friendlyError(message: string, model: string, ollamaUrl: string)
         return { title: `Can't reach Ollama at ${ollamaUrl}.`, hint: 'Start Ollama (open the app or run: ollama serve), or choose another model with /model', modelIssue: true };
     }
     const key = /([A-Z_]+_API_KEY) is required/.exec(raw);
-    if (key) { return { title: `${key[1]} isn't set.`, hint: `Set it in your environment and restart, or choose another model with /model`, modelIssue: true }; }
+    if (key) { return { title: `${key[1]} isn't set.`, hint: 'Add it with /model (Add an API key), set it in your environment, or choose another model', modelIssue: true }; }
     if (/\b401\b|invalid.{0,20}(api )?key|unauthori[sz]ed|authentication/i.test(raw)) {
-        return { title: 'The provider rejected the API key.', hint: 'Check the key in your environment, or choose another model with /model', modelIssue: true };
+        return { title: 'The provider rejected the API key.', hint: 'Enter it again with /model (Add an API key), or choose another model', modelIssue: true };
     }
     if (/\b429\b|rate.?limit|quota|too many requests/i.test(raw)) {
         return { title: 'The provider is rate-limiting requests.', hint: 'Wait a moment and try again, or choose another model with /model' };

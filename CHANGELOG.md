@@ -2,6 +2,28 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- Standalone CLI, first run: when no model is set up yet, Codico offers the ways to get one and carries each through: paste an API key (hidden, saved for you), download a free local model with Ollama, use your Claude Code or Codex login, or connect to another local server. `/model` has "Add an API key" and "Use another local server" too.
+- Standalone CLI: Ctrl+O opens what commands printed, the files read and the diffs in full, in a view that scrolls. Before, it only changed how later output was printed; `/verbose` still does that.
+- Standalone CLI: a mistyped command suggests the one that was probably meant.
+
+### Fixed
+
+- Standalone CLI, approvals: a change was cut to its first 80 lines before it was shown, and the count of hidden lines was of those 80. A 200-line file said "61 more lines" with 180 hidden. The card now gives the real number, and `v` shows all of it. Pasted text can no longer answer an approval, and Ctrl+C on one denies it and stops Codico.
+- Standalone CLI, models: the model list is searched by typing. Before, a digit chose an entry at once and saved it as the default. With an OpenRouter key, its models are listed.
+- Standalone CLI: a question from the model showed its raw `<clarify>` block; it now reads as a question with numbered options.
+- Standalone CLI, attaching: `@Makefile` and other names without an extension, names with spaces, brackets or accents, and folders are attached (they were left out, often without a word). Files created since the start are suggested, and any part of a name finds a file. A file dropped on the terminal is attached instead of being taken for an unknown command.
+- Standalone CLI, continuing a conversation shows its latest part again, and `/rewind`, `/undo` and `/diff` know what it changed before. `codico --resume` accepts the short id that `codico history` shows.
+- Standalone CLI: `/undo` passes over requests that changed no file. Before, it stopped at the latest one.
+- Standalone CLI: typing `/` shows that there are more commands and scrolls through them; only the first 8 could be reached.
+- Standalone CLI: changing the size of the terminal draws the screen again cleanly, and Ctrl+Z gives the terminal back to the shell in order (`fg` returns).
+- Standalone CLI: Esc hides the list of suggestions, as the guide says.
+- Standalone CLI: choosing the last startup question with Enter no longer leaves an empty prompt line, and key hints no longer break in the middle of a word.
+- SDK: `approve` receives the whole change in its description, not the first 80 lines.
+
 ## 0.13.2 - 2026-12-21
 
 ### Changed
