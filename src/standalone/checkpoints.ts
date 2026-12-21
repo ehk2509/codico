@@ -27,12 +27,25 @@ export class Checkpoints {
 
     constructor(readonly cwd: string, private readonly root = path.join(path.dirname(process.env.CODICO_CONFIG || path.join(os.homedir(), '.codico', 'config.json')), 'checkpoints')) { }
 
+    /** The work on the repository in progress. */
+    private busy: Promise<unknown> = Promise.resolve();
+
+    /**
+     * Everything that records or restores the folder uses one git index, which takes one user at a time (a
+     * second one fails on its lock), and cleaning up must not run while something is being recorded.
+     */
+    private inTurn<T>(work: () => Promise<T>): Promise<T> {
+        const result = this.busy.then(work);
+        this.busy = result.catch(() => undefined);
+        return result;
+    }
+
     get list(): readonly Checkpoint[] { return this.stack; }
     get canRedo(): boolean { return !!this.undone; }
 
     /** Drop snapshots older than a week (best effort, at startup). */
     async prune(days = 7): Promise<void> {
-        try { await pruneSnapshots(this.root, this.cwd, days); } catch { /* cleanup only */ }
+        try { await this.inTurn(() => pruneSnapshots(this.root, this.cwd, days)); } catch { /* cleanup only */ }
     }
 
     /**
@@ -51,7 +64,9 @@ export class Checkpoints {
      * Record the folder before a request. Returns the id of the checkpoint that holds the folder as it is
      * now (a new one, or the last one when nothing changed since), or undefined when git is missing or failed.
      */
-    async snapshot(label: string): Promise<string | undefined> {
+    snapshot(label: string): Promise<string | undefined> { return this.inTurn(() => this.record(label)); }
+
+    private async record(label: string): Promise<string | undefined> {
         const id = await takeSnapshot(this.root, this.cwd, label);
         if (!id) { return undefined; }
         // Only a change since the last checkpoint is worth a new one.
@@ -63,7 +78,7 @@ export class Checkpoints {
     }
 
     /** The folder as it is now, recorded without a name (to compare with, not to go back to). */
-    now(): Promise<string | undefined> { return takeSnapshot(this.root, this.cwd, 'now', false); }
+    now(): Promise<string | undefined> { return this.inTurn(() => takeSnapshot(this.root, this.cwd, 'now', false)); }
 
     /** The files that differ now from a checkpoint (default: the latest). */
     async changesSince(index = this.stack.length - 1): Promise<ChangedFile[] | undefined> {
@@ -132,7 +147,9 @@ export class Checkpoints {
      * Put the files back as they were at the checkpoint with this id; it and the checkpoints after it are
      * dropped from the /undo list. /redo returns to the state before.
      */
-    async restore(id: string, label: string): Promise<UndoResult> {
+    restore(id: string, label: string): Promise<UndoResult> { return this.inTurn(() => this.putBack(id, label)); }
+
+    private async putBack(id: string, label: string): Promise<UndoResult> {
         const current = await takeSnapshot(this.root, this.cwd, `before undo of: ${label}`);
         if (!current) { return { error: 'Could not record the current state (is git installed?).' }; }
         const changes = await changesBetween(this.root, this.cwd, id, current);
@@ -148,7 +165,9 @@ export class Checkpoints {
     }
 
     /** Take the last undo back. */
-    async redo(): Promise<UndoResult> {
+    redo(): Promise<UndoResult> { return this.inTurn(() => this.takeBack()); }
+
+    private async takeBack(): Promise<UndoResult> {
         const back = this.undone;
         if (!back) { return { error: 'There is nothing to redo.' }; }
         const current = await takeSnapshot(this.root, this.cwd, 'before redo');

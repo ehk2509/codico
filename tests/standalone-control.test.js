@@ -524,3 +524,23 @@ test('--version and --help do not wait for piped input that stays open', async (
     assert.equal(code, 0, flag);
   }
 });
+
+test('checkpoints taken at the same time wait for each other: none is missing', { skip: !hasGit && 'git is not installed' }, async t => {
+  isolatedHome(t);
+  const cwd = tempDir(t, 'codico-together-');
+  for (let i = 0; i < 300; i++) { fs.writeFileSync(path.join(cwd, `file${i}.txt`), `${i}\n`); }
+  const checkpoints = new m.Checkpoints(cwd);
+  const first = await checkpoints.snapshot('before');
+  // A continued conversation counts its changes while the person already asks for a diff or sends a request:
+  // both record the folder, with one git index between them.
+  for (let round = 0; round < 6; round++) {
+    fs.writeFileSync(path.join(cwd, 'file0.txt'), `changed ${round}\n`);
+    fs.writeFileSync(path.join(cwd, `new${round}.txt`), 'x\n');
+    const [stats, diff, next, now] = await Promise.all([checkpoints.statsSince(first), checkpoints.diffSince(first), checkpoints.snapshot(`request ${round}`), checkpoints.now()]);
+    assert.equal(stats?.files.length, round + 2, `round ${round}: the count`);
+    assert.match(diff ?? '', new RegExp(`\\+changed ${round}`), `round ${round}: the diff`);
+    assert.match(next ?? '', /^[0-9a-f]{40}/, `round ${round}: the checkpoint of the request`);
+    assert.match(now ?? '', /^[0-9a-f]{40}/);
+  }
+  assert.equal(checkpoints.list.length, 7);
+});
