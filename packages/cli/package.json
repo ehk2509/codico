@@ -1,6 +1,6 @@
 {
   "name": "codico_cli",
-  "version": "0.13.1",
+  "version": "0.13.2",
   "description": "AI coding agent for your terminal. Use local models with Ollama, your own API keys, or your Claude Code or Codex login. Asks before it changes anything, with undo.",
   "license": "MIT",
   "keywords": [
@@ -20,11 +20,11 @@
     "mcp",
     "sdk"
   ],
-  "homepage": "https://github.com/ehk2509/codico/blob/main/STANDALONE-CLI.md",
-  "bugs": "https://github.com/ehk2509/codico/issues",
+  "homepage": "https://github.com/elyrix-dev/codico/blob/main/STANDALONE-CLI.md",
+  "bugs": "https://github.com/elyrix-dev/codico/issues",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ehk2509/codico.git",
+    "url": "https://github.com/elyrix-dev/codico.git",
     "directory": "packages/cli"
   },
   "engines": {
