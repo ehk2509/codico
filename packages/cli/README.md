@@ -80,11 +80,12 @@ In Agent mode, press `a` on a command to always allow it in this folder, such as
 | --- | --- |
 | `@src/app.ts` | attach a file, a folder or an image |
 | Ctrl+V | paste a screenshot |
+| Ctrl+P | find any command, setting or earlier conversation |
+| Ctrl+F | search the conversation |
 | `!npm test` | run a command yourself and share its output |
-| `/diff` | see what changed |
+| `/diff` | see what changed, file by file |
 | `/undo` or `/rewind` | go back |
 | `/effort` | set how hard the model thinks |
-| Ctrl+R | search what you typed before |
 | `/resume` | open an earlier conversation |
 | `/` or `?` | see every command or shortcut |
 
@@ -109,6 +110,7 @@ In CI, give the key as an environment variable: `ANTHROPIC_API_KEY`, `OPENAI_API
 
 ## Make it yours
 
+- **Look and keys:** `/theme` has light, dark, high-contrast and colour-blind friendly colours, `/keys` changes any shortcut, and Tab in `/model` marks favourite models.
 - **Instructions and rules:** write `AGENTS.md`, or add files to `.codico/rules/` that can apply to some paths only.
 - **MCP servers:** add local or remote ones with `codico mcp add`, then manage and sign in from `/mcp`.
 - **Skills and agents:** install skills with `codico skill add owner/repo`, or write your own in `.codico/skills` and `.codico/agents`.

@@ -6,6 +6,7 @@ import { CLAUDE_CODE_MODELS } from '../claudeCodeClient';
 import { KEY_FOR_PROVIDER } from './agent';
 import { locate } from './cliProviders';
 import type { Choice } from './tui/select';
+import { SYMBOLS } from './tui/ansi';
 
 /** Entries of the model list that are not models: they lead to one. */
 export const CUSTOM_MODEL = '\u0000custom';
@@ -20,6 +21,9 @@ const CATALOG = require('../../media/models.json') as { tier: string; provider: 
 const catalog = (tier: string): { id: string; label: string; provider: string }[] =>
     CATALOG.filter(group => group.tier === tier).flatMap(group => group.models.map(model => ({ ...model, provider: group.provider })));
 
+/** What Ollama says about its models: size, precision, room on the disk. */
+const localFacts = new Map<string, string>();
+
 /**
  * Models served at the local endpoint: Ollama's /api/tags, or the OpenAI-compatible /v1/models that
  * llama.cpp, LM Studio, vLLM and similar servers expose.
@@ -30,8 +34,14 @@ export async function ollamaModels(url: string): Promise<string[] | Error> {
     try {
         const response = await fetch(base + '/api/tags', { signal: AbortSignal.timeout(2500) });
         if (response.ok) {
-            const body = await response.json() as { models?: { name: string }[] };
-            if (Array.isArray(body.models)) { return body.models.map(m => m.name); }
+            const body = await response.json() as { models?: { name: string; size?: number; details?: { parameter_size?: string; quantization_level?: string } }[] };
+            if (Array.isArray(body.models)) {
+                for (const m of body.models) {
+                    const facts = [m.details?.parameter_size, m.details?.quantization_level, m.size ? `${(m.size / 1e9).toFixed(1)} GB` : undefined].filter(Boolean);
+                    if (facts.length) { localFacts.set(m.name, facts.join(' · ')); }
+                }
+                return body.models.map(m => m.name);
+            }
         }
         failure = new Error(`HTTP ${response.status}`);
     } catch (error) { failure = error as Error; }
@@ -62,6 +72,19 @@ export function providerModels(provider: string): Choice<string>[] {
     return (found?.models ?? []).map(m => ({ value: `direct:${found!.id}/${m.id}`, label: m.displayName, hint: `${found!.name} · your API key` }));
 }
 
+/** Favourites first with their star, then the models used lately, then the others as they were. */
+export function arrangeModels(choices: Choice<string>[], favorites: string[], recent: string[]): Choice<string>[] {
+    const models = choices.filter(c => isModel(c.value));
+    const place = (choice: Choice<string>): number => {
+        const favorite = favorites.indexOf(choice.value);
+        const used = recent.indexOf(choice.value);
+        return favorite >= 0 ? favorite : choice.current ? 1000 : used >= 0 ? 1001 + used : 5000;
+    };
+    return [...models.map((choice, at) => ({ choice: { ...choice, mark: favorites.includes(choice.value) ? SYMBOLS.star : undefined, tag: !favorites.includes(choice.value) && recent.includes(choice.value) ? 'recent' : undefined }, at }))
+        .sort((a, b) => place(a.choice) - place(b.choice) || a.at - b.at).map(item => item.choice),
+        ...choices.filter(c => !isModel(c.value))];
+}
+
 /**
  * Everything this machine can use right now: pulled Ollama models, logged-in CLIs, providers with keys.
  * The entries after them lead to more: an API key, another server, an ID to type.
@@ -73,7 +96,7 @@ export async function modelChoices(current: string, ollamaUrl: string): Promise<
     };
     const local = await ollamaModels(ollamaUrl);
     if (Array.isArray(local)) {
-        for (const name of local) { add({ value: 'ollama/' + name, label: name, hint: 'runs on this computer' }); }
+        for (const name of local) { add({ value: 'ollama/' + name, label: name, hint: ['on this computer', localFacts.get(name)].filter(Boolean).join(' · ') }); }
     }
     if (cliFound('claude-code')) {
         for (const name of CLAUDE_CODE_MODELS) { add({ value: 'claude-code/' + name, label: `Claude ${name[0].toUpperCase() + name.slice(1)}`, hint: 'your Claude Code login' }); }

@@ -6,6 +6,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { THEMES } from './tui/theme';
 
 export interface UserConfig {
     model?: string;
@@ -20,6 +21,12 @@ export interface UserConfig {
     notify?: boolean;
     /** File paths in the transcript open in: VS Code, the system's default app, or are plain text. */
     links?: 'vscode' | 'file' | 'off';
+    /** Colours (tui/theme.ts); 'auto' takes the light or the dark one to suit the terminal's background. */
+    theme?: string;
+    /** An accent of one's own, over the theme's (#rrggbb). */
+    accent?: string;
+    /** Models marked with a star: listed first, and what Alt+M goes through. */
+    favoriteModels?: string[];
 }
 
 export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
@@ -32,6 +39,9 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     verbose: 'Show full tool output in the transcript (true/false)',
     notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
     links: 'Clickable file paths: vscode (open in VS Code), file (default app) or off (default: vscode when installed)',
+    theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,
+    accent: 'An accent colour of your own, as #rrggbb',
+    favoriteModels: 'Favourite models, with commas between them (tab in /model marks one)',
 };
 
 export function configFile(home = os.homedir()): string {
@@ -43,6 +53,17 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'theme':
+            if (value === 'auto' || THEMES.some(theme => theme.id === value)) { return value; }
+            throw new Error(`theme must be auto, ${THEMES.map(theme => theme.id).join(', ')}`);
+        case 'accent':
+            if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value.trim())) { return value.trim().toLowerCase(); }
+            throw new Error('accent must be a colour such as #6ea8fe');
+        case 'favoriteModels': {
+            const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : undefined;
+            if (!list || list.some(item => typeof item !== 'string')) { throw new Error('favoriteModels must be model IDs with commas between them'); }
+            return [...new Set((list as string[]).map(item => item.trim()).filter(Boolean))].slice(0, 50);
+        }
         case 'model': case 'ollamaUrl': case 'planModel':
             if (typeof value !== 'string' || !value.trim()) { throw new Error(`${key} must be a non-empty string`); }
             if (key === 'ollamaUrl' && !/^https?:\/\//i.test(value)) { throw new Error('ollamaUrl must start with http:// or https://'); }

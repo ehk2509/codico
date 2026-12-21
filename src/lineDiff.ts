@@ -30,6 +30,42 @@ function lcsOps(a: string[], b: string[]): Op[] {
     return ops.reverse();
 }
 
+/** One line of a comparison, with its number before and after the change. */
+export interface DiffLine { kind: ' ' | '+' | '-'; text: string; before?: number; after?: number }
+/** Changed lines that belong together, with a few unchanged ones around them. */
+export interface DiffHunk { lines: DiffLine[] }
+
+/** What changed between two texts, as hunks with line numbers. */
+export function diffHunks(before: string, after: string, context = CONTEXT): DiffHunk[] {
+    // A final line break ends the last line: it is not an empty line after it.
+    const split = (text: string): string[] => text === '' ? [] : text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+    const a = split(before);
+    const b = split(after);
+    let prefix = 0;
+    while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) { prefix++; }
+    let suffix = 0;
+    while (suffix < a.length - prefix && suffix < b.length - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) { suffix++; }
+    const midA = a.slice(prefix, a.length - suffix);
+    const midB = b.slice(prefix, b.length - suffix);
+    if (!midA.length && !midB.length) { return []; }
+    const middle = !midA.length || !midB.length ? [...midA.map((l): Op => ['-', l]), ...midB.map((l): Op => ['+', l])]
+        : midA.length * midB.length <= MAX_LCS_CELLS ? lcsOps(midA, midB) : sparseOps(midA, midB);
+    const ops: Op[] = [...a.slice(Math.max(0, prefix - context), prefix).map((l): Op => [' ', l]), ...middle,
+        ...a.slice(a.length - suffix, Math.min(a.length, a.length - suffix + context)).map((l): Op => [' ', l])];
+    let oldLine = Math.max(0, prefix - context);
+    let newLine = oldLine;
+    const lines = ops.map(([kind, text]): DiffLine => kind === '+' ? { kind, text, after: ++newLine } : kind === '-' ? { kind, text, before: ++oldLine } : { kind: ' ', text, before: ++oldLine, after: ++newLine });
+    const near = new Set<number>();
+    lines.forEach((line, i) => { if (line.kind !== ' ') { for (let c = Math.max(0, i - context); c <= Math.min(lines.length - 1, i + context); c++) { near.add(c); } } });
+    const hunks: DiffHunk[] = [];
+    lines.forEach((line, i) => {
+        if (!near.has(i)) { return; }
+        if (!hunks.length || !near.has(i - 1)) { hunks.push({ lines: [] }); }
+        hunks[hunks.length - 1].lines.push(line);
+    });
+    return hunks;
+}
+
 /** A middle too large for the table: aligned when the edits are few, else shown as one block. */
 function sparseOps(a: string[], b: string[]): Op[] {
     const kept = matchLines(a, b);

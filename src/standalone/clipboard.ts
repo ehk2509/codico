@@ -1,6 +1,6 @@
 /**
- * The image on the clipboard, for Ctrl+V in the chat. A terminal only passes text on, so the system is
- * asked with its own tools: osascript on macOS, PowerShell on Windows (also from WSL), wl-paste or xclip
+ * The clipboard: the image on it, for Ctrl+V in the chat, and text put on it (/copy). A terminal only
+ * passes text on, so for an image the system is asked with its own tools: osascript on macOS, PowerShell on Windows (also from WSL), wl-paste or xclip
  * on Linux. Each writes the image to its output; nothing is stored.
  */
 import { spawn } from 'node:child_process';
@@ -32,6 +32,35 @@ const runTool: RunTool = (file, args) => new Promise(resolve => {
     child.on('error', error => done(false, (error as NodeJS.ErrnoException).code === 'ENOENT'));
     child.on('close', code => done(code === 0));
 });
+
+/** Starts a tool that takes the text on its input. Some stay behind to hand the clipboard out: only the start is waited for. */
+export type GiveTool = (file: string, args: string[], input: string) => Promise<boolean>;
+const giveTool: GiveTool = (file, args, input) => new Promise(resolve => {
+    const child = spawn(file, args, { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true });
+    const timer = setTimeout(() => { child.kill(); resolve(false); }, 5000);
+    child.on('error', () => { clearTimeout(timer); resolve(false); });
+    child.on('exit', code => { clearTimeout(timer); resolve(code === 0); });
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(input);
+});
+
+/**
+ * Put text on the clipboard. Over SSH the clipboard is on the other side, so the terminal is asked to do
+ * it (OSC 52, returned for the caller to write); also where there is no tool. false: neither worked out.
+ */
+export async function copyText(text: string, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env, give: GiveTool = giveTool): Promise<{ sequence?: string }> {
+    const sequence = `\x1b]52;c;${Buffer.from(text, 'utf8').toString('base64')}\x07`;
+    if (env.SSH_CONNECTION || env.SSH_TTY) { return { sequence }; }
+    // Read as UTF-8 whatever the console's code page is.
+    const windows: [string, string[]] = ['powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+        '[Console]::InputEncoding = [Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())']];
+    const tools: [string, string[]][] = platform === 'darwin' ? [['pbcopy', []]]
+        : platform === 'win32' || inWsl(env) ? [windows]
+        : [...(env.WAYLAND_DISPLAY ? [['wl-copy', []] as [string, string[]]] : []),
+            ...(env.DISPLAY ? [['xclip', ['-selection', 'clipboard']], ['xsel', ['--clipboard', '--input']]] as [string, string[]][] : [])];
+    for (const [file, args] of tools) { if (await give(file, args, text)) { return {}; } }
+    return { sequence };
+}
 
 /** Prints the clipboard's image as base64; prints nothing when there is none. */
 const POWERSHELL = [

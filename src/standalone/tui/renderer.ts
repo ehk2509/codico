@@ -179,10 +179,6 @@ export function colorDiff(text: string, paint: Paint, maxLines = 60): string {
     return shown.map(l => '    ' + l).join('\n');
 }
 
-/** A tool result as it came, for the full-screen view (ctrl+o): the transcript shows most of them shortened. */
-export interface FullOutput { title: string; text: string; diff: boolean }
-const MAX_FULL_OUTPUTS = 60;
-
 export interface TurnStats { tools: number; failed: number; promptTokens: number; completionTokens: number; started: number; costUsd?: number }
 
 export function formatTokens(n: number): string {
@@ -209,10 +205,8 @@ export class TranscriptRenderer {
     /** The last tool call started: a result for another one (tools run together) names its tool. */
     private lastStarted: string | undefined;
     private verification?: 'passed' | 'failed' | 'unverified';
-    /** The latest tool results in full, oldest first. */
-    readonly outputs: FullOutput[] = [];
-    /** They can be opened from here (ctrl+o, in a chat): shortened results say so. */
-    expandable = false;
+    /** The key that opens results in full (in a chat): shortened ones name it. */
+    expandKey: () => string = () => '';
     /** The next file change was just shown on an approval card: its result line skips the diff. */
     diffShown = false;
     /** The task list is pinned above the input box: the transcript shows it in full once, then one line per update. */
@@ -401,13 +395,6 @@ export class TranscriptRenderer {
                 }
                 const ok = event.ok !== false;
                 const named = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
-                const full = ok && event.diff ? event.diff.text : event.text ?? '';
-                if (full.trim()) {
-                    const cut = ok && event.diff?.lines ? event.diff.lines - full.split('\n').length : 0;
-                    this.outputs.push({ title: `${toolLabel(event.tool ?? 'tool')}${named ? `(${truncate(named, 100)})` : ''}`,
-                        text: full + (cut > 0 ? `\n… ${cut} more lines: /diff last shows all of them` : ''), diff: ok && !!event.diff });
-                    if (this.outputs.length > MAX_FULL_OUTPUTS) { this.outputs.shift(); }
-                }
                 if (ok && event.diff) {
                     this.showDiff(event.diff, named);
                     this.spinner.start('Thinking');
@@ -423,7 +410,7 @@ export class TranscriptRenderer {
                     ? `${toolLabel(event.tool ?? 'tool')}${named ? `(${truncate(named, 40)})` : ''}: ${notFound}` : notFound;
                 const extra = this.verbose ? sanitize(event.text ?? '').split('\n').slice(0, 40) : preview;
                 const bodyLines = sanitize(event.text ?? '').split('\n').filter(line => line.trim() && !/^Exit code:/.test(line)).length;
-                const more = this.expandable && preview.length > 0 && bodyLines > extra.length ? p.gray(' · ctrl+o shows all') : '';
+                const more = this.expandKey() && preview.length > 0 && bodyLines > extra.length ? p.gray(` · ${this.expandKey()} shows all`) : '';
                 this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${color(truncate(shown, terminalWidth(this.err) - 8 - displayWidth(more)))}${more}\n`);
                 for (const line of extra) { this.err.write('     ' + p.gray(truncate(line, terminalWidth(this.err) - 8)) + '\n'); }
                 this.spinner.start('Thinking');
@@ -457,7 +444,7 @@ export class TranscriptRenderer {
             this.err.write('     ' + color(truncate(line, width - 8)) + '\n');
         }
         const hidden = Math.max(diff.lines ?? 0, lines.length) - Math.min(limit, lines.length);
-        if (hidden > 0) { this.err.write('     ' + p.gray(`… ${plural(hidden, 'more line')}${this.expandable ? ' · ctrl+o shows all' : ''}`) + '\n'); }
+        if (hidden > 0) { this.err.write('     ' + p.gray(`… ${plural(hidden, 'more line')}${this.expandKey() ? ` · ${this.expandKey()} shows all` : ''}`) + '\n'); }
     }
 
     /** `asks`: the reply ends with a question to the person. */

@@ -260,28 +260,6 @@ test('output is kept back while a full-screen view covers the transcript', () =>
   footer.detach();
 });
 
-test('the full-screen view scrolls, follows the size and gives the screen back', async () => {
-  const keys = new EventEmitter();
-  const out = Object.assign(new EventEmitter(), { columns: 40, rows: 7, text: '', write(t) { this.text += t; } });
-  const shown = () => { const at = out.text.lastIndexOf('\x1b[H'); return out.text.slice(at).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\r\n'); };
-  const lines = Array.from({ length: 30 }, (_, i) => ({ text: `line ${i + 1}` }));
-  const closed = m.view(keys, out, m.painter(false), { title: 'Everything', lines, start: 10 });
-  assert.match(out.text, /^\x1b\[\?1049h/, 'on a screen of its own');
-  assert.deepEqual(shown().slice(0, 3), ['● Everything', 'line 11', 'line 12']);
-  assert.match(shown()[6], /^11–15 of 30 lines/);
-  keys.emit('keypress', undefined, { name: 'end' });
-  assert.equal(shown()[5], 'line 30');
-  keys.emit('keypress', undefined, { name: 'pageup' });
-  assert.equal(shown()[1], 'line 22');
-  Object.assign(out, { rows: 4 });
-  out.emit('resize');
-  assert.deepEqual(shown().slice(0, 3), ['● Everything', 'line 22', 'line 23'], 'the line at the top stays there');
-  keys.emit('keypress', 'q', { name: 'q' });
-  await closed;
-  assert.match(out.text, /\x1b\[\?1049l\x1b\[\?25h$/);
-  assert.equal(keys.listenerCount('keypress') + out.listenerCount('resize'), 0);
-});
-
 test('a secret is drawn as dots; a pasted line break does not send it', async () => {
   const keys = new EventEmitter();
   let screen = '';
