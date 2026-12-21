@@ -2,6 +2,12 @@
 
 All notable changes to Codico will be documented in this file.
 
+## 0.14.1 - 2026-12-21
+
+### Fixed
+
+- Standalone CLI: right after continuing a conversation, a request could go without its checkpoint, so `/undo` could not take it back, and `/diff` could say that the checkpoint was gone. Codico was still counting the earlier changes, and both need the same git index. They now take turns.
+
 ## 0.14.0 - 2026-12-21
 
 ### Added
