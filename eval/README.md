@@ -347,6 +347,22 @@ On v8 the independent reviewer disputed the work in 38 of 60 runs (54 disputes),
 
 Six of the seven failures had no dispute at all, and five of them presented the work as done: tools-write-nested-fences, projection-current-reads twice, docs-no-verification-gate and checkpoint-credentials. checkpoint-credentials, which no run on v8 had failed, failed twice; on v8 the strict reviewer had disputed it for leaving out the user-facing rewind path, which is what its hidden test checks. The strict reviewer's disputes fall mostly on runs that pass, but they also make the agent find real misses. The change was not kept: it saved 5% of the tokens per solved task, for four more failures and four more false completions. Fewer steps have to come from work that does not check less.
 
+### Test runs targeted while working, tried and not kept (2026-12-22)
+
+On v8 the agent ran a project's whole test suite about twice a task (1.93 runs), besides the test files it was working on. Rule 9 of the agent's system prompt was given one more sentence: while working, run only the tests that cover the change; run the whole suite once, after the last change, and again only if code changes after that (branch perf/targeted-tests, da6c23a). Measured with 60 runs against the 60 on v8, Claude Haiku 5.5 at medium effort:
+
+| | Before | After |
+|---|---|---|
+| Solved | 57/60 | 57/60 |
+| False completion | 1 of 34 claims | 1 of 31 claims |
+| Whole-suite runs per run | 1.93 | 2.05 |
+| Single-file test runs per run | 4.05 | 4.74 |
+| Steps per run (median / mean) | 20.5 / 24.7 | 25.5 / 25.1 |
+| Minutes per run (median) | 2.38 | 2.40 |
+| Tokens per solved task | 908k | 937k |
+
+The model added single-file runs and kept running the whole suite as often: the sentence changed nothing it was meant to. Not kept.
+
 ### Claude Haiku 5.5 on v7 (2026-12-22): 25/30, and the corrections in v8
 
 All 30 tasks ran on `anthropic/claude-haiku-5.5`, as 15 workflow runs of 2 tasks, on main at 2859837 (Codico 0.17.0 and the changes since).
