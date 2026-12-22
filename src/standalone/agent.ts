@@ -356,6 +356,8 @@ export class StandaloneAgent {
     readonly history: ChatMessage[] = [];
     /** Evidence from the last completed user request in this session. */
     lastVerification?: CheckReport;
+    /** The model requests the last request made (its steps), the reviewer's and summaries' aside. */
+    lastSteps = 0;
     private activePlan = '';
     /** Prompt size the provider reported for the last request (0 when unknown or after compaction). */
     private lastPromptTokens = 0;
@@ -656,6 +658,7 @@ export class StandaloneAgent {
         if (!prompt.trim()) { return ''; }
         Object.assign(this.spent, { tokens: 0, costUsd: 0 });
         this.lastVerification = undefined;
+        this.lastSteps = 0;
         this.changedFrom.clear();
         this.changes = 0;
         let reviews = 0;
@@ -682,6 +685,7 @@ export class StandaloneAgent {
         let toldOfAgents = false;
         for (let step = 0; step < maxSteps; step++) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
+            this.lastSteps = step + 1;
             let response = '';
             let reasoning = '';
             const nativeCalls: NativeToolCall[] = [];

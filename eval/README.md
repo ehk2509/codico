@@ -308,6 +308,27 @@ v6's verifier for stream-resume-overlap followed only *exported* functions writt
 - both Haiku solutions pass;
 - both Haiku solutions **fail** once their `agentProvider.ts` wiring is removed.
 
+### Codico's CLI on v8 (2026-12-22): 29/30, with a third of the extension's steps and tokens
+
+The CLI (`--agent codico-cli`, branch feat/eval-cli) ran the 30 tasks once with Claude Haiku 5.5 at its default medium effort, as 15 workflow runs of 2 tasks: `codico agent "<task>" --json --auto --no-session`, with at most 100 steps and 5-minute commands. It includes the fix to its check tracker made while building this (a check that ran in the sandbox counted as one that did not finish).
+
+| | Extension (60 runs) | CLI (30 runs) | Claude Code (30 runs) |
+|---|---|---|---|
+| Solved | 57/60 | **29/30** | 26/30 |
+| False completion | 1 of 34 claims | 1 of 25 claims | 3 of 26 claims |
+| Regression-free | 57/57 | 29/29 | 26/26 |
+| Steps per task (median) | 20.5 | 12 | 13 |
+| Tool calls per task (median) | 32.5 | 18 | 12 |
+| Minutes per task (median) | 2.4 | 0.7 | 0.8 |
+| Output tokens per task (median) | 19.5k | 6.7k | 9.7k |
+| Tokens per solved task | 908k | 287k | 496k |
+| Cost per solved task | $0.036 | $0.011 | $0.019 (Claude Code's own figure) |
+
+- Its one failure is projection-current-reads, which every agent missed in some run; it claimed it done.
+- The CLI checks less. It has no acceptance criteria and no independent reviewer by default (`autoReview` is off), and 7 of its 30 runs ended without a test run after the last change; they type-checked or ran the code another way, said so, and passed. The extension ran a passing test after its last change in all 60 runs.
+- The extension and the CLI ran on the same GitHub runners, so their times compare; Claude Code ran on a workstation.
+- One run of the CLI against two of the extension: the extension's two runs differed by one task, so a one-task difference is within that.
+
 ### Codico against Claude Code on v8 (2026-12-22): 28/30 against 26/30, same model
 
 Claude Code 2.1.353 ran the 30 tasks with Claude Haiku 5.5 (`--agent claude-code --model claude-haiku-5-5`), one after another on a workstation, at its default effort, signed in with a Claude subscription, and without the user's own settings, hooks and MCP servers (`--setting-sources project,local --strict-mcp-config --no-session-persistence`). It is set against Codico's run on the final v8 above, with `node scripts/eval/compare.js`.
@@ -391,6 +412,11 @@ npm run eval:coding -- --agent oracle
 # Claude Code, headless, on the same tasks (needs the claude CLI and its credentials). It runs
 # with every permission granted (--dangerously-skip-permissions), in a throwaway worktree.
 npm run eval:coding -- --agent claude-code --model claude-sonnet-5-5 --repetitions 3
+
+# Codico's CLI on the same tasks (codico agent "<task>" --json), the same model through OpenRouter. It edits and runs
+# commands without asking (--auto), with at most 100 steps (the CLI's cap; the extension's runs have none) and 5-minute
+# commands, as in the extension.
+npm run eval:coding -- --agent codico-cli --model anthropic/claude-haiku-5.5
 
 # Task by task: which side is better on each task, a sign test, and the scorecards side by side
 node scripts/eval/compare.js eval/results/<codico run> eval/results/<claude-code run>

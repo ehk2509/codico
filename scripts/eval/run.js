@@ -5,7 +5,7 @@ const path = require('node:path');
 const { missingVerifierOutModules } = require('./verifierPreflight');
 const { evaluateHoldoutResult } = require('./resultPolicy');
 const { parseTap, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
-const { runClaudeCode, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
+const { runClaudeCode, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
 
 const root = path.resolve(__dirname, '../..');
 
@@ -109,17 +109,17 @@ async function modelPricing(model) {
 
 // oracle and noop check the tasks themselves: every task must pass with the historical fix, and fail without any change;
 // replay scores the solutions an earlier run recorded (--replay-from <its results folder>) again
-const AGENTS = ['codico', 'claude-code', 'oracle', 'noop', 'replay'];
+const AGENTS = ['codico', 'codico-cli', 'claude-code', 'oracle', 'noop', 'replay'];
 
 async function main() {
   const agentName = arg('--agent', 'codico');
   if (!AGENTS.includes(agentName)) { throw new Error(`--agent must be one of: ${AGENTS.join(', ')}`); }
   const apiKey = process.env.OPENROUTER_API_KEY;
-  if (agentName === 'codico' && !apiKey) {
+  if ((agentName === 'codico' || agentName === 'codico-cli') && !apiKey) {
     throw new Error('OPENROUTER_API_KEY is required. The benchmark never writes this key to results.');
   }
 
-  const model = arg('--model', agentName === 'codico' ? 'deepseek/deepseek-v4-flash' : agentName === 'oracle' ? 'reference-fix' : agentName === 'noop' ? 'no-change' : agentName === 'replay' ? 'recorded-patch' : '');
+  const model = arg('--model', agentName === 'codico' || agentName === 'codico-cli' ? 'deepseek/deepseek-v4-flash' : agentName === 'oracle' ? 'reference-fix' : agentName === 'noop' ? 'no-change' : agentName === 'replay' ? 'recorded-patch' : '');
   const replayFrom = arg('--replay-from', '');
   if (agentName === 'replay' && (!replayFrom || !fs.existsSync(replayFrom))) { throw new Error('--agent replay needs --replay-from <results folder of an earlier run>.'); }
   const regressionCheck = !has('--no-regression-check');
@@ -159,7 +159,7 @@ async function main() {
   }
   // Claude Code's evidence is read with the same recorder as Codico's change report
   const { PassportRecorder } = require(path.join(root, 'out', 'patchPassport.js'));
-  const pricing = agentName === 'codico' ? await modelPricing(model) : null;
+  const pricing = agentName === 'codico' || agentName === 'codico-cli' ? await modelPricing(model) : null;
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const resultDir = path.join(root, 'eval', 'results', `${stamp}-${safeName(agentName === 'codico' ? model : `${agentName}-${model || 'default'}`)}`);
@@ -286,6 +286,16 @@ async function main() {
           record.metrics = result.metrics;
           ({ finalReply, passport, costUsd } = result);
           if (!result.ok) { record.agentError = tail(result.stderr, 4000) || 'Claude Code reported an error'; }
+        } else if (agentName === 'codico-cli') {
+          const result = runCodicoCli(workspace, task.prompt, { root, model, effort: arg('--effort', ''), timeoutMs: timeoutMinutes > 0 ? timeoutMinutes * 60_000 : 0, PassportRecorder });
+          record.agentOk = result.ok;
+          record.agentTimedOut = result.timedOut;
+          record.metrics = result.metrics;
+          record.maxIterations = CLI_MAX_STEPS;
+          ({ finalReply, passport } = result);
+          // The cost OpenRouter reported, prompt caching included; from the token prices when it did not
+          costUsd = result.costUsd ?? tokenCost(result.metrics, pricing);
+          if (!result.ok) { record.agentError = result.error || tail(result.stderr, 4000) || 'The Codico CLI reported an error'; }
         } else if (agentName === 'replay') {
           const result = applyRecordedPatch(workspace, recordedPatch(replayFrom, runId));
           record.agentOk = result.ok;
@@ -367,7 +377,7 @@ async function main() {
         record.quality = scoreRun({
           success: record.success, finalReply, passport, changedFiles: record.changedFiles,
           referenceFiles: record.referenceFiles, newFiles: record.newFiles, before: testsBefore, after: testsAfter, expectedChanges: record.expectedTestChanges, costUsd,
-          steps: record.metrics?.steps, maxSteps: agentName === 'codico' ? record.maxIterations : 0,
+          steps: record.metrics?.steps, maxSteps: agentName === 'codico' || agentName === 'codico-cli' ? record.maxIterations : 0,
         });
 
         try { fs.unlinkSync(verifierDest); } catch {}
