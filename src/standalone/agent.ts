@@ -52,6 +52,24 @@ const DIFF_LIMIT = 1024 * 1024;
 /** What a file change did, for the transcript: unified-style diff lines (the first 400 of `lines`) and their counts. */
 export interface FileDiff { text: string; added: number; removed: number; created: boolean; lines?: number }
 
+/** The CLI's screenshot: also a comparison with a saved look of the page (browser.ts). */
+const BROWSER_SCREENSHOT_DEFINITION: NativeToolDefinition = {
+    name: 'browser_screenshot',
+    description: 'Capture the current browser page. With "baseline" (a name such as "home"), compare it with the look saved under that name: '
+        + 'the first time it is saved (the user approves), later you are told how much of the page changed, where, and around which elements, '
+        + 'with an image that marks the differences. Use it to check that a change did not alter how a page looks, or altered only what it should. '
+        + '"update": true saves the page as it is now as the new baseline, once the change is intended.',
+    inputSchema: {
+        type: 'object',
+        properties: {
+            baseline: { type: 'string', description: 'A name for the saved look: letters, digits, dots, dashes and underscores.' },
+            update: { type: 'boolean', description: 'Save the page as it is now as the baseline.' },
+            selector: { type: 'string', description: 'Only this element (a CSS selector); the whole page when absent.' },
+        },
+        additionalProperties: false,
+    },
+};
+
 /** The language servers, as the model asks them (lsp.ts): `languages`, those with a server installed. */
 const lspDefinition = (languages: string[]): NativeToolDefinition => ({
     name: 'lsp',
@@ -404,7 +422,7 @@ export class StandaloneAgent {
 
     private definitions(): NativeToolDefinition[] {
         const available = this.available();
-        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : [])];
+        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)).map(tool => tool.name === 'browser_screenshot' ? BROWSER_SCREENSHOT_DEFINITION : tool), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : [])];
     }
 
     private systemPrompt(): string {
