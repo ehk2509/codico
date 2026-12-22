@@ -27,6 +27,19 @@ export function cliVersion(): string {
 }
 
 
+/** Whether --allow-desktop can work here: the accessibility interface and the helper it runs through. */
+async function desktopCheck(): Promise<DoctorCheck> {
+    if (process.platform === 'linux') {
+        const probe = spawnSync('python3', ['-c', "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print(Atspi.get_desktop(0).get_child_count())"], { encoding: 'utf8', timeout: 8000 });
+        const count = Number(probe.stdout?.trim());
+        if (probe.status !== 0) { return { name: 'Desktop', status: 'warn', detail: '--allow-desktop needs python3 with AT-SPI: sudo apt install python3-gi gir1.2-atspi-2.0' }; }
+        return { name: 'Desktop', status: 'ok', detail: `--allow-desktop works through AT-SPI (${count} application${count === 1 ? '' : 's'} on the accessibility bus)` };
+    }
+    if (process.platform === 'darwin') { return { name: 'Desktop', status: 'ok', detail: '--allow-desktop works through System Events once the terminal has the Accessibility permission (System Settings → Privacy & Security)' }; }
+    if (process.platform === 'win32') { return { name: 'Desktop', status: 'ok', detail: '--allow-desktop works through UI Automation (PowerShell)' }; }
+    return { name: 'Desktop', status: 'warn', detail: `--allow-desktop is not supported on ${process.platform}` };
+}
+
 export async function runDoctor(model: string, ollamaUrl: string, cwd: string): Promise<DoctorCheck[]> {
     const checks: DoctorCheck[] = [];
     const major = Number(process.versions.node.split('.')[0]);
@@ -41,6 +54,8 @@ export async function runDoctor(model: string, ollamaUrl: string, cwd: string): 
     const rgVersion = rg ? spawnSync(rg, ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true }).stdout?.split('\n')[0]?.trim() : '';
     const confined = await sandboxMissing();
     checks.push({ name: 'Sandbox', status: confined ? 'warn' : 'ok', detail: confined ? `commands that run without asking are not confined: ${confined}` : `commands that run without asking run in the ${process.platform === 'darwin' ? 'macOS sandbox' : 'bubblewrap sandbox'}` });
+    // Other applications' windows (--allow-desktop), through the system's accessibility interface.
+    checks.push(await desktopCheck());
     // What this computer can run, and the local model that suits it.
     const hardware = await detectHardware();
     const suited = recommendModels(hardware).find(item => item.best);

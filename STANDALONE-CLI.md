@@ -373,6 +373,7 @@ skips it (for a CI runner that leaves standard input open).
 | `--cwd <directory>` | Work in this folder instead of the current one |
 | `--mcp-config <file>` | Read the MCP servers from this file instead of `.mcp.json` (with `--allow-mcp`) |
 | `--browser-path <file>` | The Chrome or Chromium program that `--allow-browser` uses |
+| `--allow-desktop` | Let Codico read and use other applications' windows; each step asks (see Desktop control) |
 
 ### Background jobs and schedules
 
@@ -659,6 +660,28 @@ come from a language server where one is installed ([Language servers](#language
 falls back to a lexical search. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.
+
+**Desktop control.** `codico --allow-desktop` lets the agent use the windows of other applications, through the
+system's accessibility interface, which is how screen readers see them:
+- `desktop windows` lists the open windows;
+- `desktop read` lists the elements of one, each with a path (such as `0/1`), its role, name, value, states and actions;
+- `click`, `type` (replaces a field's text), `focus` and `toggle` act on one element, named by its path or its name;
+- `desktop open` starts the program under test without waiting for it, and gives its window.
+
+It works by what the controls are and what they are called, not by pixels, so it also works with models that read only
+text, and under Wayland. Each step is asked first, because what a window shows goes to the model; `a` allows desktop
+actions for the session. Starting a program is always asked: it runs as you, outside the sandbox, until Codico ends. In
+Auto mode, the other steps run without asking.
+
+| System | How | What it needs |
+| --- | --- | --- |
+| Linux | AT-SPI | `python3-gi` and `gir1.2-atspi-2.0` (installed with GNOME and KDE) |
+| macOS | System Events | The Accessibility permission for the terminal (System Settings → Privacy & Security) |
+| Windows | UI Automation | Nothing more (PowerShell) |
+
+A program shows its controls only if it supports accessibility. GTK, Qt, Windows Forms, WPF and Cocoa apps do. Programs
+started from an editor may have it turned off (VS Code sets `NO_AT_BRIDGE=1`); `desktop open` turns it back on for what it
+starts. Electron apps need `--force-renderer-accessibility`. `codico doctor` says whether desktop control works here.
 
 **Visual regressions.** With the browser, the agent can save the look of a page and compare later versions with it.
 `browser_screenshot` with a `baseline` name saves the whole page (or one element, with `selector`) as

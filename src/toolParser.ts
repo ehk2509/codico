@@ -126,6 +126,19 @@ export interface LspSymbolTool {
     query: string;
 }
 
+/**
+ * The CLI's desktop control (--allow-desktop): other applications' windows, read and acted on through the
+ * system's accessibility interface. `element`: a path from `read`, or a name.
+ */
+export interface DesktopTool {
+    type: 'desktop';
+    action: 'windows' | 'read' | 'click' | 'type' | 'focus' | 'toggle' | 'open';
+    window?: string;
+    element?: string;
+    text?: string;
+    command?: string;
+}
+
 /** A question to the language server of a file's language (the standalone CLI). Lines count from 1. */
 export interface LspTool {
     type: 'lsp';
@@ -196,6 +209,7 @@ export type ToolCall =
     | McpCallTool
     | LspSymbolTool
     | LspTool
+    | DesktopTool
     | DebugGetVariablesTool
     | DebugGetCallstackTool
     | DebugListBreakpointsTool
@@ -220,7 +234,7 @@ export function toolFingerprint(tool: ToolCall): string {
     return `${tool.type}:${hash}`;
 }
 
-const TOOL_NAMES = 'write_file|read_file|list_directory|run_terminal|search_files|find_files|edit_file|get_diagnostics|fetch_url|web_search|remember|browser_navigate|browser_click|browser_type|browser_get_text|browser_screenshot|browser_close|mcp_call|lsp_symbol|lsp|debug_get_variables|debug_get_callstack|debug_list_breakpoints|update_todo|delegate|search_code|team|app|browser_expect|acceptance|debug';
+const TOOL_NAMES = 'write_file|read_file|list_directory|run_terminal|search_files|find_files|edit_file|get_diagnostics|fetch_url|web_search|remember|browser_navigate|browser_click|browser_type|browser_get_text|browser_screenshot|browser_close|mcp_call|lsp_symbol|lsp|desktop|debug_get_variables|debug_get_callstack|debug_list_breakpoints|update_todo|delegate|search_code|team|app|browser_expect|acceptance|debug';
 const TOOL_FENCE_OPEN_RE = new RegExp('(`{3,})(' + TOOL_NAMES + ')[ \\t]*\\r?\\n', 'g');
 const FENCE_LINE_RE = /^ {0,3}(`{3,})(.*)$/;
 
@@ -474,6 +488,11 @@ export function parseToolBody(toolType: string, body: string): ToolCall[] {
             if (query) { tools.push({ type: 'lsp_symbol', query }); }
             break;
         }
+        case 'desktop': {
+            const tool = desktopToolFromArgs({ action: extractField(body, 'action'), window: extractField(body, 'window'), element: extractField(body, 'element'), text: extractField(body, 'text'), command: extractField(body, 'command') });
+            if (tool) { tools.push(tool); }
+            break;
+        }
         case 'lsp': {
             const tool = lspToolFromArgs({ action: extractField(body, 'action'), file: extractField(body, 'file'), line: extractField(body, 'line'), symbol: extractField(body, 'symbol'), new_name: extractField(body, 'new_name') });
             if (tool) { tools.push(tool); }
@@ -512,6 +531,25 @@ export function parseToolBody(toolType: string, body: string): ToolCall[] {
     }
 
     return tools;
+}
+
+const DESKTOP_ACTIONS = ['windows', 'read', 'click', 'type', 'focus', 'toggle', 'open'] as const;
+
+/** A desktop call from the model's arguments, or null when it lacks what its action needs. */
+export function desktopToolFromArgs(args: Record<string, unknown>): DesktopTool | null {
+    const text = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : undefined;
+    const action = text('action')?.toLowerCase() as DesktopTool['action'] | undefined;
+    if (!action || !(DESKTOP_ACTIONS as readonly string[]).includes(action)) { return null; }
+    const window = text('window');
+    const element = text('element');
+    const command = text('command');
+    // What is typed is kept as it is, spaces too.
+    const typed = typeof args.text === 'string' ? args.text : undefined;
+    if (action === 'open' && !command) { return null; }
+    if (action !== 'open' && action !== 'windows' && !window) { return null; }
+    if (['click', 'type', 'focus', 'toggle'].includes(action) && !element) { return null; }
+    if (action === 'type' && typed === undefined) { return null; }
+    return { type: 'desktop', action, ...(window ? { window } : {}), ...(element ? { element } : {}), ...(typed !== undefined ? { text: typed } : {}), ...(command ? { command } : {}) };
 }
 
 const LSP_ACTIONS = ['definition', 'references', 'hover', 'symbols', 'diagnostics', 'rename'] as const;

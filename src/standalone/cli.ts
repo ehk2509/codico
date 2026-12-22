@@ -20,6 +20,7 @@ import { RequestMark, SavedSession, SessionStore, restoredMarks } from './sessio
 import { ProjectContext } from './projectContext';
 import { StdioMcp, loadMcpConfig } from './mcp';
 import { CliBrowser } from './browser';
+import { CliDesktop } from './desktop';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
@@ -106,6 +107,7 @@ export const HELP = [
 '  --allow-mcp                       Opt in to executing configured MCP servers',
 '  --mcp-config <file>               Alternate .mcp.json config (requires --allow-mcp)',
 '  --allow-browser                   Enable Playwright browser tools',
+'  --allow-desktop                   Let Codico read and use other windows (accessibility); each step asks',
 '  --allow-web                       Enable external web fetch/search tools',
 '  --browser-path <file>             Installed Chromium/Chrome executable',
 '  --browser-local                   Permit browser access to localhost/private sites',
@@ -189,6 +191,8 @@ export interface CliOptions {
     allowMcp:boolean;
     mcpConfig?:string;
     allowBrowser:boolean;
+    /** --allow-desktop: the desktop tool, for other applications' windows. */
+    allowDesktop?:boolean;
     allowWeb:boolean;
     browserLocal:boolean;
     browserPath?:string;
@@ -280,6 +284,7 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
             case '--allow-mcp':opts.allowMcp=true;break;
             case '--mcp-config':opts.mcpConfig=value();break;
             case '--allow-browser':opts.allowBrowser=true;break;
+            case '--allow-desktop':opts.allowDesktop=true;break;
             case '--browser-local':opts.browserLocal=true;break;
             case '--allow-web':opts.allowWeb=true;break;
             case '--browser-path':opts.browserPath=path.resolve(value());break;
@@ -818,7 +823,8 @@ export async function main(argv:string[]):Promise<number> {
     const sandboxKnown=sandboxMissing().then(problem=>{sandboxProblem=problem;});
     /** What is said when Codico starts to work without asking. */
     const autoWarning=():string=>`  ! Auto mode: Codico will edit files and run commands without asking. `+((config.sandbox??'unattended')==='off'?'Commands run with your account\'s full rights.'
-        :sandboxProblem?`Commands run with your account's full rights: ${sandboxProblem}.`:'Commands run in a sandbox: they write only in this folder, package caches and temporary folders.');
+        :sandboxProblem?`Commands run with your account's full rights: ${sandboxProblem}.`:'Commands run in a sandbox: they write only in this folder, package caches and temporary folders.')
+        +(opts.allowDesktop?' Desktop control is on: it reads other windows and clicks and types in them without asking (starting a program still asks).':'');
     /**
      * Language servers: started when the agent first changes or asks about a file of their language. A server
      * reads the project and may run its tools (such as the project's own TypeScript), so it is asked once a
@@ -939,7 +945,7 @@ export async function main(argv:string[]):Promise<number> {
     const closeView=async():Promise<void>=>{viewing?.abort();await viewClosed;};
     const diffStyle=(line:string,e:Paint):(text:string)=>string=>line.startsWith('@@')?e.cyan:line.startsWith('+')?e.green:line.startsWith('-')?e.red:e.gray;
 
-    const KIND_NAME:Record<ApprovalKind,string>={edits:'edits','read-commands':'read-only commands',commands:'commands',mcp:'MCP tools',browser:'browser actions',web:'web pages'};
+    const KIND_NAME:Record<ApprovalKind,string>={edits:'edits','read-commands':'read-only commands',commands:'commands',mcp:'MCP tools',browser:'browser actions',web:'web pages',desktop:'desktop actions'};
     type CardAnswer='y'|'a'|'n'|'why'|'edit'|'always';
     /**
      * The approval card: one keypress decides. Enter approves, Esc denies, `a` approves this kind of action
@@ -979,7 +985,9 @@ export async function main(argv:string[]):Promise<number> {
         const hidden=rest.length-shown.length;
         const partial=hidden>0||head.length>longest||shown.some(line=>line.length>longest);
         const style=(line:string):(text:string)=>string=>kind==='write'?diffStyle(line,e):(text=>text);
-        const lines=['',`${e.yellow('?')} ${review.who?`${e.accent(review.who)} ${e.gray('asks:')} `:''}${e.bold(kind==='write'?'Allow this change?':'Allow this command?')}`,...(review.note?[`  ${e.yellow(review.note)}`]:[]),`  ${e.bold(cut(head))}`,
+        // What is asked, as the person reads it: a change, a command, or a step on another window.
+        const asked=kind==='write'?'Allow this change?':category==='desktop'?'Allow this step on the desktop?':'Allow this command?';
+        const lines=['',`${e.yellow('?')} ${review.who?`${e.accent(review.who)} ${e.gray('asks:')} `:''}${e.bold(asked)}`,...(review.note?[`  ${e.yellow(review.note)}`]:[]),`  ${e.bold(cut(head))}`,
             ...shown.map(line=>'    '+style(line)(cut(line)))];
         if(partial){lines.push('    '+e.yellow(hidden>0?`… ${hidden} more line${hidden===1?'':'s'} not shown`:'… cut to fit')+e.gray(' · v shows all of it'));}
         const keysLine=[`${e.green('enter')} approve`,`${e.red('esc')} deny`];
@@ -1168,6 +1176,7 @@ export async function main(argv:string[]):Promise<number> {
     });
 
     let browser:CliBrowser|undefined;
+    let desktop:CliDesktop|undefined;
     let web:CliWeb|undefined;
     let mcp:StdioMcp|undefined;
     let session:SavedSession|undefined;
@@ -1276,6 +1285,7 @@ export async function main(argv:string[]):Promise<number> {
             for(const issue of issues){warn(pe.yellow('codico: '+issue));}
         }
         if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal,opts.cwd);}
+        if(opts.allowDesktop){desktop=new CliDesktop(approve);process.once('exit',()=>desktop?.stopAll());}
         if(opts.allowWeb){web=new CliWeb(approve);}
         // Other agents, led by this one (/team, --team): each that writes works in a copy of the project.
         let teaming=opts.mode==='agent'&&opts.team;
@@ -1366,7 +1376,7 @@ export async function main(argv:string[]):Promise<number> {
         const makeAgent=(history:ChatMessage[]):StandaloneAgent=>{
             const instance=new StandaloneAgent({
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
-                maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
+                maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,desktop,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
                 sandbox:sandboxChoice(),languageServers,
                 team:leading()?{definition:TEAM_DEFINITION,prompt:leadPrompt(config.maxAgents??4),run:(tool,signal)=>team.run(tool,signal),unfinished:()=>team.unfinished(),nudge:()=>team.nudge()}:undefined,
@@ -2140,7 +2150,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
-                ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
+                ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],['desktop',opts.allowDesktop?'on: other windows, each step asked unless allowed':'off (--allow-desktop)'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
                 ['config',configFile()],
             ];
@@ -3422,6 +3432,7 @@ export async function main(argv:string[]):Promise<number> {
         void languageServers?.killAll();
         await mcp?.close();
         await browser?.close();
+        desktop?.stopAll();
         terminal.close();
     }
 }

@@ -28,7 +28,7 @@ import { findMentions } from './tui/input';
 import { failoverReason } from './models';
 import { SandboxChoice, commandBox } from './sandbox';
 import { LanguageServer, LanguageServers } from './lsp';
-import type { LspTool } from '../toolParser';
+import type { DesktopTool, LspTool } from '../toolParser';
 import { nativeClarifyBlock } from '../nativeTools';
 import { isDocumentationFile } from '../agentEfficiency';
 import { teamLabel, type TeamTool } from '../teamTools';
@@ -51,6 +51,28 @@ const DIFF_LIMIT = 1024 * 1024;
 
 /** What a file change did, for the transcript: unified-style diff lines (the first 400 of `lines`) and their counts. */
 export interface FileDiff { text: string; added: number; removed: number; created: boolean; lines?: number }
+
+/** Other applications' windows, through the system's accessibility interface (desktop.ts). */
+const DESKTOP_DEFINITION: NativeToolDefinition = {
+    name: 'desktop',
+    description: 'Read and use the windows of other applications on this computer, through the accessibility interface: by what the controls are and what they are called, not by pixels. '
+        + '"windows" lists the open windows; "read" lists the elements of one (each with a [path], its role, name, value, states and actions); '
+        + '"click", "type" (replaces a field\'s text), "focus" and "toggle" act on one element, named by its [path] from read or by its name; '
+        + '"open" starts a program (the app you are testing) without waiting for it, and gives its window. '
+        + 'Read the window again after acting to see the effect. Act only on windows the user asked you to use or the program you started; the user approves each step.',
+    inputSchema: {
+        type: 'object',
+        properties: {
+            action: { type: 'string', enum: ['windows', 'read', 'click', 'type', 'focus', 'toggle', 'open'] },
+            window: { type: 'string', description: 'The window: its id from "windows", its title, or its application\'s name.' },
+            element: { type: 'string', description: 'The element: its [path] from "read" (such as 0/1), or its name.' },
+            text: { type: 'string', description: 'type: the text the field should hold.' },
+            command: { type: 'string', description: 'open: the command that starts the program.' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+    },
+};
 
 /** The CLI's screenshot: also a comparison with a saved look of the page (browser.ts). */
 const BROWSER_SCREENSHOT_DEFINITION: NativeToolDefinition = {
@@ -181,6 +203,15 @@ line: 12
 symbol: loadConfig
 \`\`\``;
 
+/** With desktop control: how to test a program's window, and the tool in the fenced form. */
+const DESKTOP_PROMPT = `[Desktop]
+You can use other applications' windows through their accessibility interface. To test a program with a window: start it with desktop open, read its window, act on its elements by [path] or name, then read again to check the effect. What a window shows goes to you: use only the windows the user asked for, or the program you started. Fenced form:
+\`\`\`desktop
+action: click
+window: Codico desktop test
+element: Greet
+\`\`\``;
+
 /** How the model asks the user something; the chat shows the options as a menu. */
 const QUESTION_PROMPT = `When something only the user can decide would change the work, ask them. Do not ask about what you can find out in the project or choose sensibly yourself. To ask, end your reply with one block like this and no tool call; the user picks an option or types another answer:
 <clarify>
@@ -247,6 +278,8 @@ export interface StandaloneConfig {
     project?: ProjectContext;
     mcp?: StdioMcp;
     browser?: CliBrowser;
+    /** Other applications' windows, read and acted on (--allow-desktop): the desktop tool. */
+    desktop?: { run(tool: DesktopTool, signal: AbortSignal): Promise<string> };
     web?: CliWeb;
     allowDelegation?: boolean;
     /** Other agents this one can lead: the team tool (agents.ts). */
@@ -417,12 +450,13 @@ export class StandaloneAgent {
         if (this.config.web) { tools.add('fetch_url'); tools.add('web_search'); }
         if (this.config.mcp?.tools.length) { tools.add('mcp_call'); }
         if (this.config.browser) { for (const name of BROWSER_TOOLS) { tools.add(name); } }
+        if (this.config.desktop) { tools.add('desktop'); }
         return tools;
     }
 
     private definitions(): NativeToolDefinition[] {
         const available = this.available();
-        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)).map(tool => tool.name === 'browser_screenshot' ? BROWSER_SCREENSHOT_DEFINITION : tool), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : [])];
+        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)).map(tool => tool.name === 'browser_screenshot' ? BROWSER_SCREENSHOT_DEFINITION : tool), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : []), ...(available.has('desktop') ? [DESKTOP_DEFINITION] : [])];
     }
 
     private systemPrompt(): string {
@@ -450,7 +484,8 @@ export class StandaloneAgent {
         const extra = this.config.extraInstructions?.trim() ? '[Additional instructions from the user]\n' + this.config.extraInstructions.trim() : '';
         const questions = this.config.canAsk === undefined ? '' : this.config.canAsk ? QUESTION_PROMPT : NO_QUESTIONS_PROMPT;
         const servers = available.has('lsp') ? LSP_PROMPT : '';
-        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, this.config.team?.prompt ?? '', servers, questions, project, mcp, extra]
+        const desktop = available.has('desktop') ? DESKTOP_PROMPT : '';
+        return [instructions, environmentSection(this.workspace.cwd), 'Enabled tools for this session: ' + enabled, mode, this.config.team?.prompt ?? '', servers, desktop, questions, project, mcp, extra]
             .filter(Boolean).join('\n\n');
     }
 
@@ -964,6 +999,8 @@ export class StandaloneAgent {
                 result = await this.config.mcp.call(tool.server, tool.tool, tool.args, signal);
             } else if (this.config.web && (tool.type === 'fetch_url' || tool.type === 'web_search')) {
                 result = await this.config.web.execute(tool, signal);
+            } else if (tool.type === 'desktop' && this.config.desktop) {
+                result = await this.config.desktop.run(tool, signal);
             } else if (BROWSER_TOOLS.includes(tool.type) && this.config.browser) {
                 result = await this.config.browser.execute(tool, signal);
             } else if (tool.type === 'remember') {
@@ -1031,6 +1068,7 @@ export function toolArgument(tool: ToolCall): string {
     if (tool.type === 'mcp_call') { return `${tool.server}/${tool.tool}`; }
     if (tool.type === 'team') { return tool.action === 'start' ? `start ${teamLabel({ ...tool, name: tool.name ?? tool.role ?? tool.roleName })}` : tool.action === 'wait' ? `wait${tool.workers?.length ? ` for ${tool.workers.join(', ')}` : ''}` : teamLabel(tool); }
     if (tool.type === 'search_files') { return tool.pattern + (tool.glob ? ` in ${tool.glob}` : ''); }
+    if (tool.type === 'desktop') { return tool.action === 'open' ? `open ${tool.command ?? ''}` : `${tool.action}${tool.element ? ` ${tool.element}` : ''}${tool.text !== undefined ? ` "${tool.text.slice(0, 60)}"` : ''}${tool.window ? ` · ${tool.window}` : ''}`; }
     if (tool.type === 'lsp') { return `${tool.action}${tool.symbol ? ` ${tool.symbol}` : ''}${tool.newName ? ` → ${tool.newName}` : ''} · ${tool.file}${tool.line ? `:${tool.line}` : ''}`; }
     for (const key of ['command', 'filepath', 'dirpath', 'pattern', 'query', 'url', 'task', 'selector', 'content']) {
         if (typeof t[key] === 'string' && t[key]) { return (t[key] as string).split(/\r?\n/)[0].slice(0, 400); }

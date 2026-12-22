@@ -127,7 +127,8 @@ test('approval kinds come from what is asked; all commands include the read-only
   assert.equal(m.allowedBy(new Set(['commands']), 'read-commands'), true);
   assert.equal(m.allowedBy(new Set(['read-commands']), 'commands'), false);
   assert.equal(m.allowedBy(new Set(['edits']), undefined), false);
-  assert.deepEqual(m.APPROVAL_KINDS.map(k => k.kind), ['edits', 'read-commands', 'commands', 'mcp', 'browser', 'web']);
+  assert.deepEqual(m.APPROVAL_KINDS.map(k => k.kind), ['edits', 'read-commands', 'commands', 'mcp', 'browser', 'desktop', 'web']);
+  assert.equal(m.approvalKind('command', 'Desktop: click the button "Greet" in "Main"'), 'desktop');
 });
 
 test('an approval can be refused with a reason, or approved with the person\'s own version', async t => {
