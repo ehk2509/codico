@@ -9,13 +9,19 @@ import { MarkdownStream } from './markdown';
 import type { PagerContent, PagerRow } from './pager';
 import { summarizeResult, toolLabel } from './renderer';
 import type { StandaloneEvent } from '../agent';
+import type { TimelineEntry } from '../sessions';
 
 export type Block =
-    /** `place`: how many messages the model's history had before it (the request /rewind goes back to). */
-    | { kind: 'you'; text: string; place?: number }
-    | { kind: 'codico'; text: string }
-    /** `at` and `seconds`: when it started, and how long it took. */
-    | { kind: 'step'; title: string; summary: string; output: string; diff: boolean; failed: boolean; running?: boolean; at?: number; seconds?: number };
+    /**
+     * `place`: how many messages the model's history had before it (the request /rewind goes back to).
+     * `at`: when it was sent; `tokens`: what the request used.
+     */
+    | { kind: 'you'; text: string; place?: number; at?: number; tokens?: number }
+    | { kind: 'codico'; text: string; at?: number }
+    /** `at` and `seconds`: when it started, and how long it took. `tool`: the tool's name. */
+    | { kind: 'step'; title: string; summary: string; output: string; diff: boolean; failed: boolean; running?: boolean; at?: number; seconds?: number; tool?: string }
+    /** What happened beside the steps: a review, a check that passed, another model taking over. */
+    | { kind: 'note'; text: string; at?: number; warn?: boolean };
 
 const MAX_BLOCKS = 3000;
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
@@ -62,10 +68,17 @@ export class Recorder {
     constructor(private readonly talk: Conversation) { }
 
     take(e: StandaloneEvent): void {
-        if (e.type === 'text') { if (e.text && !/^Stopped after \d+ model requests/.test(e.text)) { this.talk.add({ kind: 'codico', text: e.text }); } return; }
+        if (e.type === 'text') { if (e.text && !/^Stopped after \d+ model requests/.test(e.text)) { this.talk.add({ kind: 'codico', text: e.text, at: Date.now() }); } return; }
+        if (e.type === 'usage') {
+            const request = [...this.talk.blocks].reverse().find((block): block is Extract<Block, { kind: 'you' }> => block.kind === 'you');
+            if (request) { request.tokens = (request.tokens ?? 0) + (e.promptTokens ?? 0) + (e.completionTokens ?? 0); this.talk.touch(); }
+            return;
+        }
+        const note = noteOf(e);
+        if (note) { this.talk.add({ kind: 'note', at: Date.now(), ...note }); return; }
         if (e.type === 'toolStart') {
             const argument = sanitize(e.text ?? '').replace(/\s+/g, ' ').trim();
-            const step: Step = { kind: 'step', title: toolLabel(e.tool ?? 'tool') + (argument ? `(${truncate(argument, 100)})` : ''), summary: 'running', output: '', diff: false, failed: false, running: true, at: Date.now() };
+            const step: Step = { kind: 'step', title: toolLabel(e.tool ?? 'tool') + (argument ? `(${truncate(argument, 100)})` : ''), summary: 'running', output: '', diff: false, failed: false, running: true, at: Date.now(), tool: e.tool };
             this.talk.add(step);
             this.running.set(e.callId ?? '', step);
             return;
@@ -93,6 +106,46 @@ export class Recorder {
         step.seconds = (Date.now() - (step.at ?? Date.now())) / 1000;
         this.talk.touch();
     }
+}
+
+/** A review, a check that passed or another model, as a line of the conversation. */
+function noteOf(e: StandaloneEvent): { text: string; warn?: boolean } | undefined {
+    if (e.type === 'review') {
+        const found = e.findings ?? [];
+        const text = e.ok === false ? e.text ?? 'The review could not be done'
+            : !found.length ? 'Review: no problems found' : `Review: ${plural(found.length, 'problem')}${e.final ? ' left' : ''}\n${found.map(item => `- ${item}`).join('\n')}`;
+        return { text, warn: e.ok === false || found.length > 0 };
+    }
+    if (e.type === 'verification' && e.ok && e.text) { return { text: e.text }; }
+    if (e.type === 'model') { return { text: `${e.argument ?? 'The model'} is ${e.tool ?? 'failing'}: going on with ${e.text ?? 'another model'}`, warn: true }; }
+    return undefined;
+}
+
+/** The parts of a conversation as they are saved with it: the latest ones, long texts cut. */
+export function savedTimeline(blocks: readonly Block[], most = 600): TimelineEntry[] {
+    const cut = (text: string, max: number): string => text.length > max ? text.slice(0, max) + `\n… ${text.length - max} more characters` : text;
+    return blocks.slice(-most).flatMap((block): TimelineEntry[] => {
+        const at = block.at ?? 0;
+        switch (block.kind) {
+            case 'you': return [{ kind: 'you', text: cut(block.text, 4000), at, ...(block.place !== undefined ? { place: block.place } : {}), ...(block.tokens ? { tokens: block.tokens } : {}) }];
+            case 'codico': return [{ kind: 'codico', text: cut(block.text, 20_000), at }];
+            case 'note': return [{ kind: 'note', text: cut(block.text, 2000), at, ...(block.warn ? { warn: true } : {}) }];
+            case 'step': return block.running ? [] : [{ kind: 'step', title: block.title, summary: block.summary, output: cut(block.output, 3000), diff: block.diff, failed: block.failed, at, seconds: block.seconds ?? 0, ...(block.tool ? { tool: block.tool } : {}) }];
+        }
+    });
+}
+
+/** Saved parts as blocks again (`at` 0: not known, as in a conversation saved before they were kept). */
+export function restoredBlocks(entries: readonly TimelineEntry[]): Block[] {
+    return entries.map((entry): Block => {
+        const at = entry.at || undefined;
+        switch (entry.kind) {
+            case 'you': return { kind: 'you', text: entry.text, at, place: entry.place, tokens: entry.tokens };
+            case 'codico': return { kind: 'codico', text: entry.text, at };
+            case 'note': return { kind: 'note', text: entry.text, at, warn: entry.warn };
+            case 'step': return { kind: 'step', title: entry.title, summary: entry.summary, output: entry.output, diff: entry.diff, failed: entry.failed, at, seconds: entry.seconds, tool: entry.tool };
+        }
+    });
 }
 
 /** The code blocks of a markdown text, without their fences. */
@@ -146,6 +199,11 @@ export function conversationView(talk: Pick<Conversation, 'blocks' | 'version'>,
                     return;
                 }
                 if (block.kind === 'codico') { for (const text of answer(block, width)) { rows.push({ text }); } return; }
+                if (block.kind === 'note') {
+                    sanitize(block.text).split('\n').flatMap(line => cutColumns(line, width - 5))
+                        .forEach((line, j) => rows.push({ text: `  ${p.gray(j ? ' ' : SYMBOLS.branch)}  ${(block.warn ? p.yellow : p.gray)(line)}` }));
+                    return;
+                }
                 const isOpen = open.has(block);
                 const item = numberOf(block);
                 const mark = block.running ? p.accent('…') : block.failed ? p.red(SYMBOLS.cross) : p.green(SYMBOLS.check);
