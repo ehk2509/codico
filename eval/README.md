@@ -9,7 +9,7 @@ Codico's coding-quality evidence is measured with a frozen historical-regression
 | Task | The request says | v7's test required | v8 |
 |---|---|---|---|
 | native-clarify-invalid-calls | a rejected call shows the arguments it received "as JSON" | compact JSON only (`{"path":"a.ts"}`) | any JSON spacing |
-| tools-stream-closing-line | `start` and `end` give the fence's span | the span without the newline that ends the closing line | with or without it |
+| tools-stream-closing-line | `start` and `end` give the fence's span, and `body` is the text between the fence lines | the span without the newline that ends the closing line, and the body without the newline before it | with or without each newline |
 | markdown-collapsible-code | the label is "followed by" a `<button class="code-toggle"` | the button directly after the label's `</span>` | anywhere after the label in the header, before the code |
 | stream-resume-overlap | a general overlap calculation, applied where a stream resumes | functions found by a pattern that missed type parameters (`function* name<C …>(`) | the code read with the TypeScript parser |
 | edit-result-snippet | "lines A–B, as in your edit", just after numbers said to be "not of the edit" | the file's line numbers | the request now says A–B are the file's line numbers |
@@ -21,6 +21,7 @@ Each correction was checked with the runner itself (`--no-regression-check`):
 - `--agent noop` fails all five, and `--agent oracle` passes all five.
 - `--agent replay` of the solutions Claude Haiku 5.5 wrote on 2026-12-22 (below): the four whose tests were loosened now pass. edit-result-snippet still fails, as it should: that solution used the other numbering.
 - A wrong variant of each of those four solutions still fails, on the check that was loosened: the arguments listed by name instead of shown as JSON; a span that stops before the closing line; the toggle before the label; the overlap calculation no longer called where the stream resumes.
+- The body check of tools-stream-closing-line was corrected after a first run on v8 as first drafted (29/30), whose one failure was that task again: its solution kept the newline before the closing line in each body. Replayed, that solution now passes, the earlier one still does, and a body that starts at the opening line fails.
 
 `tests/evalManifest.test.js` checks that v8 differs from v7 in these five tasks only.
 
