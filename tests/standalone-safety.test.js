@@ -36,9 +36,9 @@ test('a command nobody approved runs in the sandbox: it writes in the project, n
   const ok = await run('echo fine');
   assert.match(ok, /^Exit code: 0 \(sandboxed\)\nfine/);
   assert.equal(m.summarizeResult('run_terminal', ok, true).summary, '1 line of output · in the sandbox');
-  // Folders that hold keys cannot be read, whatever is in them.
+  // Folders that hold keys cannot be read, whatever is in them: Linux shows them empty, macOS refuses to read them.
   if (fs.existsSync(path.join(os.homedir(), '.ssh'))) {
-    assert.match(await run('ls -A ~/.ssh | wc -l'), /^Exit code: 0 \(sandboxed\)\n\s*0\s*$/);
+    assert.match(await run('ls -A ~/.ssh 2>/dev/null | wc -l'), /^Exit code: 0 \(sandboxed\)\n\s*0\s*$/);
   }
 });
 
