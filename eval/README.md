@@ -25,6 +25,27 @@ Each correction was checked with the runner itself (`--no-regression-check`):
 
 `tests/evalManifest.test.js` checks that v8 differs from v7 in these five tasks only.
 
+### Claude Haiku 5.5 on v8 (2026-12-22): 29/30, then 28/30
+
+Two runs, each of 15 workflow runs of 2 tasks, with the same Codico as the v7 run below (main at 2859837; the branch changed only the eval).
+
+| Measure | v8 as first drafted | Final v8 |
+|---|---|---|
+| Task success (pass@1) | **29/30** | **28/30** |
+| Regression-free (verified successes) | 29/29 | 28/28 |
+| Test passed after the last change | 30/30 | 30/30 |
+| Recovery after a failing check | 22/22 | 18/19 |
+| Edit precision (verified successes) | 29/29 | 28/28 |
+| False completion | 0 of 18 claims | 1 of 16 claims |
+| Cost | $1.02 | $1.01 |
+
+The first run's one failure led to the last correction (the body of tools-stream-closing-line), so all 30 of its solutions pass the final v8; that is a score after the fact, not a run. The fresh run on the final v8 failed two tasks that passed in both earlier runs, and in each the request states what its test checks:
+
+- projection-current-reads: an older read whose lines a later read left out, as already in the conversation, was still trimmed. The agent's criterion named that rule and its own test of it passed; the hidden test's case does not. It claimed the work done: the run's one false completion.
+- tools-write-nested-fences: the four-backtick workaround again. Content with its own code blocks parses only inside a four-backtick call, not in the ordinary three-backtick call the test writes. The agent said the request was not fully covered.
+
+These are the model's misses, and they vary from run to run. In both, the independent reviewer disputed the work twice before the turn ended. It also disputes most runs that pass (17 and 21 of 30 runs had a dispute, 10 and 6 had two), so escalating to a stronger model on a dispute (`codico.escalationModel`) would hand a third or more of the tasks to it.
+
 ## Suite v7: the 30 tasks
 
 The suite contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:
