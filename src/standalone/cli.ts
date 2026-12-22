@@ -44,7 +44,8 @@ import { CliHooks } from './hooks';
 import { KeyRouter, EditableLine, moveVertical } from './tui/keys';
 import { suggest, applySuggestion, mentionText, suggestionRows, Suggestions, SuggestionSources } from './tui/suggest';
 import { PagerContent, PagerOptions, page, plainText, styledText } from './tui/pager';
-import { Block, Conversation, Recorder, codeBlocks, conversationView } from './tui/conversation';
+import { Block, Conversation, Recorder, codeBlocks, conversationView, savedTimeline, restoredBlocks } from './tui/conversation';
+import { timelineView } from './tui/timeline';
 import { DiffFile, diffFile, diffView, parseUnified } from './tui/diffView';
 import { ACTIONS, Action, Keymap, keyName, keyProblem } from './tui/keymap';
 import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAccent, setTheme, themeById } from './tui/theme';
@@ -80,7 +81,7 @@ export const HELP = [
 '  codico jobs [list|show|stop] [id] Background jobs',
 '  codico schedule [list|add|remove|run]',
 '                                    Run tasks on a schedule (cron); codico schedule run is the scheduler',
-'  codico history [list|show|export|rename|star|search|delete] [id]',
+'  codico history [list|show|replay|export|rename|star|search|delete] [id]',
 '                                    Saved conversations of this folder (export as HTML or Markdown)',
 '  codico mcp [list|add|remove|login|logout]',
 '                                    MCP servers of this project (local commands or http URLs)',
@@ -382,6 +383,7 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/undo',description:'Put files back as they were before the last request'},
     {name:'/redo',description:'Take back the last /undo'},
     {name:'/rewind',description:'Go back to before an earlier request: files, conversation or both (esc esc)'},
+    {name:'/timeline',description:'What each request did and how long each step took; go back to one (r)'},
     {name:'/permissions',description:'Choose what Codico may do without asking'},
     {name:'/rules',description:'See the instruction and rule files, turn them on or off'},
     {name:'/newrule',description:'Turn a correction or a preference into a rule file'},
@@ -1378,6 +1380,7 @@ export async function main(argv:string[]):Promise<number> {
             session.history=agent.history;
             session.model=opts.model;
             session.marks=marks;
+            if(interactive){session.timeline=savedTimeline(conversation.blocks);}
             // The work goes on when it cannot be saved (a full disk, a very long conversation); it is said once.
             try{store.save(session);}
             catch(error){
@@ -1451,7 +1454,7 @@ export async function main(argv:string[]):Promise<number> {
             let hint:string|undefined;
             // Where the conversation stands before this request: /rewind can go back to here.
             const mark:typeof marks[number]={label,typed,history:agent!.history.length,at:Date.now()};
-            if(interactive){marks.push(mark);conversation.add({kind:'you',text:typed??label,place:mark.history});}
+            if(interactive){marks.push(mark);conversation.add({kind:'you',text:typed??label,place:mark.history,at:Date.now()});}
             try{
                 let task=prompt;
                 let images:string[]=[];
@@ -1582,7 +1585,9 @@ export async function main(argv:string[]):Promise<number> {
         const showEarlier=(from:SavedSession):void=>{
             const items=replayItems(from.history,marks);
             conversation.clear();
-            for(const item of items){
+            // Kept with the conversation: its steps, with when they ran.
+            if(from.timeline?.length){for(const block of restoredBlocks(from.timeline)){conversation.add(block);}}
+            else for(const item of items){
                 if(item.kind!=='tool'){conversation.add(item);continue;}
                 const {summary}=item.output===undefined?{summary:''}:summarizeResult(item.tool,item.output,!/^(?:Denied:|Tool error:|Exit code: [1-9])/.test(item.output));
                 conversation.add({kind:'step',title:toolLabel(item.tool)+(item.argument?`(${truncate(sanitize(item.argument),100)})`:''),summary,output:item.output??'(its output was not kept)',diff:false,failed:false});
@@ -1616,6 +1621,8 @@ export async function main(argv:string[]):Promise<number> {
         let prefill:string|undefined;
         /** A command a shortcut runs at the prompt (esc esc: /rewind), as if typed. */
         let injected:string|undefined;
+        /** The request /rewind goes back to, chosen in /timeline. */
+        let rewindChoice:number|undefined;
         let fromShortcut=false;
         /** A request or command in the transcript, apart from what came before it, with the mode it was sent in. */
         const echo=(text:string):void=>{
@@ -1626,6 +1633,8 @@ export async function main(argv:string[]):Promise<number> {
         };
         /** `request`: the box as it always is, not a question of Codico's (the mode in its label may change while it waits). */
         const ask=async(promptText:string,request=false):Promise<string|undefined>=>{
+            // A command chosen while no box waited (r in /timeline) runs first.
+            if(request&&injected!==undefined){const command=injected;injected=undefined;fromShortcut=true;return command;}
             idlePrompt=new AbortController();
             footer.setPrompt(promptText);
             try{
@@ -2256,6 +2265,18 @@ export async function main(argv:string[]):Promise<number> {
                 openPager(diffView(files,{paint:p,title:'Changes in this conversation'}));
             });
         };
+        /** /timeline: each request and its steps in time; r goes back to before a request, as /rewind does. */
+        const openTimeline=():void=>{
+            if(!conversation.blocks.length){showFlash('nothing has happened yet in this conversation');return;}
+            openPager(timelineView(conversation,{paint:p,copy:text=>{void copy(text);},rewind:request=>{
+                if(running){return 'go back once Codico is done with this request';}
+                const index=marks.findIndex(mark=>mark.history!==undefined&&mark.history===request.place);
+                if(index<0){return 'only a request you sent can be gone back to (/rewind lists them)';}
+                rewindChoice=index;
+                injected='/rewind';
+                return undefined;
+            }}));
+        };
         const openStep=(step:Extract<Block,{kind:'step'}>):void=>{
             const content=conversationView(conversation,{paint:p,toolNames,copy:text=>{void copy(text);}});
             openPager(content,{item:content.show(step)});
@@ -2805,6 +2826,7 @@ export async function main(argv:string[]):Promise<number> {
             // What only looks or shows happens at once; other commands wait for the end of the turn.
             if(text==='/agents'){void agentsMenu();return;}
             if(text==='/overview'||text==='/panel'){usePanel();return;}
+            if(text==='/timeline'){openTimeline();return;}
             // An image joins a request, not a message to one that runs.
             if((text.startsWith('/')&&!startsWithPath(text))||text.length>MAX_STEER_CHARS||imagesIn(text).length){
                 queuedInputs.push(text);
@@ -2812,7 +2834,7 @@ export async function main(argv:string[]):Promise<number> {
                 return;
             }
             agent!.steer(text);
-            conversation.add({kind:'you',text});
+            conversation.add({kind:'you',text,at:Date.now()});
             warn(pe.gray(`  ${SYMBOLS.arrow} sent: Codico will read it at its next step`));
         });
         if(stdout.isTTY){
@@ -2889,6 +2911,7 @@ export async function main(argv:string[]):Promise<number> {
             if(command==='/theme'){await chooseTheme(rest);continue;}
             if(command==='/layout'){await chooseLayout(rest);continue;}
             if(command==='/overview'){usePanel();await viewClosed;continue;}
+            if(command==='/timeline'){openTimeline();await viewClosed;continue;}
             if(command==='/keys'){
                 let index=0;
                 for(;;){
@@ -2948,7 +2971,10 @@ export async function main(argv:string[]):Promise<number> {
             }
             if(command==='/rewind'){
                 if(!marks.length){say(p.gray('  Nothing to go back to yet: each request you send in this conversation can be gone back to.'));continue;}
-                const chosen=await pick({title:'Go back to before which request?',maxVisible:12,filter:true,
+                // Chosen in /timeline already, or here.
+                const preset=rewindChoice;
+                rewindChoice=undefined;
+                const chosen=preset!==undefined&&marks[preset]?preset:await pick({title:'Go back to before which request?',maxVisible:12,filter:true,
                     choices:marks.map((m,i)=>({value:i,label:m.label||'(request)',
                         hint:timeAgo(new Date(m.at).toISOString())+(m.history===undefined?' · before the summary':'')})).reverse(),
                     footer:'↑↓ to move · type to filter · enter to choose · esc to cancel'});

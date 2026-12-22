@@ -89,6 +89,7 @@ In Agent mode, press `a` on a command to always allow it in this folder, such as
 | `!npm test` | run a command yourself and share its output |
 | `/diff` | see what changed, file by file |
 | `/undo` or `/rewind` | go back |
+| `/timeline` | see each request's steps in time, and go back to one |
 | `/effort` | set how hard the model thinks |
 | `/resume` | open an earlier conversation |
 | `/` or `?` | see every command or shortcut |

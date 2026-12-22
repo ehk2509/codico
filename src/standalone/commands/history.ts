@@ -16,6 +16,8 @@ import { messageText } from '../../historyCompaction';
 import { questionsAsText } from '../../clarify';
 import { SavedSession, SessionStore, SessionSummary, typedRequests } from '../sessions';
 import { CommandContext, takeOption, timeAgo } from './context';
+import { playTimeline, replayItems, untimedEntries } from '../replay';
+import { getNativeToolDefinitions } from '../../nativeTools';
 
 /** The conversation as turns a person reads: requests, answers and the tools used in between. */
 export function readableTurns(history: ChatMessage[]): { role: 'you' | 'codico' | 'tools'; text: string }[] {
@@ -105,7 +107,7 @@ export async function historyCommand(args: string[], ctx: CommandContext): Promi
         if (ctx.json) { out.write(JSON.stringify(sessions, null, 2) + '\n'); return 0; }
         if (!sessions.length) { out.write(p.gray(starredOnly ? 'No starred conversations in this folder.' : 'No saved conversations in this folder.') + '\n'); return 0; }
         for (const s of sessions) { out.write(line(s)); }
-        out.write(p.gray(`\nResume one with: codico --resume <id>   ·   codico history show|export|rename|star|search|delete`) + '\n');
+        out.write(p.gray(`\nResume one with: codico --resume <id>   ·   codico history show|replay|export|rename|star|search|delete`) + '\n');
         return 0;
     }
     if (action === 'star' || action === 'unstar') {
@@ -121,6 +123,26 @@ export async function historyCommand(args: string[], ctx: CommandContext): Promi
         for (const turn of readableTurns(session.history)) {
             out.write(turn.role === 'tools' ? p.gray(`  used: ${turn.text}`) + '\n' : `\n${p.bold(turn.role === 'you' ? 'You' : 'Codico')}\n${turn.text}\n`);
         }
+        return 0;
+    }
+    if (action === 'replay') {
+        const [speedText, remaining] = takeOption(rest, '--speed', true);
+        const session = pick(remaining[0]);
+        const speed = speedText === undefined ? 10 : Number(speedText);
+        if (!Number.isFinite(speed) || speed < 0) { throw new Error('--speed takes a number of times faster, such as 4 (0: all at once)'); }
+        const entries = session.timeline?.length ? session.timeline : untimedEntries(replayItems(session.history, session.marks));
+        if (ctx.json) { out.write(JSON.stringify(entries, null, 2) + '\n'); return 0; }
+        const stop = new AbortController();
+        const interrupted = (): void => stop.abort();
+        process.once('SIGINT', interrupted);
+        const requests = entries.filter(entry => entry.kind === 'you').length;
+        const paced = ctx.out.isTTY && speed > 0;
+        out.write(p.gray(`  ${session.title?.trim() || 'Conversation'} ${session.id.slice(0, 8)} · ${requests} request${requests === 1 ? '' : 's'} · ${timeAgo(session.updatedAt)}${paced ? ` · ${speed}× as fast · ctrl+c stops` : ''}${session.timeline?.length ? '' : ' · saved without times'}`) + '\n');
+        try {
+            await playTimeline(entries, { paint: p, width: Math.max(40, (ctx.out.columns || 80) - 1), toolNames: new Set(getNativeToolDefinitions().map(tool => tool.name)),
+                speed: paced ? speed : 0, write: text => { out.write(text); }, signal: stop.signal });
+        } finally { process.off('SIGINT', interrupted); }
+        out.write('\n' + p.gray(stop.signal.aborted ? '  ── stopped ──' : '  ── end of the conversation ──') + '\n');
         return 0;
     }
     if (action === 'export') {

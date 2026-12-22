@@ -278,6 +278,14 @@ and goes back to before the one you choose:
 `/redo` takes back the files of a rewind. After `/compact`, the conversation before the summary can no longer be gone
 back to; its files still can.
 
+**`/timeline`** shows what each request did, in time: when it was sent, how long it took and the tokens it used, and
+under it each step with when it started, how long it ran and a bar along the request's time, so the slow steps and
+the steps that ran together stand out. Reviews, checks that passed and model switches are there too. Tab goes from
+request to step, Enter opens a step's output or diff (or folds a request), `c` copies a step's output, and `r` goes back
+to before a request, as `/rewind` does. The timeline is saved with the conversation: it is still there after
+`codico -c`, and `codico history replay <id>` plays the conversation again in the terminal as it happened, ten times
+as fast (`--speed 4` for slower, `--speed 0` for all at once).
+
 **`/diff`** shows what this conversation changed in the files, in full screen with line numbers, and leaves a count per
 file in the transcript. `/diff last` shows the last request's changes, `/diff git` everything uncommitted in git (with
 untracked files), and paths narrow any of them (`/diff src/api`). `--print` puts the diff in the transcript instead, and
@@ -388,6 +396,7 @@ codico history --starred        # favourites only
 codico history search oauth callback          # conversations that mention all of these words, with the line that does
 codico history star <id>        # mark a favourite (unstar takes it back)
 codico history show <id>
+codico history replay <id>      # play it again as it happened, faster (--speed 4, --speed 0: all at once)
 codico history export <id> -o review.html     # or a .md name for Markdown
 codico history rename <id> "Login page"
 codico history delete <id>

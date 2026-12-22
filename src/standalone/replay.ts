@@ -8,7 +8,7 @@ import { nativeToolCallToToolCall } from '../nativeTools';
 import { writtenToolCalls } from '../xmlToolCalls';
 import type { ToolCall } from '../toolParser';
 import { toolArgument } from './agent';
-import type { RequestMark } from './sessions';
+import type { RequestMark, TimelineEntry } from './sessions';
 import { Paint, SYMBOLS, hyperlink, sanitize, truncate } from './tui/ansi';
 import { MarkdownStream } from './tui/markdown';
 import { PATH_TOOLS, toolLabel } from './tui/renderer';
@@ -55,6 +55,67 @@ export interface ReplayOptions {
     requests?: number;
     /** Where the rest can be read. */
     more?: string;
+}
+
+export interface PlayOptions {
+    paint: Paint;
+    width: number;
+    toolNames: ReadonlySet<string>;
+    /** How many times faster than it happened; 0: all at once. */
+    speed: number;
+    write: (text: string) => void;
+    signal?: AbortSignal;
+    /** The longest wait between two parts, in milliseconds (a model that thought for minutes). */
+    longest?: number;
+}
+
+/**
+ * A conversation played again as it happened, faster: each request, step, note and answer printed in turn,
+ * after the time that went by before it (divided by `speed`, at most `longest`). Parts without a time
+ * (a conversation saved before times were kept) come a moment apart.
+ */
+export async function playTimeline(entries: readonly TimelineEntry[], options: PlayOptions): Promise<void> {
+    const { paint: p, width, write } = options;
+    const longest = options.longest ?? 1500;
+    let last = 0;
+    for (const entry of entries) {
+        if (options.signal?.aborted) { return; }
+        if (options.speed > 0) {
+            const gap = entry.at && last ? Math.min(longest, Math.max(0, (entry.at - last) / options.speed)) : entry.at ? 0 : Math.min(longest, 120);
+            if (gap > 0) { await new Promise(resolve => setTimeout(resolve, gap)); }
+        }
+        if (entry.at) { last = entry.kind === 'step' ? entry.at + entry.seconds * 1000 : entry.at; }
+        write(playedText(entry, p, width, options.toolNames));
+    }
+}
+
+/** One part of a conversation as the transcript showed it. */
+function playedText(entry: TimelineEntry, p: Paint, width: number, toolNames: ReadonlySet<string>): string {
+    switch (entry.kind) {
+        case 'you': return `\n${p.accent(SYMBOLS.prompt)} ${p.bold(sanitize(entry.text).split('\n').slice(0, MAX_TYPED_LINES).join('\n  '))}\n`;
+        case 'step': {
+            const took = entry.seconds >= 1 ? p.gray(` · ${entry.seconds.toFixed(1)}s`) : '';
+            return `${p.accent(SYMBOLS.dot)} ${truncate(sanitize(entry.title), width - 4)}\n  ${p.gray(SYMBOLS.branch)}  ${(entry.failed ? p.red : p.gray)(truncate(sanitize(entry.summary), width - 20))}${took}\n`;
+        }
+        case 'note': {
+            const [first, ...rest] = sanitize(entry.text).split('\n');
+            return `  ${p.gray(SYMBOLS.branch)}  ${(entry.warn ? p.yellow : p.gray)(first)}\n${rest.map(line => `     ${p.gray(truncate(line, width - 6))}\n`).join('')}`;
+        }
+        case 'codico': {
+            let out = '\n';
+            const markdown = new MarkdownStream(p, () => width, text => { out += text; }, toolNames);
+            markdown.push(entry.text);
+            markdown.end();
+            return out + '\n';
+        }
+    }
+}
+
+/** What a conversation saved before its parts were kept with their times holds, as parts without a time. */
+export function untimedEntries(items: readonly ReplayItem[]): TimelineEntry[] {
+    return items.map((item): TimelineEntry => item.kind === 'tool'
+        ? { kind: 'step', title: toolLabel(item.tool) + (item.argument ? `(${truncate(item.argument.replace(/\s+/g, ' '), 100)})` : ''), summary: '', output: item.output ?? '', diff: false, failed: false, at: 0, seconds: 0, tool: item.tool }
+        : item.kind === 'you' ? { kind: 'you', text: item.text, at: 0, place: item.place } : { kind: 'codico', text: item.text, at: 0 });
 }
 
 /** Lines of one message or one run of steps shown before the rest is counted. */

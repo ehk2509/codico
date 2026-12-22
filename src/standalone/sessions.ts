@@ -57,7 +57,9 @@ function trimmed(session: SavedSession): SavedSession {
     // A very long request (pasted logs) is in the history already: not kept twice.
     const marks = session.marks?.map(mark => ({ ...mark, typed: (mark.typed?.length ?? 0) > MAX_TYPED ? undefined : mark.typed, history: mark.history === undefined ? undefined : place(mark.history) }))
         .filter(mark => mark.history !== undefined || mark.snapshot);
-    return { ...session, history, ...(marks ? { marks: marks.slice(-MAX_MESSAGES) } : {}) };
+    // The requests keep their place in the history that is kept; those cut from it have none.
+    const timeline = session.timeline?.slice(-MAX_TIMELINE).map(entry => entry.kind === 'you' && entry.place !== undefined ? { ...entry, place: place(entry.place) } : entry);
+    return { ...session, history, ...(marks ? { marks: marks.slice(-MAX_MESSAGES) } : {}), ...(timeline ? { timeline } : {}) };
 }
 
 /** Marks read from a file: only what they may hold. */
@@ -106,6 +108,37 @@ export interface SavedSession {
     starred?: boolean;
     /** Its requests, so it can still be gone back in when it is continued. */
     marks?: RequestMark[];
+    /** What the conversation view showed, with when each part happened: /timeline and codico history replay. */
+    timeline?: TimelineEntry[];
+}
+
+/** A part of a conversation as it is saved; `at`: when it happened (milliseconds), 0 when not known. */
+export type TimelineEntry =
+    | { kind: 'you'; text: string; at: number; place?: number; tokens?: number }
+    | { kind: 'codico'; text: string; at: number }
+    | { kind: 'step'; title: string; summary: string; output: string; diff: boolean; failed: boolean; at: number; seconds: number; tool?: string }
+    | { kind: 'note'; text: string; at: number; warn?: boolean };
+
+const MAX_TIMELINE = 600;
+
+/** Saved parts read from a file: only what they may hold. */
+function validTimeline(value: unknown): TimelineEntry[] | undefined {
+    if (!Array.isArray(value)) { return undefined; }
+    const text = (item: unknown, max: number): string => typeof item === 'string' ? item.slice(0, max) : '';
+    const time = (item: unknown): number => typeof item === 'number' && Number.isFinite(item) && item >= 0 ? item : 0;
+    return value.slice(-MAX_TIMELINE).flatMap((raw): TimelineEntry[] => {
+        if (!raw || typeof raw !== 'object') { return []; }
+        const entry = raw as Record<string, unknown>;
+        const at = time(entry.at);
+        switch (entry.kind) {
+            case 'you': return [{ kind: 'you', text: text(entry.text, 4100), at, ...(Number.isInteger(entry.place) && (entry.place as number) >= 0 ? { place: entry.place as number } : {}), ...(time(entry.tokens) ? { tokens: time(entry.tokens) } : {}) }];
+            case 'codico': return [{ kind: 'codico', text: text(entry.text, 20_100), at }];
+            case 'note': return [{ kind: 'note', text: text(entry.text, 2100), at, ...(entry.warn === true ? { warn: true } : {}) }];
+            case 'step': return [{ kind: 'step', title: text(entry.title, 200), summary: text(entry.summary, 200), output: text(entry.output, 3100), diff: entry.diff === true, failed: entry.failed === true, at, seconds: time(entry.seconds),
+                ...(typeof entry.tool === 'string' && /^[\w-]{1,40}$/.test(entry.tool) ? { tool: entry.tool } : {}) }];
+            default: return [];
+        }
+    });
 }
 
 /** What a session list shows: when, which model, and a name (its title, or what was last asked). */
@@ -190,6 +223,7 @@ export class SessionStore {
             }
         }
         parsed.marks = validMarks(parsed.marks);
+        parsed.timeline = validTimeline(parsed.timeline);
         return trimmed(parsed as SavedSession);
     }
 
