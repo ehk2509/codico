@@ -5,6 +5,7 @@
  */
 import { Paint, displayWidth, sanitize, truncate, SYMBOLS } from './ansi';
 import { lastQuestion, questionsAsText } from '../../clarify';
+import { renderDiagram } from './diagram';
 
 const KEYWORDS = new Set(('abstract as async await break case catch class const continue def default del do elif else enum ' +
     'export extends false finally fn for from func function go if impl implements import in instanceof interface let ' +
@@ -70,7 +71,8 @@ export function wrap(text: string, width: number, indent = ''): string[] {
 
 export class MarkdownStream {
     private pending = '';
-    private code: { lang: string } | undefined;
+    /** An open code block; a mermaid diagram keeps its lines until it closes, to be drawn whole. */
+    private code: { lang: string; diagram?: string[] } | undefined;
     private hidden: { close: RegExp } | undefined;
     private blankRun = 0;
     /** The lines of a question the model asks (a <clarify> block), until it ends. */
@@ -101,9 +103,30 @@ export class MarkdownStream {
     end(): void {
         if (this.pending) { this.line(this.pending); this.pending = ''; }
         if (this.table.length) { this.flushTable(); }
-        if (this.code) { this.emit(this.paint.gray('  ╰─')); this.code = undefined; }
+        if (this.code) { this.closeCode(); }
         if (this.question) { this.flushQuestion(); }
         this.hidden = undefined;
+    }
+
+    /** The end of a code block: a diagram is drawn now, or shown as its code when it cannot be. */
+    private closeCode(): void {
+        const p = this.paint;
+        const source = this.code?.diagram;
+        this.code = undefined;
+        if (source) {
+            const drawn = renderDiagram(source.join('\n'), Math.max(20, this.width() - 4), p);
+            if (drawn) {
+                this.emit(p.gray('  ╭─ diagram '));
+                // As drawn: its empty rows are part of it.
+                for (const row of drawn) { this.wrote = true; this.blankRun = 0; this.write('  ' + row + '\n'); }
+                this.emit(p.gray('  ╰─'));
+                return;
+            }
+            this.emit(p.gray('  ╭─ mermaid '));
+            const room = Math.max(20, this.width() - 6);
+            for (const line of source) { for (const part of hardWrap(line, room)) { this.emit(p.gray('  ' + SYMBOLS.bar + ' ') + highlightCode(part, p)); } }
+        }
+        this.emit(p.gray('  ╰─'));
     }
 
     /** A question as a person reads it: what is asked, and the answers to choose from. */
@@ -160,7 +183,8 @@ export class MarkdownStream {
         }
         const fence = /^\s*(```+|~~~+)\s*([\w.+#-]*)\s*$/.exec(line);
         if (this.code) {
-            if (fence) { this.emit(p.gray('  ╰─')); this.code = undefined; return; }
+            if (fence) { this.closeCode(); return; }
+            if (this.code.diagram) { this.code.diagram.push(line); return; }
             const room = Math.max(20, this.width() - 6);
             for (const part of hardWrap(line, room)) { this.emit(p.gray('  ' + SYMBOLS.bar + ' ') + highlightCode(part, p)); }
             return;
@@ -171,8 +195,8 @@ export class MarkdownStream {
         if (fence) {
             const lang = fence[2];
             if (lang && this.toolNames.has(lang)) { this.hidden = { close: /^\s*(```+|~~~+)\s*$/ }; return; }
-            this.code = { lang };
-            this.emit(p.gray('  ╭─' + (lang ? ' ' + lang + ' ' : '')));
+            this.code = { lang, ...(lang.toLowerCase() === 'mermaid' ? { diagram: [] } : {}) };
+            if (!this.code.diagram) { this.emit(p.gray('  ╭─' + (lang ? ' ' + lang + ' ' : ''))); }
             return;
         }
         if (/^\s*<tool_call>/.test(line)) {

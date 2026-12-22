@@ -52,6 +52,7 @@ export { ScreenLog } from './tui/screenLog';
 export { page, plainText, styledText } from './tui/pager';
 export { Conversation, Recorder, conversationView, codeBlocks, savedTimeline, restoredBlocks } from './tui/conversation';
 export { timelineView, spans, clock, bar } from './tui/timeline';
+export { renderDiagram, parseFlowchart, parseSequence } from './tui/diagram';
 export { diffView, diffFile, parseUnified, changedPart } from './tui/diffView';
 export { Keymap, ACTIONS, keyName, keyProblem } from './tui/keymap';
 export { THEMES, contrast, setTheme, setAccent, themeById, backgroundFrom, backgroundFromEnv, nearest256 } from './tui/theme';

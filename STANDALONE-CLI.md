@@ -142,7 +142,10 @@ Windows), Ctrl+D quits.
 **The status line** under the box shows the mode and the keys that apply now; on the right, what this conversation
 changed in your files (`+12 −3`), how full the model's context window is (`context 34%`), the model and the git branch.
 File changes appear in the transcript as diffs (`Updated app.js · +1 −1` and the changed lines), tables as aligned
-grids. A request that changed files ends with a line saying so: `2 files changed · +12 −3 · /diff last to review ·
+grids, and Mermaid diagrams as drawings: flowcharts (`graph` or `flowchart`, top to bottom or left to right, with their
+shapes and the words on their arrows) and sequence diagrams (who takes part, what passes between them, notes, loops). A
+diagram too wide for the terminal is drawn narrower or the other way round, and one it cannot draw (another kind, or
+still too wide) shows as its code. A request that changed files ends with a line saying so: `2 files changed · +12 −3 · /diff last to review ·
 /undo to put them back`. While Codico works through a task list, the list stays pinned above the box (one line;
 Ctrl+T shows all of it), and the transcript shows it in full once, then one line per update. When a rule file starts to
 apply, the transcript says so: `Rule applied: .codico/rules/api.md (for src/api/users.ts)`.
