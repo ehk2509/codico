@@ -30,6 +30,7 @@ export { gitBranch, shortModel } from './cli';
 export { Checkpoints } from './checkpoints';
 export { ProjectCopy } from './projectCopy';
 export { commandBox, sandboxMissing } from './sandbox';
+export { LanguageServers, LanguageServer, SERVERS, findProgram, applyEdits, serverPrograms, confinedLaunch, plainLaunch } from './lsp';
 export { Team, TEAM_DEFINITION, leadPrompt, AGENT_ROLES, agentSeconds, isBusy } from './agents';
 export { cronMatches, startJob } from './commands/jobs';
 export { parseRule, codicoHome } from './projectContext';

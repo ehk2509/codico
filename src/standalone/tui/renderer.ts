@@ -114,7 +114,7 @@ export class Spinner {
 
 const TOOL_LABELS: Record<string, string> = {
     read_file: 'Read', list_directory: 'List', find_files: 'Find', search_files: 'Search', search_code: 'Search code',
-    write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols',
+    write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols', lsp: 'LSP',
     update_todo: 'Plan', remember: 'Remember', delegate: 'Task', team: 'Team', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
     browser_navigate: 'Browser', browser_click: 'Click', browser_type: 'Type', browser_get_text: 'Page text',
     browser_screenshot: 'Screenshot', browser_close: 'Close browser',
@@ -162,6 +162,11 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
             const body = lines.filter(l => l.trim() && !/^Exit code:/.test(l));
             const where = /^Exit code: \S+.*\(sandboxed\)/.test(lines[0]) ? ' · in the sandbox' : '';
             return { summary: (body.length ? `${body.length} line${body.length === 1 ? '' : 's'} of output` : 'Completed with no output') + where, preview: body.slice(-4) };
+        }
+        case 'lsp': {
+            // "Definition of x:" and its place; "3 places with x:" and the first of them.
+            const first = (lines[0] ?? '').replace(/^\[lsp\] /, '').replace(/:$/, '');
+            return { summary: truncate(first, 160) || 'Done', preview: lines.slice(1, 4).filter(l => l.trim()) };
         }
         case 'team': return { summary: truncate((lines[0] ?? '').replace(/^\[team \w+\] /, '').replace(/ (?:Start the other|Wait for it to|When the other)[\s\S]*$/, ''), 160) || 'Done', preview: [] };
         default:
@@ -407,7 +412,7 @@ export class TranscriptRenderer {
                 const ok = event.ok !== false;
                 const named = event.argument ? sanitize(event.argument).replace(/\s+/g, ' ').trim() : this.toolArg;
                 if (ok && event.diff) {
-                    this.showDiff(event.diff, named);
+                    this.showDiff(event.diff, named, event.problems);
                     this.spinner.start('Thinking');
                     break;
                 }
@@ -437,7 +442,7 @@ export class TranscriptRenderer {
     }
 
     /** A file change: counts on the result line, then the first changed lines (all of them in verbose mode). */
-    private showDiff(diff: FileDiff, file: string): void {
+    private showDiff(diff: FileDiff, file: string, problems?: { errors: number; warnings: number }): void {
         const p = this.paint;
         const width = terminalWidth(this.err);
         const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -445,7 +450,9 @@ export class TranscriptRenderer {
         const summary = diff.created ? `Created ${name} ${p.gray('·')} ${p.green(plural(diff.added, 'line'))}`
             : !diff.added && !diff.removed ? `No changes to ${name}`
             : `Updated ${name} ${p.gray('·')} ${p.green('+' + diff.added)} ${p.red('−' + diff.removed)}`;
-        this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray(summary)}\n`);
+        // The errors the language server sees in the file now (Codico corrects them in its next steps).
+        const errors = problems?.errors ? ` ${p.gray('·')} ${p.red(plural(problems.errors, 'error'))}` : '';
+        this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.gray(summary)}${errors}\n`);
         // The approval card has just shown this diff in full.
         if (this.diffShown) { this.diffShown = false; return; }
         const lines = diff.text ? sanitize(diff.text).split('\n') : [];

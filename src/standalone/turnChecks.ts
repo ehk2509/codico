@@ -34,6 +34,9 @@ export class TurnChecks {
         // Work of other agents that came into the project is checked here like the agent's own.
         const brought = tool.type === 'team' ? /^\[team merge\] Brought in .*?'s? work: (.+)$/m.exec(output)?.[1].split(', ').filter(file => file !== 'nothing new' && !isDocumentationFile(file)) : undefined;
         if (brought?.length) { brought.forEach(file => this.files.add(file)); this.checks.clear(); return; }
+        // A rename through the language server changed these files.
+        const renamed = tool.type === 'lsp' && tool.action === 'rename' ? /^Rename .+ in \d+ files?: (.+)$/.exec(output)?.[1].split(', ').filter(file => !isDocumentationFile(file)) : undefined;
+        if (renamed?.length) { renamed.forEach(file => this.files.add(file)); this.checks.clear(); return; }
         if (tool.type !== 'get_diagnostics' && tool.type !== 'run_terminal') { return; }
         if (output.startsWith('Denied:')) { this.denied = true; return; }
         if (!this.files.size) { return; }

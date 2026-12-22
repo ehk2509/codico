@@ -560,6 +560,31 @@ export class NodeWorkspace {
         }
     }
 
+    /**
+     * Several files changed at once (a rename across files): one approval for all of them, with their diffs,
+     * then each is written. Gives what the model reads.
+     */
+    async writeAll(summary: string, files: Map<string, string>, signal: AbortSignal): Promise<string> {
+        if (this.permissions === 'read') { return 'Denied: file changes are disabled. Use --allow-edits.'; }
+        const originals = new Map<string, string>();
+        const changes: string[] = [];
+        for (const [file, after] of files) {
+            const before = await readEditable(this.resolve(file));
+            if (Buffer.byteLength(after, 'utf8') > FILE_LIMIT) { return `Edit rejected: ${file} would exceed the 2 MB limit`; }
+            originals.set(file, before);
+            changes.push(`${file}\n${computeLineDiff(before, after, APPROVAL_DIFF_LINES)}`);
+        }
+        const answer = await this.review('write', `${summary}\n${changes.join('\n')}`, {});
+        if (!answer.approved) { return refusal('Denied: user did not approve the change', answer); }
+        signal.throwIfAborted();
+        // All or none: a file that changed while the person looked stops the whole change.
+        for (const [file, before] of originals) {
+            if (await readEditable(this.resolve(file)) !== before) { return `Edit rejected: ${file} changed while awaiting approval`; }
+        }
+        for (const [file, after] of files) { await this.replaceAtomic(this.resolve(file), after, signal); }
+        return `${summary}: ${[...files.keys()].join(', ')}`;
+    }
+
     /** The content to write: the person's own version when they changed the proposal while approving it. */
     private ownVersion(answer: ReviewAnswer, proposed: string): string {
         return typeof answer.content === 'string' ? answer.content : proposed;

@@ -498,6 +498,42 @@ another repository (`git -C`), or would run a program that the project brings.
 - The agent can show a checklist for multi-step work. It runs up to four independent read tools together and shares duplicate results within a read batch. Writes, commands and approval prompts run in sequence. Repeated identical calls are limited.
 - With a known context window, the agent budgets roughly 35% for tool output. It trims oversized results in the request sent to the model. Saved sessions keep up to 300 messages and skip incomplete tool exchanges at the start.
 
+### Language servers
+
+Where a language server is installed, Codico starts it the first time the agent changes or asks about a file of
+its language, after asking you once a session. Then:
+
+- After each `write_file` and `edit_file`, the result the model reads ends with the errors the server sees in that
+  file, and in other files the change broke, so it fixes them in the same request. The transcript adds them to the
+  change: `Updated src/main.ts · +1 −1 · 1 error`.
+- The agent has an `lsp` tool: `definition`, `references` (every place a symbol is used), `hover` (its type and
+  documentation), `symbols` (a file's outline), `diagnostics` (a file's errors and warnings) and `rename`, which changes
+  every file at once after one approval.
+
+| Language | Servers, in order of preference |
+| --- | --- |
+| TypeScript and JavaScript | `typescript-language-server` (with TypeScript 6 or older, in the project or installed beside it), `vtsls`, `tsc --lsp` (TypeScript 7), `tsgo` |
+| Python | `pyright-langserver`, `basedpyright-langserver`, `pylsp` |
+| Go | `gopls` |
+| Rust | `rust-analyzer` |
+| C and C++ | `clangd` |
+
+The first one installed that can serve the project is used, and one that does not start gives way to the next. A
+server is looked for on your PATH, never in the project's folders, so that a cloned repository cannot choose the
+program that runs. A server reads the project and may run its tools (`typescript-language-server` uses the project's
+own TypeScript), which is why it is asked like a command.
+
+| Setting | Effect |
+| --- | --- |
+| `codico config set languageServers ask` | The default: asked once a session for each language |
+| `codico config set languageServers auto` | Started without asking, in the sandbox where there is one |
+| `codico config set languageServers off` | No language servers |
+
+In Auto mode and with `--yes` a server starts without asking, in the sandbox where there is one. `codico doctor` lists
+the servers it finds and says how to install one for the languages of the project (for TypeScript:
+`npm install -g typescript`, whose version 7 serves editors itself, or `npm install -g @vtsls/language-server`);
+`/status` shows which run. The SDK takes them as `languageServers: new LanguageServers(folder, permit)`.
+
 ### How to interpret verification
 
 After a successful code change through `write_file` or `edit_file`, the agent tracks recognized checks in that turn. A new edit invalidates older passes. If commands are allowed and the model tries to finish early, Codico can ask it to verify the change or repair a failure, once per status within the step limit. A declined check suppresses further reminders. Command permissions still apply.

@@ -120,6 +120,16 @@ export interface LspSymbolTool {
     query: string;
 }
 
+/** A question to the language server of a file's language (the standalone CLI). Lines count from 1. */
+export interface LspTool {
+    type: 'lsp';
+    action: 'definition' | 'references' | 'hover' | 'symbols' | 'diagnostics' | 'rename';
+    file: string;
+    line?: number;
+    symbol?: string;
+    newName?: string;
+}
+
 export interface DebugGetVariablesTool {
     type: 'debug_get_variables';
     /** Optional frame index (0 = top of call stack). Defaults to 0. */
@@ -179,6 +189,7 @@ export type ToolCall =
     | BrowserCloseTool
     | McpCallTool
     | LspSymbolTool
+    | LspTool
     | DebugGetVariablesTool
     | DebugGetCallstackTool
     | DebugListBreakpointsTool
@@ -203,7 +214,7 @@ export function toolFingerprint(tool: ToolCall): string {
     return `${tool.type}:${hash}`;
 }
 
-const TOOL_NAMES = 'write_file|read_file|list_directory|run_terminal|search_files|find_files|edit_file|get_diagnostics|fetch_url|web_search|remember|browser_navigate|browser_click|browser_type|browser_get_text|browser_screenshot|browser_close|mcp_call|lsp_symbol|debug_get_variables|debug_get_callstack|debug_list_breakpoints|update_todo|delegate|search_code|team|app|browser_expect|acceptance|debug';
+const TOOL_NAMES = 'write_file|read_file|list_directory|run_terminal|search_files|find_files|edit_file|get_diagnostics|fetch_url|web_search|remember|browser_navigate|browser_click|browser_type|browser_get_text|browser_screenshot|browser_close|mcp_call|lsp_symbol|lsp|debug_get_variables|debug_get_callstack|debug_list_breakpoints|update_todo|delegate|search_code|team|app|browser_expect|acceptance|debug';
 const TOOL_FENCE_OPEN_RE = new RegExp('(`{3,})(' + TOOL_NAMES + ')[ \\t]*\\r?\\n', 'g');
 const FENCE_LINE_RE = /^ {0,3}(`{3,})(.*)$/;
 
@@ -455,6 +466,11 @@ export function parseToolBody(toolType: string, body: string): ToolCall[] {
             if (query) { tools.push({ type: 'lsp_symbol', query }); }
             break;
         }
+        case 'lsp': {
+            const tool = lspToolFromArgs({ action: extractField(body, 'action'), file: extractField(body, 'file'), line: extractField(body, 'line'), symbol: extractField(body, 'symbol'), new_name: extractField(body, 'new_name') });
+            if (tool) { tools.push(tool); }
+            break;
+        }
         case 'debug_get_variables': {
             const frameIdRaw = extractField(body, 'frame_id');
             const frameId = frameIdRaw ? parseInt(frameIdRaw, 10) : undefined;
@@ -488,6 +504,22 @@ export function parseToolBody(toolType: string, body: string): ToolCall[] {
     }
 
     return tools;
+}
+
+const LSP_ACTIONS = ['definition', 'references', 'hover', 'symbols', 'diagnostics', 'rename'] as const;
+
+/** The language server call from its arguments; null when it cannot be asked. */
+export function lspToolFromArgs(args: Record<string, unknown>): LspTool | null {
+    const text = (key: string): string | undefined => typeof args[key] === 'string' && (args[key] as string).trim() ? (args[key] as string).trim() : undefined;
+    const action = text('action')?.toLowerCase() as LspTool['action'] | undefined;
+    const file = text('file') ?? text('filepath');
+    if (!action || !(LSP_ACTIONS as readonly string[]).includes(action) || !file) { return null; }
+    const line = typeof args.line === 'number' ? args.line : Number(text('line'));
+    const symbol = text('symbol');
+    const newName = text('new_name') ?? text('newName');
+    if (action !== 'symbols' && action !== 'diagnostics' && !symbol) { return null; }
+    if (action === 'rename' && !newName) { return null; }
+    return { type: 'lsp', action, file, ...(Number.isInteger(line) && line > 0 ? { line } : {}), ...(symbol ? { symbol } : {}), ...(newName ? { newName } : {}) };
 }
 
 function extractField(body: string, key: string): string | undefined {
