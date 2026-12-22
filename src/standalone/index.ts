@@ -29,6 +29,7 @@ export { hardWrap } from './tui/markdown';
 export { gitBranch, shortModel } from './cli';
 export { Checkpoints } from './checkpoints';
 export { ProjectCopy } from './projectCopy';
+export { commandBox, sandboxMissing } from './sandbox';
 export { Team, TEAM_DEFINITION, leadPrompt, AGENT_ROLES, agentSeconds, isBusy } from './agents';
 export { cronMatches, startJob } from './commands/jobs';
 export { parseRule, codicoHome } from './projectContext';

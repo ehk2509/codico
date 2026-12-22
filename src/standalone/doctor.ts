@@ -1,4 +1,5 @@
 /** `codico doctor`: checks the environment the CLI needs and says how to fix what is missing. */
+import { sandboxMissing } from './sandbox';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -36,6 +37,8 @@ export async function runDoctor(model: string, ollamaUrl: string, cwd: string): 
     checks.push({ name: 'git', status: git.status === 0 ? 'ok' : 'warn', detail: git.status === 0 ? git.stdout.trim() : 'not found (/diff and checkpoints need git)' });
     const rg = findRipgrep(cwd);
     const rgVersion = rg ? spawnSync(rg, ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true }).stdout?.split('\n')[0]?.trim() : '';
+    const confined = await sandboxMissing();
+    checks.push({ name: 'Sandbox', status: confined ? 'warn' : 'ok', detail: confined ? `commands that run without asking are not confined: ${confined}` : `commands that run without asking run in the ${process.platform === 'darwin' ? 'macOS sandbox' : 'bubblewrap sandbox'}` });
     checks.push({ name: 'ripgrep', status: rg ? 'ok' : 'warn', detail: rg ? `${rgVersion || 'rg'} (${rg})` : 'not found: searches use the slower built-in search. Install ripgrep (rg) for fast searches in large projects' });
 
     // The selected model's provider.

@@ -161,6 +161,8 @@ export interface PanelFacts {
     context?: { used: number; window?: number };
     tokens: { in: number; out: number };
     costUsd: number;
+    /** The session's budget in dollars, with what the person allowed beyond it. */
+    costBudget?: number;
     requests: number;
     tasks: { status: string; text: string }[];
     changes: { path: string; added: number; removed: number }[];
@@ -207,7 +209,7 @@ export function panelSections(p: Paint, f: PanelFacts): SideSection[] {
             : { text: p.gray(`context ${short(used)}`) });
     }
     if (f.requests) {
-        if (f.tokens.in || f.tokens.out) { session.push({ text: p.gray(`${short(f.tokens.in)} in · ${short(f.tokens.out)} out`), aside: f.costUsd ? p.gray(`$${f.costUsd < 0.01 ? f.costUsd.toFixed(4) : f.costUsd.toFixed(2)}`) : undefined }); }
+        if (f.tokens.in || f.tokens.out) { session.push({ text: p.gray(`${short(f.tokens.in)} in · ${short(f.tokens.out)} out`), aside: f.costUsd || f.costBudget ? (f.costBudget && f.costUsd >= f.costBudget * 0.8 ? p.yellow : p.gray)(`$${f.costUsd < 0.01 ? f.costUsd.toFixed(4) : f.costUsd.toFixed(2)}${f.costBudget ? ` of $${f.costBudget.toFixed(2)}` : ''}`) : undefined }); }
         session.push({ text: p.gray(`${f.requests} request${f.requests === 1 ? '' : 's'}`), aside: p.gray(`worked ${duration(f.workedSeconds)}`) });
     }
     // Once Codico has stopped, nothing is being worked on.

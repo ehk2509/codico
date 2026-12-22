@@ -131,10 +131,11 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
     if (!ok) {
         if (tool === 'run_terminal' || tool === 'get_diagnostics') {
             const ended = /^Exit code: (\S+)(?: \((timed out|stopped)\))?/.exec(clean);
+            const where = /^Exit code: \S+.*\(sandboxed\)/.test(clean) ? ' · in the sandbox' : '';
             const body = lines.filter(l => l.trim() && !/^Exit code:/.test(l));
             // Stopped by the person: not a failure of the command.
             if (ended?.[2] === 'stopped') { return { summary: 'Stopped', preview: body.slice(-6), quiet: true }; }
-            return { summary: ended?.[2] ? 'Stopped at the time limit (codico config set commandTimeout <seconds>)' : ended ? `Exited with code ${ended[1]}` : lines[0], preview: body.slice(-6) };
+            return { summary: (ended?.[2] ? 'Stopped at the time limit (codico config set commandTimeout <seconds>)' : ended ? `Exited with code ${ended[1]}` : lines[0]) + where, preview: body.slice(-6) };
         }
         // Looking for a file that is not there is ordinary exploring, not a failure: say it plainly.
         if (/ENOENT|no such file or directory|cannot find the (?:file|path)/i.test(clean)) { return { summary: 'Not found', preview: [], quiet: true }; }
@@ -159,7 +160,8 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
         }
         case 'run_terminal': case 'get_diagnostics': {
             const body = lines.filter(l => l.trim() && !/^Exit code:/.test(l));
-            return { summary: body.length ? `${body.length} line${body.length === 1 ? '' : 's'} of output` : 'Completed with no output', preview: body.slice(-4) };
+            const where = /^Exit code: \S+.*\(sandboxed\)/.test(lines[0]) ? ' · in the sandbox' : '';
+            return { summary: (body.length ? `${body.length} line${body.length === 1 ? '' : 's'} of output` : 'Completed with no output') + where, preview: body.slice(-4) };
         }
         case 'team': return { summary: truncate((lines[0] ?? '').replace(/^\[team \w+\] /, '').replace(/ (?:Start the other|Wait for it to|When the other)[\s\S]*$/, ''), 160) || 'Done', preview: [] };
         default:

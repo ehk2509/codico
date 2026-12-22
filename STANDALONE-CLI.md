@@ -516,7 +516,42 @@ A zero exit code alone does not establish test coverage. For automation that req
 
 In Ask and Plan the model is not given any tool that changes files or runs commands. In Agent, every edit and command needs your approval, except the kinds of action and the commands you chose to approve without asking (`/permissions`, or `a` on an approval). Starting an MCP server and running a project hook always ask. In Auto and with `--yes`, approvals are skipped. In CI and other non-interactive runs, modifications are denied unless you combine a permission flag (`--allow-edits`, `--allow-commands`) with `--yes`, or use `--auto`.
 
-In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (reloaded before workspace tools run), rejects symlink traversal, and truncates tool output. Shell commands still have the operating-system rights of the user running Codico and are **not** fully sandboxed: use Auto and `--yes` only in folders and environments you trust.
+In every mode, the standalone host prevents workspace path traversal, denies access to `.git`, `.env*` and other protected locations, honors `.codicoignore` and `.copilotignore` (reloaded before workspace tools run), rejects symlink traversal, and truncates tool output.
+
+### The sandbox
+
+A command that runs without anyone approving it (Auto mode, `--yes`, a command you always allow, an agent of `/team`
+in Auto mode) runs in the operating system's sandbox: bubblewrap on Linux, the built-in sandbox on macOS. It can read
+the machine, but write only in the project (an agent: in its copy), in package caches (`~/.npm`, `~/.cache`,
+`~/.cargo`…) and in temporary folders, and it cannot read the folders that hold keys (`~/.ssh`, `~/.aws`, `~/.gnupg`…).
+A command you approve on its card runs as you would run it yourself. The transcript marks a confined command
+(`· in the sandbox`), and when one fails because of it, Codico is told so and says what the command needed.
+
+| Setting | Effect |
+| --- | --- |
+| `codico config set sandbox unattended` | The default: commands nobody approved run in the sandbox |
+| `codico config set sandbox always` | Every command, approved or not; where there is no sandbox, commands do not run |
+| `codico config set sandbox off` | No sandbox |
+| `codico config set sandboxNetwork false` | Confined commands cannot reach the network |
+| `codico config set sandboxWritable "~/.local, /opt/data"` | More folders confined commands may write to |
+
+Windows has no sandbox Codico can use, and on Linux it needs bubblewrap (`sudo apt install bubblewrap`). Where there is
+none, commands that run without asking have your account's rights, and Auto mode says so when it starts;
+`codico doctor` shows which applies. Commands that need what the sandbox keeps away (Docker, `git push`, a global
+install) fail in it: approve them on their card, or turn the sandbox off. The settings are yours only: a project
+cannot change them.
+
+### Budgets
+
+| Setting | Effect |
+| --- | --- |
+| `codico config set tokenBudget 500k` | The most tokens one request may use |
+| `codico config set costBudget 2.5` | The most dollars a session may cost, where the provider reports costs |
+| `codico config set agentTokenBudget 300k` | The most tokens one agent of `/team` may use for its task |
+
+When a request reaches its budget, Codico stops before its next step and asks whether to keep going: another budget's
+worth, or stop. An agent of `/team` that reaches its own stops and the lead is told; a message from the lead gives it
+another. The side panel shows the session's cost against its budget.
 
 ## Cross-platform tests
 

@@ -2,6 +2,17 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- Standalone CLI, **a sandbox for commands nobody approved**: in Auto mode, with `--yes`, for always-allowed commands and for agents that work without asking, a command runs in the operating system's sandbox (bubblewrap on Linux, the built-in one on macOS). It writes only in the project, package caches and temporary folders, and cannot read `~/.ssh` and other folders with keys. A command approved on its card runs as before. `codico config set sandbox always|off`, `sandboxNetwork` and `sandboxWritable` change it; `codico doctor` and `/status` say what applies.
+- Standalone CLI, **budgets**: `tokenBudget` for one request, `costBudget` for a session and `agentTokenBudget` for each agent of `/team`. Codico stops at a budget and asks whether to keep going.
+
+### Changed
+
+- Standalone CLI: in Auto mode and for always-allowed commands, commands now run in the sandbox where there is one. Turn it off with `codico config set sandbox off`.
+
 ## 0.15.0 - 2026-12-22
 
 ### Added

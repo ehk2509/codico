@@ -394,8 +394,11 @@ export class Team {
             }
             agent.state = 'done';
         } catch (error) {
-            agent.state = stop.signal.aborted ? 'stopped' : 'failed';
-            agent.note = stop.signal.aborted ? undefined : (error as Error).message.replace(/\s+/g, ' ').slice(0, 300);
+            const message = (error as Error).message.replace(/\s+/g, ' ');
+            // Its budget used up: stopped, not failed; a message from the lead gives it another.
+            const budget = /^Stopped: this request has (used \S+ tokens|cost \S+), its budget is (\S+)\./.exec(message);
+            agent.state = stop.signal.aborted || budget ? 'stopped' : 'failed';
+            agent.note = budget ? `it has ${budget[1]}, its budget is ${budget[2]} (a message gives it another)` : stop.signal.aborted ? undefined : message.slice(0, 300);
         }
         this.recorders.get(agent)?.close();
         if (agent.copy) { await this.count(agent); }

@@ -31,10 +31,20 @@ export interface UserConfig {
     notify?: boolean;
     /** File paths in the transcript open in: VS Code, the system's default app, or are plain text. */
     links?: 'vscode' | 'file' | 'off';
+    /** The most tokens one request may use, and one agent of /team; the most dollars a session may cost. Codico asks before going further. */
+    tokenBudget?: number;
+    agentTokenBudget?: number;
+    costBudget?: number;
     /** How many agents may work at once (/team). */
     maxAgents?: number;
     /** 'auto': Codico may start other agents by itself; 'ask': only when asked with /team. */
     team?: 'ask' | 'auto';
+    /** Which commands run in the operating system's sandbox: those nobody approved (default), every one, or none. */
+    sandbox?: 'unattended' | 'always' | 'off';
+    /** Sandboxed commands may reach the network (default true). */
+    sandboxNetwork?: boolean;
+    /** More folders sandboxed commands may write to. */
+    sandboxWritable?: string[];
     /** How the chat uses the terminal: 'compact' (in it), 'standard' (a screen of its own with a side panel), 'advanced' (more in the panel), 'auto' (standard in a large terminal). */
     layout?: 'compact' | 'standard' | 'advanced' | 'auto';
     /** The wheel scrolls and clicks work in the standard and advanced layouts (default true). */
@@ -65,8 +75,14 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     verbose: 'Show full tool output in the transcript (true/false)',
     notify: 'Notify you (desktop notification and bell) when a long task ends, an approval waits or a command runs long (true/false)',
     links: 'Clickable file paths: vscode (open in VS Code), file (default app) or off (default: vscode when installed)',
+    tokenBudget: 'The most tokens one request may use; Codico stops and asks before going further (e.g. 500000)',
+    agentTokenBudget: 'The most tokens one agent of /team may use for a task (e.g. 300000)',
+    costBudget: 'The most dollars a session may cost, where the provider reports costs; Codico asks before going further (e.g. 2.5)',
     maxAgents: 'How many agents may work at once with /team (1-8, default 4)',
     team: 'Other agents: ask (only when you use /team) or auto (Codico starts them itself when a task has independent parts)',
+    sandbox: 'Commands in the sandbox, which can write only in the project, package caches and temporary folders: unattended (those nobody approved, the default), always or off',
+    sandboxNetwork: 'Sandboxed commands may reach the network (true/false, default true)',
+    sandboxWritable: 'More folders sandboxed commands may write to, with commas between them',
     layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
     mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
     theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,
@@ -83,6 +99,26 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'sandbox':
+            if (value === 'unattended' || value === 'always' || value === 'off') { return value; }
+            throw new Error('sandbox must be unattended, always or off');
+        case 'sandboxWritable': {
+            const list = Array.isArray(value) ? value : typeof value === 'string' ? value.split(',') : undefined;
+            if (!list || list.some(item => typeof item !== 'string')) { throw new Error('sandboxWritable must be folders with commas between them'); }
+            const folders = [...new Set((list as string[]).map(item => item.trim()).filter(Boolean))];
+            if (folders.some(folder => !/^(?:~|\/|[A-Za-z]:[\\/])/.test(folder))) { throw new Error('sandboxWritable takes whole paths, such as ~/.local or /opt/data'); }
+            return folders.slice(0, 20);
+        }
+        case 'tokenBudget': case 'agentTokenBudget': {
+            const n = typeof value === 'number' ? value : Number(String(value).replace(/[_,\s]/g, '').replace(/k$/i, '000').replace(/m$/i, '000000'));
+            if (!Number.isInteger(n) || n < 1000) { throw new Error(`${key} must be a whole number of tokens, 1000 or more (such as 500000 or 500k)`); }
+            return n;
+        }
+        case 'costBudget': {
+            const n = typeof value === 'number' ? value : Number(String(value).replace(/^\$/, ''));
+            if (!Number.isFinite(n) || n <= 0) { throw new Error('costBudget must be an amount of dollars above 0, such as 2.5'); }
+            return Math.round(n * 100) / 100;
+        }
         case 'maxAgents': {
             const n = typeof value === 'number' ? value : Number(value);
             if (!Number.isInteger(n) || n < 1 || n > 8) { throw new Error('maxAgents must be a whole number from 1 to 8'); }
@@ -130,7 +166,7 @@ function validate(key: string, value: unknown): unknown {
         case 'effort':
             if (value === 'low' || value === 'medium' || value === 'high') { return value; }
             throw new Error('effort must be low, medium or high');
-        case 'verbose': case 'notify': case 'mouse':
+        case 'verbose': case 'notify': case 'mouse': case 'sandboxNetwork':
             if (typeof value === 'boolean') { return value; }
             if (value === 'true' || value === 'false') { return value === 'true'; }
             throw new Error(`${key} must be true or false`);
