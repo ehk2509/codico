@@ -9,6 +9,10 @@ All notable changes to Codico will be documented in this file.
 - **Web search with SearXNG**, a free search engine you run yourself: `codico config set searxngUrl http://localhost:8888` in the CLI, `codico.webSearch: searxng` with `codico.searxngUrl` in VS Code. In the CLI, `webSearch` chooses the engine; on `auto`, a search goes to your SearXNG if set, else Brave with a key, else DuckDuckGo. When DuckDuckGo declines a search, Codico points to SearXNG.
 - Standalone CLI, **`/web`**: turn web search and page reading on or off during a conversation (`/web on`, `/web off`), without restarting with `--allow-web`. `/status` says where searches go.
 
+### Changed
+
+- Standalone CLI: **each change is reviewed by default** (`autoReview` is now on unless set to `off`). After a request that changed code, the reviewer model (`reviewerModel`, or the main one) reads the whole change and Codico fixes what it finds. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it cut the answers that presented unfinished work as done from 4 of 50 to 1 of 40, and solved 58 of 60 tasks instead of 56, for about twice the requests and time. `codico config set autoReview off` turns it off. The SDK still reviews only when given `autoReview`.
+
 ### Fixed
 
 - Standalone CLI: a test or build that ran in the sandbox (Auto mode, where the sandbox is available, such as Linux with bubblewrap) counted as one that did not finish, so after each edit the agent was told its passing check had failed and did the work again. It now counts with its exit code; a command that timed out or was stopped still did not finish.

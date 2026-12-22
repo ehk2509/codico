@@ -1508,8 +1508,8 @@ export async function main(argv:string[]):Promise<number> {
                     if(shellContext){task=shellContext+'\n\n'+task;shellContext='';}
                 }
                 agent!.budget={tokens:config.tokenBudget,costUsd:config.costBudget===undefined?undefined:config.costBudget+costAllowance-usage.costUsd};
-                // A review of the change, when asked for: by the reviewer model if one is set.
-                agent!.autoReview=config.autoReview==='on'?{model:config.reviewerModel}:undefined;
+                // A review of the change, unless turned off: by the reviewer model if one is set.
+                agent!.autoReview=config.autoReview!=='off'?{model:config.reviewerModel}:undefined;
                 const answer=await agent!.run(task,controller.signal,images);
                 if(interactive){question=lastQuestion(answer);}
                 lastAnswer=questionsAsText(answer);
@@ -2152,7 +2152,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['commands',`stopped after ${opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS} s`],
-                ['review',config.autoReview==='on'?`after each change, by ${config.reviewerModel??opts.model}`:'off (codico config set autoReview on)'],
+                ['review',config.autoReview!=='off'?`after each change, by ${config.reviewerModel??opts.model}`:'off (codico config set autoReview on)'],
                 ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
@@ -2509,7 +2509,7 @@ export async function main(argv:string[]):Promise<number> {
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
-            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',webSearch:config.webSearch??'auto',searxngUrl:config.searxngUrl??'not set',panelWidth:config.panelWidth===undefined?'about 28%':`${config.panelWidth}%`,
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'on',webSearch:config.webSearch??'auto',searxngUrl:config.searxngUrl??'not set',panelWidth:config.panelWidth===undefined?'about 28%':`${config.panelWidth}%`,
             tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',

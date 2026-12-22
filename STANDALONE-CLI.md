@@ -569,14 +569,18 @@ the servers it finds and says how to install one for the languages of the projec
 
 ### A review of each change
 
-With `codico config set autoReview on`, a request that changed code ends with a review. The reviewer model
+A request that changed code ends with a review (`codico config set autoReview off` turns it off). The reviewer model
 (`reviewerModel` in `/models`; the main model when none is set) reads the request, Codico's answer, the checks that ran
 and the whole change, from each file as it was before the request to now. The problems it finds go back to Codico,
 which fixes them or says why one is not a problem; a last review then says what is left, and the answer ends with
 it. The transcript shows each review (`● Review · 1 problem · Codico fixes it`, then `No problems found`).
 Documentation-only changes are not reviewed. Each review is one more request to the reviewer model and counts in the
 request's budget. `/review` still reviews the changes when you ask. The SDK takes
-`autoReview: { model, rounds }`.
+`autoReview: { model, rounds }`, and reviews only when given it.
+
+On Codico's coding eval (30 tasks twice, Claude Haiku 5.5), the review cut the answers that presented unfinished work as
+done from 4 of 50 to 1 of 40, and solved 58 of 60 tasks instead of 56, for about twice the requests and time
+(`eval/README.md`). Turn it off when speed matters more than that.
 
 ### How to interpret verification
 
