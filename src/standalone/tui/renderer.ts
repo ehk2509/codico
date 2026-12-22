@@ -17,6 +17,7 @@ export function todoSummary(items: { status: string; text: string }[]): string {
 const STATUS_LABELS: Record<string, string> = {
     Compacting: 'Compacting the conversation',
     Verifying: 'Checking the changes',
+    Reviewing: 'Reviewing the change',
     Continuing: 'Continuing the cut-off reply',
 };
 /** Characters of the model's thinking shown on the spinner line: it stays within 80 columns. */
@@ -341,6 +342,21 @@ export class TranscriptRenderer {
                 this.closeStream();
                 this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${p.yellow(`${sanitize(event.argument ?? '')} is ${sanitize(event.tool ?? 'failing')}:`)} ${p.gray('going on with')} ${p.bold(sanitize(event.text ?? ''))}${p.gray(' for this request')}\n`);
                 if (active) { this.spinner.start('Thinking'); }
+                break;
+            }
+            case 'review': {
+                // What the reviewer found in the change: Codico fixes it next, or it is what is left.
+                this.spinner.stop();
+                this.closeStream();
+                const findings = event.findings ?? [];
+                const width = terminalWidth(this.err);
+                this.err.write(`${p.accent(SYMBOLS.dot)} ${p.bold('Review')}${event.argument ? p.gray('(') + sanitize(event.argument) + p.gray(')') : ''}\n`);
+                const summary = event.ok === false ? p.yellow(sanitize(event.text ?? 'The review could not be done'))
+                    : !findings.length ? p.green('No problems found')
+                    : p.yellow(`${findings.length} problem${findings.length === 1 ? '' : 's'}`) + p.gray(event.final ? ' left' : findings.length === 1 ? ' · Codico fixes it' : ' · Codico fixes them');
+                this.err.write(`  ${p.gray(SYMBOLS.branch)}  ${summary}\n`);
+                for (const item of findings) { this.err.write('     ' + p.gray(truncate(sanitize(item).replace(/\s+/g, ' '), width - 8)) + '\n'); }
+                if (findings.length && !event.final) { this.spinner.start('Working'); }
                 break;
             }
             case 'rule': {

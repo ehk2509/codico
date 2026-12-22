@@ -1196,6 +1196,7 @@ export async function main(argv:string[]):Promise<number> {
         else if(e.type==='toolStart'){warn('  > '+e.tool+' '+(e.text??''));}
         else if(e.type==='toolResult'&&e.items){warn(sanitize(e.text??''));}
         else if(e.type==='toolResult'&&!e.ok){warn('  ! '+e.tool+': '+(e.text??'').slice(0,300));}
+        else if(e.type==='review'){warn('  > review: '+(e.ok===false?e.text??'':e.findings?.length?[`${e.findings.length} problem${e.findings.length===1?'':'s'}${e.final?' left':''}`,...e.findings.map(item=>'    - '+item)].join('\n'):'no problems found'));}
     };
     // The agent's own step-limit note is replaced by the friendly failure line.
     const event=(e:StandaloneEvent):void=>{
@@ -1210,7 +1211,7 @@ export async function main(argv:string[]):Promise<number> {
         if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}conversation.forgetPlaces();}
         if(e.type==='toolResult'&&e.items){todoItems=lastTasks=e.items;footer.render();}
         if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
-        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal'||e.tool==='team')){turnChanges++;}
+        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal'||e.tool==='team'||(e.tool==='lsp'&&/^Rename /.test(e.text??'')))){turnChanges++;}
         if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled()){
             const command=e.text??'';
             if(commandTimer){clearTimeout(commandTimer);}
@@ -1483,6 +1484,8 @@ export async function main(argv:string[]):Promise<number> {
                     if(shellContext){task=shellContext+'\n\n'+task;shellContext='';}
                 }
                 agent!.budget={tokens:config.tokenBudget,costUsd:config.costBudget===undefined?undefined:config.costBudget+costAllowance-usage.costUsd};
+                // A review of the change, when asked for: by the reviewer model if one is set.
+                agent!.autoReview=config.autoReview==='on'?{model:config.reviewerModel}:undefined;
                 const answer=await agent!.run(task,controller.signal,images);
                 if(interactive){question=lastQuestion(answer);}
                 lastAnswer=questionsAsText(answer);
@@ -2112,6 +2115,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['commands',`stopped after ${opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS} s`],
+                ['review',config.autoReview==='on'?`after each change, by ${config.reviewerModel??opts.model}`:'off (codico config set autoReview on)'],
                 ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
@@ -2456,7 +2460,7 @@ export async function main(argv:string[]):Promise<number> {
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
-            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',
             tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
@@ -2469,7 +2473,7 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='theme'){await chooseTheme('');return;}
             if(name==='layout'){await chooseLayout('');return;}
             if(/Model$/.test(name)||name==='fallback'){await modelsMenu();return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false'],languageServers:['ask','auto','off']}[name as string];
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false'],languageServers:['ask','auto','off'],autoReview:['on','off']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();

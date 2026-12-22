@@ -12,7 +12,7 @@ export interface CheckReport {
  * `toolOutput` is a piece of what a running command prints; its `toolResult` has all of it.
  * `model`: another model (`text`) goes on with the request, because the one before (`argument`) failed for the reason in `tool`.
  */
-export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number; /** toolResult of a write or edit: the errors and warnings the language server sees in the file afterwards. */ problems?: { errors: number; warnings: number } }
+export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model' | 'review'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number; /** toolResult of a write or edit: the errors and warnings the language server sees in the file afterwards. */ problems?: { errors: number; warnings: number }; /** review: what the reviewer (`argument`) found, one line each; `final`: no fix follows. */ findings?: string[]; final?: boolean }
 /** What is asked: a file and its complete proposed content, or a command. */
 export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
 /** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
@@ -60,6 +60,11 @@ export interface StandaloneConfig {
   budget?: { tokens?: number; costUsd?: number };
   /** The project's language servers: the agent's lsp tool, and the errors each of its edits brings. */
   languageServers?: LanguageServers;
+  /**
+   * After a request that changed code, a reviewer (`model`, default the agent's) reads the whole change; the
+   * problems it finds go back to the agent `rounds` times (default 1), and a last review says what is left.
+   */
+  autoReview?: { model?: string; rounds?: number };
 }
 export declare class StandaloneAgent {
   constructor(config: StandaloneConfig);
@@ -68,6 +73,8 @@ export declare class StandaloneAgent {
   readonly workspace: NodeWorkspace;
   /** The model that answers now: another one while it stands in after a failure (onModelFailure). */
   readonly model: string;
+  /** The review of each request's change from now on (see StandaloneConfig.autoReview). */
+  autoReview: { model?: string; rounds?: number } | undefined;
   contextWindow(): Promise<number | undefined>;
   compact(signal?: AbortSignal): Promise<boolean>;
   run(prompt: string, signal?: AbortSignal): Promise<string>;
@@ -157,7 +164,7 @@ export interface UserConfig {
   fallbackModels?: string[]; fallback?: 'ask' | 'auto' | 'off';
   sandbox?: 'unattended' | 'always' | 'off'; sandboxNetwork?: boolean; sandboxWritable?: string[];
   tokenBudget?: number; agentTokenBudget?: number; costBudget?: number;
-  languageServers?: 'ask' | 'auto' | 'off';
+  languageServers?: 'ask' | 'auto' | 'off'; autoReview?: 'on' | 'off';
 }
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;

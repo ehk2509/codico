@@ -534,6 +534,17 @@ the servers it finds and says how to install one for the languages of the projec
 `npm install -g typescript`, whose version 7 serves editors itself, or `npm install -g @vtsls/language-server`);
 `/status` shows which run. The SDK takes them as `languageServers: new LanguageServers(folder, permit)`.
 
+### A review of each change
+
+With `codico config set autoReview on`, a request that changed code ends with a review. The reviewer model
+(`reviewerModel` in `/models`; the main model when none is set) reads the request, Codico's answer, the checks that ran
+and the whole change, from each file as it was before the request to now. The problems it finds go back to Codico,
+which fixes them or says why one is not a problem; a last review then says what is left, and the answer ends with
+it. The transcript shows each review (`● Review · 1 problem · Codico fixes it`, then `No problems found`).
+Documentation-only changes are not reviewed. Each review is one more request to the reviewer model and counts in the
+request's budget. `/review` still reviews the changes when you ask. The SDK takes
+`autoReview: { model, rounds }`.
+
 ### How to interpret verification
 
 After a successful code change through `write_file` or `edit_file`, the agent tracks recognized checks in that turn. A new edit invalidates older passes. If commands are allowed and the model tries to finish early, Codico can ask it to verify the change or repair a failure, once per status within the step limit. A declined check suppresses further reminders. Command permissions still apply.

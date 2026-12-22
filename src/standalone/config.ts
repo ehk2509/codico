@@ -47,6 +47,8 @@ export interface UserConfig {
     sandboxWritable?: string[];
     /** Language servers (TypeScript, Python, Go, Rust, C/C++): asked once a session for each (default), started alone, or never. */
     languageServers?: 'ask' | 'auto' | 'off';
+    /** After a request that changed code, the reviewer model reads the whole change and Codico fixes what it finds. */
+    autoReview?: 'on' | 'off';
     /** How the chat uses the terminal: 'compact' (in it), 'standard' (a screen of its own with a side panel), 'advanced' (more in the panel), 'auto' (standard in a large terminal). */
     layout?: 'compact' | 'standard' | 'advanced' | 'auto';
     /** The wheel scrolls and clicks work in the standard and advanced layouts (default true). */
@@ -86,6 +88,7 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     sandboxNetwork: 'Sandboxed commands may reach the network (true/false, default true)',
     sandboxWritable: 'More folders sandboxed commands may write to, with commas between them',
     languageServers: 'Language servers that check each change and find definitions: ask (once a session for each language, the default), auto (start them alone, in the sandbox) or off',
+    autoReview: 'After a request that changed code, the reviewer model (reviewerModel, or the main one) reads the whole change and Codico fixes the problems it finds: on or off (the default)',
     layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
     mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
     theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,
@@ -102,6 +105,9 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'autoReview':
+            if (value === 'on' || value === 'off') { return value; }
+            throw new Error('autoReview must be on or off');
         case 'languageServers':
             if (value === 'ask' || value === 'auto' || value === 'off') { return value; }
             throw new Error('languageServers must be ask, auto or off');
