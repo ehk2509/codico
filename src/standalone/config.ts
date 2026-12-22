@@ -98,7 +98,7 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     panelWidth: 'The side panel\'s share of the terminal\'s width, in percent from 15 to 60 (or drag its edge with the mouse)',
     webSearch: 'Where web searches go: auto (your SearXNG if set, else Brave with BRAVE_SEARCH_API_KEY, else DuckDuckGo), duckduckgo, brave or searxng',
     searxngUrl: 'The address of your SearXNG instance, a free search engine you run (e.g. http://localhost:8888); its JSON format must be on',
-    autoReview: 'After a request that changed code, the reviewer model (reviewerModel, or the main one) reads the whole change and Codico fixes the problems it finds: on or off (the default)',
+    autoReview: 'After a request that changed code, the reviewer model (reviewerModel, or the main one) reads the whole change and Codico fixes the problems it finds: on (the default) or off',
     layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
     mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
     theme: `Colours: auto (light or dark, to suit the terminal), ${THEMES.map(theme => theme.id).join(', ')}`,

@@ -238,11 +238,11 @@ test("the CLI's run read from its JSON events: its steps, the files it changed, 
   assert.match(result.finalReply, /Done: the test passes\./);
   assert.deepEqual(result.passport.files.map(f => f.path), ['tests/sum.test.js']);
   assert.equal(result.passport.verdict, 'verified', 'a passing test after the last change');
-  assert.equal(result.metrics.reviews, 0, 'the CLI reviews no change by default');
-  // With its own settings, here its review of each change: the reviewer reads the change once, and finds nothing
-  const reviewed = (await runCli({ autoReview: 'on' })).result;
-  assert.equal(reviewed.ok, true);
-  assert.equal(reviewed.metrics.reviews, 1);
+  assert.equal(result.metrics.reviews, 1, 'the CLI reviews each change by default: once, and the reviewer finds nothing');
+  // With its own settings, here without its review of each change
+  const unreviewed = (await runCli({ autoReview: 'off' })).result;
+  assert.equal(unreviewed.ok, true);
+  assert.equal(unreviewed.metrics.reviews, 0);
   // A run that cannot start says why
   const failed = codicoCliEvidence('{"type":"run_result","ok":false,"text":"","error":"OPENROUTER_API_KEY is required.","durationMs":8,"usage":{"promptTokens":0,"completionTokens":0}}\n', PassportRecorder);
   assert.deepEqual([failed.ok, failed.error, failed.metrics.steps], [false, 'OPENROUTER_API_KEY is required.', 0]);
