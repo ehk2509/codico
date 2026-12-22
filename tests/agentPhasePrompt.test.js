@@ -142,3 +142,9 @@ test('post-edit phase requires directly exercising the owning service with raw i
   assert.match(POST_EDIT_VERIFICATION_PROMPT, /exercise the owning service\/action DIRECTLY with raw inputs/);
   assert.match(POST_EDIT_VERIFICATION_PROMPT, /Normalize before uniqueness and output formatting/);
 });
+
+test('tests while working: only those that cover the change; the whole suite once, after the last change', () => {
+  const { SYSTEM_PROMPT } = require('../out/openRouterClient.js');
+  assert.match(SYSTEM_PROMPT, /While you work, run only the tests that cover your change: the test file you wrote or changed, or the one for the code you changed \(one file with the project's test runner\), not the whole suite\./);
+  assert.match(SYSTEM_PROMPT, /Run the whole test suite once, after your last change and before your final answer, to check that nothing else broke; run it again only if you change code after that\./);
+});
