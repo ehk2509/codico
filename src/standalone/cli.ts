@@ -1275,7 +1275,7 @@ export async function main(argv:string[]):Promise<number> {
             const issues=await mcp.connect(loadMcpConfig(opts.cwd,opts.mcpConfig));
             for(const issue of issues){warn(pe.yellow('codico: '+issue));}
         }
-        if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal);}
+        if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal,opts.cwd);}
         if(opts.allowWeb){web=new CliWeb(approve);}
         // Other agents, led by this one (/team, --team): each that writes works in a copy of the project.
         let teaming=opts.mode==='agent'&&opts.team;

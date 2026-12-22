@@ -715,8 +715,11 @@ export function nativeToolCallToToolCall(call: NativeToolCall): ToolCall | null 
         }
         case 'browser_get_text':
             return { type: 'browser_get_text', selector: stringArg(args, 'selector') };
-        case 'browser_screenshot':
-            return { type: 'browser_screenshot' };
+        case 'browser_screenshot': {
+            const baseline = typeof args.baseline === 'string' && /^[\w.-]{1,60}$/.test(args.baseline) ? args.baseline : undefined;
+            const selector = typeof args.selector === 'string' && args.selector.trim() ? args.selector.trim() : undefined;
+            return { type: 'browser_screenshot', ...(baseline ? { baseline } : {}), ...(args.update === true ? { update: true } : {}), ...(selector ? { selector } : {}) };
+        }
         case 'browser_close':
             return { type: 'browser_close' };
         case 'mcp_call': {

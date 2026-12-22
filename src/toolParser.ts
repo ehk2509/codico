@@ -95,6 +95,12 @@ export interface BrowserGetTextTool {
 
 export interface BrowserScreenshotTool {
     type: 'browser_screenshot';
+    /** The CLI: compare the page with this saved look (a name), saving it the first time. */
+    baseline?: string;
+    /** Take the page as it is now as the new baseline. */
+    update?: boolean;
+    /** Only this element. */
+    selector?: string;
 }
 
 export interface BrowserCloseTool {
@@ -449,7 +455,9 @@ export function parseToolBody(toolType: string, body: string): ToolCall[] {
             break;
         }
         case 'browser_screenshot': {
-            tools.push({ type: 'browser_screenshot' });
+            const baseline = extractField(body, 'baseline');
+            const selector = extractField(body, 'selector');
+            tools.push({ type: 'browser_screenshot', ...(baseline && /^[\w.-]{1,60}$/.test(baseline) ? { baseline } : {}), ...(extractField(body, 'update') === 'true' ? { update: true } : {}), ...(selector ? { selector } : {}) });
             break;
         }
         case 'browser_close': {

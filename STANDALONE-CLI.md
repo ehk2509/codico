@@ -653,10 +653,17 @@ to opt out. External tools and MCP subprocesses execute with the current user's 
 All potentially mutating actions require an explicit opt-in and approval, except that `--yes` bypasses
 individual approvals for enabled tools; do not use it on untrusted workspaces or hosts.
 
-**Remaining gaps:** The standalone CLI does not replicate VS Code's interactive debugger, full LSP
-references/hover, teams of agents working in parallel worktrees (`--worktree` gives one run its own worktree),
-command sandboxing, chat-app connectors, or the editor-backed automation watcher (`codico schedule` covers
-timed tasks). The CLI's `lsp_symbol` uses lexical fallback rather than a language
-server. Therefore, this is not complete VS Code feature parity.
+**Remaining gaps:** The standalone CLI does not replicate VS Code's interactive debugger, chat-app connectors, or
+the editor-backed automation watcher (`codico schedule` covers timed tasks). Definitions, references, hover and renames
+come from a language server where one is installed ([Language servers](#language-servers)); without one, `lsp_symbol`
+falls back to a lexical search. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.
+
+**Visual regressions.** With the browser, the agent can save the look of a page and compare later versions with it.
+`browser_screenshot` with a `baseline` name saves the whole page (or one element, with `selector`) as
+`.codico/visual/<name>.png` the first time, after you approve. Later it compares the page with that baseline: Chromium
+compares the pixels, and the agent is told what share of the page differs, in which areas, and around which elements
+(`x 0–191, y 128–191, around <button#go> "Create an account"`). An image of the page with the differences in red is kept
+in the temporary folder. Once a change is intended, `update` makes the page as it is now the baseline. Commit
+`.codico/visual` to share the baselines.
