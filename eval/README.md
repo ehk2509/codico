@@ -330,6 +330,23 @@ Claude Code 2.1.353 ran the 30 tasks with Claude Haiku 5.5 (`--agent claude-code
 - Test verification and recovery are left out of this table: the recorder finds a change only through Claude Code's file tools, and Claude Code also edited files with Bash scripts. Six of its runs left no record although they changed files, so its figures (15/30 and 4/5) understate what it ran.
 - These are Codico's own tasks, and Codico's checks were tuned on this suite in October: home ground for Codico.
 
+### A more lenient reviewer, tried and not kept (2026-12-22)
+
+On v8 the independent reviewer disputed the work in 38 of 60 runs (54 disputes), though nearly all of those runs passed, and each dispute sends the finished reply back: a step, its reasoning and a new reply. So the reviewer was told to say no only when the evidence contradicts a criterion or nothing in it checks the criterion, and to stop disputing what the request does not name, such as internal wiring; the rules for named cases, contradicting assertions, other mechanisms, named entry points and the request's example stayed (branch perf/reviewer-precision, f805860). Measured with 60 runs (the 30 tasks twice) against the 60 on v8, Claude Haiku 5.5 at medium effort:
+
+| | Before | After |
+|---|---|---|
+| Solved | 57/60 | **53/60** |
+| False completion | 1 of 34 claims | **5 of 42 claims** |
+| Regression-free | 57/57 | 52/53 |
+| Disputes per run (mean) | 0.90 | 0.42 |
+| Steps per run (mean) | 24.7 | 22.1 |
+| Minutes per run (median) | 2.38 | 1.73 |
+| Output tokens per run (median) | 19.5k | 17.4k |
+| Tokens per solved task | 908k | 867k |
+
+Six of the seven failures had no dispute at all, and five of them presented the work as done: tools-write-nested-fences, projection-current-reads twice, docs-no-verification-gate and checkpoint-credentials. checkpoint-credentials, which no run on v8 had failed, failed twice; on v8 the strict reviewer had disputed it for leaving out the user-facing rewind path, which is what its hidden test checks. The strict reviewer's disputes fall mostly on runs that pass, but they also make the agent find real misses. The change was not kept: it saved 5% of the tokens per solved task, for four more failures and four more false completions. Fewer steps have to come from work that does not check less.
+
 ### Claude Haiku 5.5 on v7 (2026-12-22): 25/30, and the corrections in v8
 
 All 30 tasks ran on `anthropic/claude-haiku-5.5`, as 15 workflow runs of 2 tasks, on main at 2859837 (Codico 0.17.0 and the changes since).
