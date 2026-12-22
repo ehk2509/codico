@@ -10,11 +10,36 @@ const http = require('node:http');
 const net = require('node:net');
 const m = require('../dist/standalone.js');
 
+/**
+ * What a test made, undone in the reverse order of its making: a server ends before its folder goes
+ * (Windows keeps the folder a process runs in). Each step runs even when one before it failed.
+ */
+const undo = new WeakMap();
+const later = (t, step) => {
+  if (!undo.has(t)) {
+    const steps = [];
+    undo.set(t, steps);
+    t.after(async () => {
+      let failure;
+      for (const next of steps.reverse()) { try { await next(); } catch (error) { failure ??= error; } }
+      if (failure) { throw failure; }
+    });
+  }
+  undo.get(t).push(step);
+};
 const tempDir = (t, prefix) => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
+  later(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 }));
   return dir;
 };
+/** Whether something answers at the port. */
+const answers = port => new Promise(resolve => {
+  const request = http.get({ host: '127.0.0.1', port, path: '/', timeout: 1000 }, response => { response.resume(); resolve(true); });
+  request.on('error', () => resolve(false));
+  request.on('timeout', () => { request.destroy(); resolve(false); });
+});
+/** Until nothing answers at the port any more (a stopped server takes a moment to end on Windows). */
+const gone = async port => { for (let i = 0; i < 40 && await answers(port); i++) { await new Promise(resolve => setTimeout(resolve, 250)); } };
 const freePort = () => new Promise(resolve => { const server = net.createServer(); server.listen(0, '127.0.0.1', () => { const { port } = server.address(); server.close(() => resolve(port)); }); });
 const signal = () => new AbortController().signal;
 
@@ -50,7 +75,7 @@ test('the app tool starts a server that keeps running, gives its log, and stops 
   const space = new m.NodeWorkspace(cwd, 'all', async () => allow, async (kind, description) => { asked.push(description); return { approved: allow }; });
   const origins = [];
   space.onApp = origin => origins.push(origin);
-  t.after(() => space.apps.stop());
+  later(t, async () => { space.apps.stop(); await gone(port); });
   const run = tool => space.execute({ type: 'app', ...tool }, signal());
   const command = `"${process.execPath}" server.js`;
   const started = await run({ action: 'start', command, url: `http://127.0.0.1:${port}/` });
@@ -60,6 +85,8 @@ test('the app tool starts a server that keeps running, gives its log, and stops 
   assert.match(await run({ action: 'logs' }), new RegExp(`running\\): .*server\\.js\\n[\\s\\S]*listening on ${port}[\\s\\S]*request /`));
   assert.match(await run({ action: 'start', command, url: `http://127.0.0.1:${port}/` }), /Already running at/);
   assert.equal(await run({ action: 'stop' }), '[app stop] Stopped 1 app.');
+  await gone(port);
+  assert.equal(await answers(port), false, 'the server ended');
   assert.equal(await run({ action: 'logs' }), '[app logs]\nNo app is running.');
   // Not approved, or commands off: nothing starts.
   allow = false;
