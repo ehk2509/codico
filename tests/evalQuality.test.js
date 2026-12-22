@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { claimedCompletion, parseTap, regressions, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown } = require('../scripts/eval/quality.js');
-const { claudeCodeEvidence, codicoCliEvidence, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
+const { claudeCodeEvidence, codicoCliEvidence, codicoCliCommand, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
 const { compare, signTest } = require('../scripts/eval/compare.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 
@@ -207,25 +207,30 @@ test('replay: the patch an earlier run recorded for a task is found in its resul
 test("the CLI's run read from its JSON events: its steps, the files it changed, the checks it ran after them, its answer", async t => {
   const { fakeModel, tempDir } = require('./helpers/terminalSession.js');
   // A test written, then run, then the answer: three model requests
-  const { url } = await fakeModel(t, ({ steps }) => [
+  // The reviewer's request (with autoReview on) is answered that it finds nothing
+  const { url } = await fakeModel(t, ({ said, steps }) => said.startsWith("[The user's request]") ? { text: 'VERDICT: ok' } : [
     { tool: ['write_file', { filepath: 'tests/sum.test.js', content: "const test = require('node:test');\ntest('adds', () => {});\n" }] },
     { tool: ['run_terminal', { command: 'node --test tests/sum.test.js' }] },
   ][steps] ?? { text: 'Done: the test passes.' });
-  const cwd = tempDir(t, 'codico-eval-cli-');
   const home = tempDir(t, 'codico-eval-home-');
-  cp.execFileSync('git', ['init', '-q'], { cwd });
-  // Not spawnSync: the fake model answers from this process, which must keep running meanwhile
-  const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'packages', 'cli', 'bin', 'codico.js'), 'agent', 'Add a test.', '--cwd', cwd,
-    '--model', 'ollama/test-model', '--ollama-url', url, '--auto', '--json', '--no-session', '--max-steps', '100', '--command-timeout', '300'],
-  { cwd, env: { ...process.env, HOME: home, USERPROFILE: home, CODICO_CONFIG: path.join(home, '.codico', 'config.json') } });
-  child.stdin.end();
-  let out = '';
-  let err = '';
-  child.stdout.on('data', chunk => { out += chunk; });
-  child.stderr.on('data', chunk => { err += chunk; });
-  await new Promise(resolve => child.on('exit', resolve));
-  assert.equal(JSON.parse(out.trim().split('\n').pop()).type, 'run_result', out + err);
-  const result = codicoCliEvidence(out, PassportRecorder);
+  // The command the eval runs, here on the local fake model; not spawnSync: the fake model answers from this
+  // process, which must keep running meanwhile
+  const runCli = async cliConfig => {
+    const cwd = tempDir(t, 'codico-eval-cli-');
+    cp.execFileSync('git', ['init', '-q'], { cwd });
+    const command = codicoCliCommand(cwd, 'Add a test.', { root: path.join(__dirname, '..'), model: 'ollama/test-model', cliConfig, extraArgs: ['--ollama-url', url] });
+    const child = cp.spawn(process.execPath, command.args, { cwd, env: { ...command.env, HOME: home, USERPROFILE: home, CODICO_CONFIG: cliConfig ? command.env.CODICO_CONFIG : path.join(home, '.codico', 'config.json') } });
+    child.stdin.end();
+    let out = '';
+    let err = '';
+    child.stdout.on('data', chunk => { out += chunk; });
+    child.stderr.on('data', chunk => { err += chunk; });
+    await new Promise(resolve => child.on('exit', resolve));
+    command.cleanUp();
+    assert.equal(JSON.parse(out.trim().split('\n').pop()).type, 'run_result', out + err);
+    return { out, result: codicoCliEvidence(out, PassportRecorder) };
+  };
+  const { out, result } = await runCli(null);
   assert.equal(result.ok, true, out);
   assert.equal(result.error, '');
   assert.equal(result.metrics.steps, 3, 'the CLI counts its own requests');
@@ -233,6 +238,11 @@ test("the CLI's run read from its JSON events: its steps, the files it changed, 
   assert.match(result.finalReply, /Done: the test passes\./);
   assert.deepEqual(result.passport.files.map(f => f.path), ['tests/sum.test.js']);
   assert.equal(result.passport.verdict, 'verified', 'a passing test after the last change');
+  assert.equal(result.metrics.reviews, 0, 'the CLI reviews no change by default');
+  // With its own settings, here its review of each change: the reviewer reads the change once, and finds nothing
+  const reviewed = (await runCli({ autoReview: 'on' })).result;
+  assert.equal(reviewed.ok, true);
+  assert.equal(reviewed.metrics.reviews, 1);
   // A run that cannot start says why
   const failed = codicoCliEvidence('{"type":"run_result","ok":false,"text":"","error":"OPENROUTER_API_KEY is required.","durationMs":8,"usage":{"promptTokens":0,"completionTokens":0}}\n', PassportRecorder);
   assert.deepEqual([failed.ok, failed.error, failed.metrics.steps], [false, 'OPENROUTER_API_KEY is required.', 0]);

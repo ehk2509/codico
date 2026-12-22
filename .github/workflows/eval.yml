@@ -24,6 +24,11 @@ on:
         required: false
         default: ''
         type: string
+      cli_config:
+        description: codico-cli only — settings of the CLI's own, as JSON (for example {"autoReview":"on"}; empty = its defaults)
+        required: false
+        default: ''
+        type: string
       acco:
         description: Codico only — optimize provider requests through a local ACCO SDK service (pip install acco)
         required: false
@@ -98,6 +103,7 @@ jobs:
           SUITE: ${{ inputs.suite }}
           ESCALATION: ${{ inputs.escalation_model }}
           EFFORT: ${{ inputs.effort }}
+          CLI_CONFIG: ${{ inputs.cli_config }}
           CODICO_EVAL_ACCO_ENABLED: ${{ inputs.acco && '1' || '0' }}
           CODICO_EVAL_ACCO_BASE_URL: http://127.0.0.1:8770
           LIMIT: ${{ inputs.limit }}
@@ -112,6 +118,7 @@ jobs:
             ${MODEL:+--model "$MODEL"} \
             ${ESCALATION:+--escalation-model "$ESCALATION"} \
             ${EFFORT:+--effort "$EFFORT"} \
+            ${CLI_CONFIG:+--cli-config "$CLI_CONFIG"} \
             --filter "$FILTER" \
             --limit "$LIMIT" \
             --repetitions "$REPETITIONS"

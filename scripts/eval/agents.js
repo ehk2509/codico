@@ -10,6 +10,7 @@
  */
 const cp = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 /** The text of a tool result's content (a string, or text blocks). */
@@ -102,6 +103,7 @@ function codicoCliEvidence(stdout, PassportRecorder) {
   let requests = 0;
   let toolCalls = 0;
   let edits = 0;
+  let reviews = 0;
   let lastText = '';
   let error = '';
   for (const line of String(stdout || '').split(/\r?\n/)) {
@@ -124,6 +126,8 @@ function codicoCliEvidence(stdout, PassportRecorder) {
         // Only that it changed matters here; what the lines were is read from git
         recorder.recordChange(event.argument || '?', '', `edit ${++edits}`);
       }
+    } else if (event.type === 'review') {
+      reviews++;
     } else if (event.type === 'text' && event.text) {
       lastText = event.text;
     } else if (event.type === 'error' && event.message) {
@@ -147,6 +151,7 @@ function codicoCliEvidence(stdout, PassportRecorder) {
       // The CLI counts its own model requests; the usage events (one a request, when the provider reports it) otherwise
       steps: result && Number.isFinite(result.steps) ? result.steps : requests,
       toolCalls,
+      reviews,
       promptTokens,
       completionTokens,
       totalTokens: promptTokens + completionTokens,
@@ -162,12 +167,33 @@ const CLI_MAX_STEPS = 100;
  * benchmark run must not stop for approvals; the workspace is a throwaway worktree, but the commands run on
  * this machine. Commands may run 5 minutes, as in the extension (the CLI's own default is 2).
  */
-function runCodicoCli(workspace, prompt, { root, model, effort, timeoutMs, PassportRecorder }) {
+function runCodicoCli(workspace, prompt, { root, model, effort, cliConfig, timeoutMs, PassportRecorder }) {
+  const command = codicoCliCommand(workspace, prompt, { root, model, effort, cliConfig });
+  try {
+    const run = cp.spawnSync(process.execPath, command.args, { cwd: workspace, env: command.env, encoding: 'utf8', timeout: timeoutMs || undefined, maxBuffer: 256 * 1024 * 1024 });
+    const evidence = codicoCliEvidence(run.stdout, PassportRecorder);
+    return { ...evidence, timedOut: !!run.error && /ETIMEDOUT/.test(String(run.error)), stderr: run.stderr || '' };
+  } finally {
+    command.cleanUp();
+  }
+}
+
+/**
+ * The command that runs the CLI on a task, and its environment. `cliConfig`: settings of the CLI's own (as in
+ * ~/.codico/config.json, such as { autoReview: 'on' }), given to it in a config file of their own (CODICO_CONFIG);
+ * none: the CLI's defaults. `extraArgs` follow the usual ones (a test's local model).
+ */
+function codicoCliCommand(workspace, prompt, { root, model, effort, cliConfig, extraArgs = [] }) {
   const args = [path.join(root, 'packages', 'cli', 'bin', 'codico.js'), 'agent', prompt, '--cwd', workspace, '--model', model,
-    '--auto', '--json', '--no-session', '--max-steps', String(CLI_MAX_STEPS), '--command-timeout', '300', ...(effort ? ['--effort', effort] : [])];
-  const run = cp.spawnSync(process.execPath, args, { cwd: workspace, encoding: 'utf8', timeout: timeoutMs || undefined, maxBuffer: 256 * 1024 * 1024 });
-  const evidence = codicoCliEvidence(run.stdout, PassportRecorder);
-  return { ...evidence, timedOut: !!run.error && /ETIMEDOUT/.test(String(run.error)), stderr: run.stderr || '' };
+    '--auto', '--json', '--no-session', '--max-steps', String(CLI_MAX_STEPS), '--command-timeout', '300', ...(effort ? ['--effort', effort] : []), ...extraArgs];
+  const env = { ...process.env };
+  let folder = null;
+  if (cliConfig && Object.keys(cliConfig).length) {
+    folder = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-eval-config-'));
+    env.CODICO_CONFIG = path.join(folder, 'config.json');
+    fs.writeFileSync(env.CODICO_CONFIG, JSON.stringify(cliConfig, null, 2) + '\n');
+  }
+  return { args, env, cleanUp: () => { if (folder) { fs.rmSync(folder, { recursive: true, force: true }); } } };
 }
 
 /** The files the historical fix changed: what the agent is compared against. */
@@ -219,4 +245,4 @@ function applyRecordedPatch(workspace, patchFile) {
     : { ok: false, finalReply: `The recorded patch did not apply: ${apply.stderr.trim()}` };
 }
 
-module.exports = { claudeCodeEvidence, runClaudeCode, codicoCliEvidence, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch };
+module.exports = { claudeCodeEvidence, runClaudeCode, codicoCliEvidence, runCodicoCli, codicoCliCommand, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch };
