@@ -16,7 +16,7 @@ export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolO
 /** What is asked: a file and its complete proposed content, or a command. */
 export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
 /** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
-export interface ReviewAnswer { approved: boolean; reason?: string; content?: string }
+export interface ReviewAnswer { approved: boolean; reason?: string; content?: string; /** A person answered it: with sandbox 'unattended', the command then runs outside the sandbox. */ asked?: boolean }
 export type CliReview = (kind: 'write' | 'command', description: string, request: ReviewRequest) => Promise<ReviewAnswer>;
 export interface StandaloneConfig {
   cwd: string;
@@ -54,6 +54,10 @@ export interface StandaloneConfig {
    * Return the model to go on with for the rest of this request (the same one tries again), or undefined to fail.
    */
   onModelFailure?: (model: string, reason: string, error: string) => Promise<string | undefined>;
+  /** Commands in the operating system's sandbox: 'unattended' (those `approve` or `review` let through without `asked: true`), 'always', 'off'. */
+  sandbox?: { setting: 'unattended' | 'always' | 'off'; network: boolean; writable?: string[] };
+  /** The most one request may use; it stops with an error past it. */
+  budget?: { tokens?: number; costUsd?: number };
 }
 export declare class StandaloneAgent {
   constructor(config: StandaloneConfig);
@@ -127,6 +131,8 @@ export interface UserConfig {
   layout?: 'compact' | 'standard' | 'advanced' | 'auto'; mouse?: boolean; maxAgents?: number; team?: 'ask' | 'auto';
   explorerModel?: string; developerModel?: string; testerModel?: string; reviewerModel?: string; writerModel?: string; summaryModel?: string;
   fallbackModels?: string[]; fallback?: 'ask' | 'auto' | 'off';
+  sandbox?: 'unattended' | 'always' | 'off'; sandboxNetwork?: boolean; sandboxWritable?: string[];
+  tokenBudget?: number; agentTokenBudget?: number; costBudget?: number;
 }
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;

@@ -23,6 +23,7 @@ import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
+import { sandboxMissing } from './sandbox';
 import { IMAGE_REFUSED, arrangeModels, couldRun, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
@@ -801,6 +802,15 @@ export async function main(argv:string[]):Promise<number> {
         if(!interactive||!stdout.isTTY||!supportsProgress){return;}
         footer.control(`\x1b]9;4;${{off:0,busy:3,error:2,waiting:4}[state]};0\x07`);
     };
+    /** Which commands run in the sandbox: from the user's settings only (a project cannot change it). */
+    const sandboxChoice=()=>({setting:config.sandbox??'unattended',network:config.sandboxNetwork!==false,
+        writable:(config.sandboxWritable??[]).map(folder=>folder.replace(/^~(?=$|[\\/])/,os.homedir()))});
+    /** Why commands cannot be confined on this computer (undefined: they can); found once, while Codico starts. */
+    let sandboxProblem:string|undefined;
+    const sandboxKnown=sandboxMissing().then(problem=>{sandboxProblem=problem;});
+    /** What is said when Codico starts to work without asking. */
+    const autoWarning=():string=>`  ! Auto mode: Codico will edit files and run commands without asking. `+((config.sandbox??'unattended')==='off'?'Commands run with your account\'s full rights.'
+        :sandboxProblem?`Commands run with your account's full rights: ${sandboxProblem}.`:'Commands run in a sandbox: they write only in this folder, package caches and temporary folders.');
     /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
     const notifyEnabled=():boolean=>!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
@@ -1054,10 +1064,10 @@ export async function main(argv:string[]):Promise<number> {
         for(;;){
             const answer=await card(kind,description,category,{why:!!keys,edit:canEdit&&!!keys,always:request.command!==undefined&&!!keys,note,view,who:who?.name});
             if(answer==='always'){
-                if(await alwaysAllow(request.command!,category!)){return {approved:true};}
+                if(await alwaysAllow(request.command!,category!)){return {approved:true,asked:true};}
                 continue;
             }
-            if(answer==='y'||answer==='a'){return {approved:true};}
+            if(answer==='y'||answer==='a'){return {approved:true,asked:true};}
             if(answer==='n'){return {approved:false};}
             if(answer==='why'){
                 const reason=await readLine(pe.yellow('why? '),'tell Codico what to do instead · enter sends · esc denies without a reason');
@@ -1069,13 +1079,13 @@ export async function main(argv:string[]):Promise<number> {
                 if(edited===undefined){continue;}
                 if(!edited.trim()){warn(pe.yellow('  denied')+pe.gray(' · the command was emptied'));return {approved:false};}
                 warn(pe.green(`  ${SYMBOLS.check} approved`)+pe.gray(edited.trim()===request.command.trim()?'':` · runs your version: ${truncate(edited.trim(),80)}`));
-                return {approved:true,content:edited.trim()};
+                return {approved:true,asked:true,content:edited.trim()};
             }
             const edited=editInEditor(request.filepath!,request.proposed!);
             if(edited.error){warn(pe.red(`  ${edited.error}`));continue;}
             if(edited.content===undefined||edited.content===request.proposed){warn(pe.gray('  No change was saved in the editor: approve or deny the proposal as it is.'));continue;}
             warn(pe.green(`  ${SYMBOLS.check} approved with your changes`));
-            return {approved:true,content:edited.content};
+            return {approved:true,asked:true,content:edited.content};
         }
     };
 
@@ -1270,7 +1280,8 @@ export async function main(argv:string[]):Promise<number> {
                     approve:async(kind,description)=>kind==='write'?true:(await review(kind,description,{command:/^Run command: ([\s\S]*)$/.exec(description)?.[1]},{name:member.name,cwd:folder})).approved,
                     review:(kind,description,request)=>kind==='write'?Promise.resolve({approved:true}):team.asking(member,()=>review(kind,description,request,{name:member.name,cwd:folder})),
                     maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project:new ProjectContext(folder),mcp,web,canAsk:false,summaryModel:config.summaryModel,onModelFailure:modelFailure,
-                    compaction:opts.compaction,commandTimeoutSeconds:opts.commandTimeoutSeconds,
+                    compaction:opts.compaction,commandTimeoutSeconds:opts.commandTimeoutSeconds,sandbox:sandboxChoice(),
+                    budget:config.agentTokenBudget?{tokens:config.agentTokenBudget}:undefined,
                     onEvent:e=>{
                         onEvent(e);
                         if(e.type==='usage'){usage.promptTokens+=e.promptTokens??0;usage.completionTokens+=e.completionTokens??0;if(e.costUsd){usage.costUsd+=e.costUsd;}}
@@ -1323,6 +1334,7 @@ export async function main(argv:string[]):Promise<number> {
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
                 maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
+                sandbox:sandboxChoice(),
                 team:leading()?{definition:TEAM_DEFINITION,prompt:leadPrompt(config.maxAgents??4),run:(tool,signal)=>team.run(tool,signal),unfinished:()=>team.unfinished(),nudge:()=>team.nudge()}:undefined,
                 onHelper:task=>team.helper(task),
                 summaryModel:config.summaryModel,onModelFailure:modelFailure,
@@ -1356,7 +1368,7 @@ export async function main(argv:string[]):Promise<number> {
 
         const applyMode=(next:ChatMode):void=>{
             if(next==='auto'&&!opts.auto&&interactive){
-                warn(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`));
+                warn(pe.yellow(autoWarning()));
             }
             opts.auto=next==='auto';
             opts.plan=next==='plan';
@@ -1366,7 +1378,9 @@ export async function main(argv:string[]):Promise<number> {
             if(interactive){rememberWorkspaceMode(opts.cwd,next);}
         };
         /** Model problems the user can fix by choosing another model. */
-        let lastFailure:{modelIssue:boolean;stepLimit:boolean;prompt:string}|undefined;
+        let lastFailure:{modelIssue:boolean;stepLimit:boolean;budgetLimit:boolean;prompt:string}|undefined;
+        /** Dollars the session may cost beyond its budget, because the person said to go on. */
+        let costAllowance=0;
         /** Plan mode: a plan was shown and not approved, so the next message revises it. */
         let planReady=false;
 
@@ -1442,6 +1456,7 @@ export async function main(argv:string[]):Promise<number> {
                     task=attached.prompt;
                     if(shellContext){task=shellContext+'\n\n'+task;shellContext='';}
                 }
+                agent!.budget={tokens:config.tokenBudget,costUsd:config.costBudget===undefined?undefined:config.costBudget+costAllowance-usage.costUsd};
                 const answer=await agent!.run(task,controller.signal,images);
                 if(interactive){question=lastQuestion(answer);}
                 lastAnswer=questionsAsText(answer);
@@ -1463,8 +1478,8 @@ export async function main(argv:string[]):Promise<number> {
                 }
                 if(outcome==='failed'&&rich){
                     const friendly=friendlyError(message??'',currentModel(),opts.ollamaUrl);
-                    lastFailure={modelIssue:!!friendly.modelIssue,stepLimit:!!friendly.stepLimit,prompt};
-                    message=friendly.title;hint=interactive&&friendly.stepLimit?undefined:friendly.hint;
+                    lastFailure={modelIssue:!!friendly.modelIssue,stepLimit:!!friendly.stepLimit,budgetLimit:!!friendly.budgetLimit,prompt};
+                    message=friendly.title;hint=interactive&&(friendly.stepLimit||friendly.budgetLimit)?undefined:friendly.hint;
                 }
                 if(!interactive){
                     // One-shot runs end here; rich output has already explained the failure.
@@ -1693,7 +1708,8 @@ export async function main(argv:string[]):Promise<number> {
             applyMode(mode??remembered??'ask');
             stdout.write('\n');
         }else if(opts.auto){
-            say(pe.yellow(`  ! Auto mode: Codico will edit files and run commands without asking. Commands run with your account's full rights.`));
+            await sandboxKnown;
+            say(pe.yellow(autoWarning()));
         }
         // A recent conversation in this folder: offer to pick it up instead of starting from nothing.
         if(!resumed&&store){
@@ -1733,12 +1749,14 @@ export async function main(argv:string[]):Promise<number> {
                     ok=await run(retry);
                 }
             }
-            // Out of steps mid-task: one keypress keeps it going, as often as needed.
-            while(!ok&&lastFailure?.stepLimit){
-                const next=await pick({title:'Codico ran out of steps. Keep going?',
-                    choices:[{value:'go',label:`Keep going (${opts.maxSteps} more steps)`},{value:'stop',label:'Stop here'}],
-                    footer:'enter to keep going · esc to stop'});
+            // Out of steps or out of budget mid-task: one keypress keeps it going, as often as needed.
+            while(!ok&&(lastFailure?.stepLimit||lastFailure?.budgetLimit)){
+                const cost=lastFailure.budgetLimit&&config.costBudget!==undefined&&usage.costUsd>=config.costBudget+costAllowance;
+                const next=await pick({title:lastFailure.stepLimit?'Codico ran out of steps. Keep going?':cost?`This session has cost $${usage.costUsd.toFixed(2)}, its budget is $${(config.costBudget!+costAllowance).toFixed(2)}. Keep going?`:'Codico used the token budget of this request. Keep going?',
+                    choices:[{value:'go',label:lastFailure.stepLimit?`Keep going (${opts.maxSteps} more steps)`:cost?`Keep going (another $${config.costBudget!.toFixed(2)})`:`Keep going (another ${formatTokens(config.tokenBudget??0)} tokens)`},{value:'stop',label:'Stop here'}],
+                    footer:'enter to keep going · esc to stop · /settings changes the budgets'});
                 if(next!=='go'){break;}
+                if(cost){costAllowance+=config.costBudget!;}
                 ok=await run('Continue the task from where you stopped. Do not redo finished work.');
             }
             return ok;
@@ -2068,6 +2086,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['commands',`stopped after ${opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS} s`],
+                ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
                 ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
@@ -2284,7 +2303,7 @@ export async function main(argv:string[]):Promise<number> {
         const panelFacts=():PanelFacts=>({
             model:shortModel(agent?.model??currentModel())+(agent&&agent.model!==currentModel()?' (standing in)':''),effort:opts.effort,mode:`${MODE_NAME[modeOf(opts)]} mode`,auto:opts.auto,folder:tildify(opts.cwd),branch,
             context:lastPromptTokens?{used:lastPromptTokens,window:contextWindowTokens}:undefined,
-            tokens:{in:usage.promptTokens,out:usage.completionTokens},costUsd:usage.costUsd,requests:marks.length,
+            tokens:{in:usage.promptTokens,out:usage.completionTokens},costUsd:usage.costUsd,costBudget:config.costBudget===undefined?undefined:config.costBudget+costAllowance,requests:marks.length,
             tasks:todoItems??lastTasks,changes:sessionStats?.list??[],openChange,queued:queuedInputs,agents:panelAgents(),
             steps:layoutNow()!=='advanced'?undefined:conversation.blocks.filter((block):block is Extract<Block,{kind:'step'}>=>block.kind==='step').slice(-60)
                 .map(step=>({title:step.title,state:step.running?'running' as const:step.failed?'failed' as const:'done' as const,seconds:step.seconds??(step.at?(Date.now()-step.at)/1000:0),open:()=>openStep(step)})),
@@ -2404,12 +2423,14 @@ export async function main(argv:string[]):Promise<number> {
                 :` · the side panel needs ${MIN_COLUMNS_FOR_PANEL} columns (${footer.screen.columns} now); ${keymap.shown('panel')} shows the same in full screen`)));
         };
 
-        type Setting=Exclude<keyof UserConfig,'favoriteModels'|'fallbackModels'>;
-        const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels'&&name!=='fallbackModels');
+        type Setting=Exclude<keyof UserConfig,'favoriteModels'|'fallbackModels'|'sandboxWritable'>;
+        const SETTINGS=(Object.keys(CONFIG_KEYS) as (keyof UserConfig)[]).filter((name):name is Setting=>name!=='favoriteModels'&&name!=='fallbackModels'&&name!=='sandboxWritable');
         /** A setting as it is in use now. */
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,
+            tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
         }[name]);
@@ -2421,7 +2442,7 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='theme'){await chooseTheme('');return;}
             if(name==='layout'){await chooseLayout('');return;}
             if(/Model$/.test(name)||name==='fallback'){await modelsMenu();return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false']}[name as string];
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();

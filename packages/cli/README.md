@@ -74,7 +74,7 @@ Shift+Tab changes how much Codico may do:
 | **Agent** | Edits files and runs commands, asking before each one. |
 | **Auto** | Works without asking. Only for folders you trust. |
 
-In Agent mode, press `a` on a command to always allow it in this folder, such as `npm test` with any arguments. `/permissions` shows and changes what no longer needs asking. Commands you allow run with your account's rights and are not sandboxed.
+In Agent mode, press `a` on a command to always allow it in this folder, such as `npm test` with any arguments. `/permissions` shows and changes what no longer needs asking. A command that runs without your approval runs in the operating system's sandbox on Linux and macOS: it writes only in the project, package caches and temporary folders. Set budgets for tokens and cost in `/settings`.
 
 ## Everyday use
 

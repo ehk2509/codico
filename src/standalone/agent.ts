@@ -26,6 +26,7 @@ import type { CheckReport } from './turnChecks';
 import { computeLineDiff } from '../lineDiff';
 import { findMentions } from './tui/input';
 import { failoverReason } from './models';
+import { SandboxChoice, commandBox } from './sandbox';
 import { nativeClarifyBlock } from '../nativeTools';
 import { teamLabel, type TeamTool } from '../teamTools';
 
@@ -142,6 +143,9 @@ export interface StandaloneEvent {
     promptTokens?: number;
     completionTokens?: number;
 }
+/** What a request may use before it stops; what is not set has no limit. */
+export interface Budget { tokens?: number; costUsd?: number }
+
 export interface StandaloneConfig {
     cwd: string;
     model: string;
@@ -187,6 +191,10 @@ export interface StandaloneConfig {
     canAsk?: boolean;
     /** Seconds a command may run before it is stopped (default 120). */
     commandTimeoutSeconds?: number;
+    /** Which commands run in the operating system's sandbox (default: none). */
+    sandbox?: SandboxChoice;
+    /** The most one request may use: tokens (in and out), and dollars where the provider reports costs. */
+    budget?: Budget;
     /** Instructions added to the system prompt (--system). */
     extraInstructions?: string;
     /** 'off': never summarise the conversation to fit the window (default 'auto'). */
@@ -222,6 +230,11 @@ export class StandaloneAgent {
     /** The model that answers now: another than the one chosen while it stands in for it (onModelFailure). */
     get model(): string { return this.config.model; }
 
+    /** The budget of each request from now on (it can change between requests: what is left of a session's). */
+    budget: Budget | undefined;
+    /** What the request so far has used. */
+    readonly spent = { tokens: 0, costUsd: 0 };
+
     /** Continue the conversation of another agent (a new mode or model): its touched files and announced rules. */
     carryOver(previous: StandaloneAgent): void {
         for (const file of previous.touched) { this.touched.add(file); }
@@ -243,6 +256,8 @@ export class StandaloneAgent {
         this.config = config;
         this.workspace = new NodeWorkspace(config.cwd, config.permissions ?? 'read', config.approve, config.review);
         if (config.commandTimeoutSeconds) { this.workspace.commandTimeoutMs = config.commandTimeoutSeconds * 1000; }
+        this.budget = config.budget;
+        if (config.sandbox && config.sandbox.setting !== 'off') { const choice = config.sandbox; this.workspace.sandbox = attended => commandBox(choice, this.workspace.cwd, attended); }
     }
 
     private emit(event: StandaloneEvent): void {
@@ -477,6 +492,7 @@ export class StandaloneAgent {
 
     private async request(prompt: string, signal: AbortSignal, images: string[]): Promise<string> {
         if (!prompt.trim()) { return ''; }
+        Object.assign(this.spent, { tokens: 0, costUsd: 0 });
         this.lastVerification = undefined;
         this.activePlan = '';
         const prepared = this.config.project?.expand(prompt.trim()) ?? prompt.trim();
@@ -526,6 +542,8 @@ export class StandaloneAgent {
                     else if (chunk.type === 'native_tool') { nativeCalls.push(chunk.call); }
                     else if (chunk.type === 'usage') {
                         if (chunk.promptTokens) { this.lastPromptTokens = chunk.promptTokens; }
+                        this.spent.tokens += (chunk.promptTokens ?? 0) + (chunk.completionTokens ?? 0);
+                        this.spent.costUsd += chunk.costUsd ?? 0;
                         this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens, costUsd: chunk.costUsd });
                     }
                     else if (chunk.type === 'stream_error') { throw new Error(chunk.message); }
@@ -576,6 +594,9 @@ export class StandaloneAgent {
                 continue;
             }
             cutOffs = 0;
+            // A request that has used its budget stops before its next step (its tool calls do not run).
+            const over = this.overBudget();
+            if (over) { throw new Error(over); }
             // Asked as a tool call: the question becomes part of the reply, which then waits for the answer.
             const question = this.config.canAsk ? nativeCalls.map(nativeClarifyBlock).find(block => block) : undefined;
             if (question) {
@@ -636,6 +657,14 @@ export class StandaloneAgent {
         const note = `Stopped after ${maxSteps} model requests. The task may be incomplete.`;
         this.emit({ type: 'text', text: note });
         throw new Error(note);
+    }
+
+    /** Why the request must stop for its budget, or undefined. */
+    private overBudget(): string | undefined {
+        const { tokens, costUsd } = this.budget ?? {};
+        if (tokens && this.spent.tokens >= tokens) { return `Stopped: this request has used ${formatK(this.spent.tokens)} tokens, its budget is ${formatK(tokens)}. The task may be incomplete.`; }
+        if (costUsd !== undefined && this.spent.costUsd >= costUsd) { return `Stopped: this request has cost $${this.spent.costUsd.toFixed(2)}, its budget is $${Math.max(0, costUsd).toFixed(2)}. The task may be incomplete.`; }
+        return undefined;
     }
 
     /** A file's text before a change, for the diff shown afterwards (nothing for large or unreadable files). */

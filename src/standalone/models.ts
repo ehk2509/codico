@@ -165,7 +165,7 @@ export function failoverReason(message: string): string | undefined {
 }
 
 /** Turn a raw provider/agent error into a short explanation and a next step. */
-export function friendlyError(message: string, model: string, ollamaUrl: string): { title: string; hint?: string; modelIssue?: boolean; stepLimit?: boolean } {
+export function friendlyError(message: string, model: string, ollamaUrl: string): { title: string; hint?: string; modelIssue?: boolean; stepLimit?: boolean; budgetLimit?: boolean } {
     const raw = message.replace(/\s+/g, ' ').trim();
     const name = model.replace(/^ollama\//, '');
     if (/invalid direct model|unsupported provider/i.test(raw)) {
@@ -191,6 +191,8 @@ export function friendlyError(message: string, model: string, ollamaUrl: string)
     if (/insufficient.{0,20}(credit|balance|funds)|\b402\b/i.test(raw)) {
         return { title: 'The provider account is out of credit.', hint: 'Top it up, or choose another model with /model', modelIssue: true };
     }
+    const budget = /^Stopped: this request has (used [\d.]+k? tokens|cost \$[\d.]+), its budget is (\S+)\./.exec(raw);
+    if (budget) { return { title: `Codico stopped: this request has ${budget[1]}, its budget is ${budget[2]}; the task may not be finished.`, hint: 'Say "continue" to go on, or change the budget: /settings', budgetLimit: true }; }
     const steps = /Stopped after (\d+) model requests/.exec(raw);
     if (steps) { return { title: `Codico stopped after ${steps[1]} steps; the task may not be finished.`, hint: 'Say "continue" to keep going, or allow more steps: codico config set maxSteps 100', stepLimit: true }; }
     if (/ended prematurely \((length|max_tokens)\)/.test(raw)) {

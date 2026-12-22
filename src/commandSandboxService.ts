@@ -1,36 +1,11 @@
-import * as cp from 'child_process';
 import * as os from 'os';
 import * as vscode from 'vscode';
 import { toolFolders } from './toolRoot';
-import { hitTheSandbox, sandboxedCommand, sandboxExplanation, SandboxPolicy, sandboxPolicy, SandboxTool, sandboxToolFor } from './commandSandbox';
+import { CommandSandbox, hitTheSandbox, sandboxedCommand, sandboxExplanation, SandboxPolicy, sandboxPolicy, sandboxToolFor, sandboxWorks } from './commandSandbox';
 
+export type { CommandSandbox } from './commandSandbox';
+export { sandboxWorks } from './commandSandbox';
 export type SandboxMode = 'off' | 'auto' | 'required';
-
-/** Whether the sandbox of this system actually works here (the tool is installed and allowed to run). Asked once. */
-const probes = new Map<string, Promise<boolean>>();
-export function sandboxWorks(tool: SandboxTool | undefined = sandboxToolFor(process.platform), network = true): Promise<boolean> {
-    if (!tool) { return Promise.resolve(false); }
-    const key = tool + ':' + network;
-    const cached = probes.get(key);
-    if (cached) { return cached; }
-    const probed = new Promise<boolean>(resolve => {
-        const policy = sandboxPolicy({ workspaceFolders: [], network, home: os.homedir(), tmp: os.tmpdir() });
-        const { file, args } = sandboxedCommand(tool, policy, '/bin/sh', 'exit 0');
-        // From the root: the folder this process happens to be in may not exist inside the sandbox
-        cp.execFile(file, args, { timeout: 10_000, cwd: '/' }, error => resolve(!error));
-    });
-    probes.set(key, probed);
-    return probed;
-}
-
-export interface CommandSandbox {
-    /** Given to the process runner; undefined when the command runs unconfined. */
-    wrap?: (shell: string, command: string) => { file: string; args: string[] };
-    /** Set when commands must be confined and cannot be: the command is not run. */
-    refusal?: string;
-    /** Added to a failed command's output when the failure looks like the sandbox's doing. */
-    explain(output: string, exitCode: number): string;
-}
 
 /** The sandbox for the next command, from the user's settings. Settings are per machine: a project cannot switch it off. */
 export async function commandSandbox(): Promise<CommandSandbox> {

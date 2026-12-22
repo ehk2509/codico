@@ -13,6 +13,7 @@ import { DEFAULT_MAX_FILES, SKIP_DIRS as INDEX_SKIP, SKIP_FILE_RE } from '../sea
 import { WorkspaceCodeSearch } from './codeSearch';
 import { computeLineDiff } from '../lineDiff';
 import { CompiledRule, compileIgnoreRules, ignoredByRules } from '../ignorePattern';
+import type { ConfinedCommand } from './sandbox';
 
 export type CliPermission = 'read' | 'edits' | 'all';
 export type CliApproval = (kind: 'write' | 'command', description: string) => Promise<boolean>;
@@ -29,7 +30,11 @@ export interface ReviewRequest {
  * The answer to an approval with room for more than yes or no: a reason given with a refusal (for the
  * model), or the person's own version of the change or command (`content`) to use instead.
  */
-export interface ReviewAnswer { approved: boolean; reason?: string; content?: string }
+export interface ReviewAnswer {
+    approved: boolean; reason?: string; content?: string;
+    /** A person answered it (the approval card), rather than a rule or a mode that approves without asking. */
+    asked?: boolean;
+}
 export type CliReview = (kind: 'write' | 'command', description: string, request: ReviewRequest) => Promise<ReviewAnswer>;
 
 /** The refusal as the model reads it: what was refused, then what the person said. */
@@ -158,6 +163,8 @@ export const COMMAND_TIMEOUT_SECONDS = 120;
 export class NodeWorkspace {
     /** Commands that run longer than this are stopped. */
     commandTimeoutMs = COMMAND_TIMEOUT_SECONDS * 1000;
+    /** How a command runs: in the sandbox or not (`attended`: a person approved it). Not set: never in one. */
+    sandbox?: (attended: boolean) => Promise<ConfinedCommand>;
     readonly cwd: string;
     readonly permissions: CliPermission;
     private readonly approve: CliApproval;
@@ -534,6 +541,8 @@ export class NodeWorkspace {
                 // The person may have changed the command before it ran: run theirs, and say so.
                 const command = answer.content?.trim() || tool.command;
                 const changed = command !== tool.command ? `[The user changed the command before running it. It ran: ${command}]\n` : '';
+                const box = await this.sandbox?.(answer.asked === true);
+                if (box?.refusal) { return box.refusal; }
                 const result = await runTerminalProcess({
                     command,
                     cwd: this.cwd,
@@ -542,8 +551,10 @@ export class NodeWorkspace {
                     signal,
                     env: buildTerminalEnvironment(),
                     maxCapturedBytes: 64 * 1024,
+                    sandbox: box?.wrap,
                 });
-                return `Exit code: ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}${result.stopped ? ' (stopped)' : ''}\n${changed}${clipTerminalOutput(result.output, TOOL_LIMIT)}${result.error ? '\n' + result.error : ''}`;
+                const output = `${clipTerminalOutput(result.output, TOOL_LIMIT)}${result.error ? '\n' + result.error : ''}`;
+                return `Exit code: ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}${result.stopped ? ' (stopped)' : ''}${box?.confined ? ' (sandboxed)' : ''}\n${changed}${output}${box?.explain(result.output, result.exitCode) ?? ''}`;
             }
             default: return `Tool '${tool.type}' is not supported in the standalone CLI yet`;
         }
