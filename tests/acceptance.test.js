@@ -221,7 +221,7 @@ test('the reviewer reads the tests the agent wrote, and is told a loose or diffe
   const report = p.build().acceptance;
   const prompt = reviewPrompt(report, [], 'src/toolParser.ts +10 -2', [{ path: 'tests/fences.test.js', text: "assert.match(tools[0].content, /cd server/);" }]);
   assert.match(prompt, /Tests the agent wrote or changed:\n--- tests\/fences\.test\.js\nassert\.match\(tools\[0\]\.content, \/cd server\/\);/);
-  assert.match(prompt, /compares loosely \(a substring, a trimmed or partial value\) where the criterion needs an exact result/);
+  assert.match(prompt, /a test of a different case than the one the criterion names, or an assertion that would also pass with a wrong result \(a substring or partial match where the criterion states an exact result\)/);
   // Without tests the prompt is as before
   assert.doesNotMatch(reviewPrompt(report, [], ''), /Tests the agent wrote/);
 });
@@ -248,7 +248,7 @@ test('the reviewer is given the user\'s request and judges whether the criteria 
   const prompt = reviewPrompt(p.build().acceptance, [], 'src/toolParser.ts +40 -3', [], request);
   assert.match(prompt, /The user's request, which the change must meet as asked:\nAllow write_file content to contain Markdown code fences/);
   assert.match(prompt, /REQUEST: yes — <why> \(or no — <what is not covered>\)/);
-  assert.match(prompt, /A different mechanism \(a new syntax, option or mode\) or a narrower case does not cover the request/);
+  assert.match(prompt, /the change uses a different mechanism \(a new syntax, option or mode that callers must switch to\) or covers a narrower case, instead of the requested behavior/);
   // Without a request the prompt asks nothing about it
   assert.doesNotMatch(reviewPrompt(p.build().acceptance, [], ''), /REQUEST:/);
 
@@ -302,11 +302,10 @@ test('the reviewer asks for the request\'s own example, given to the code the us
   const r = new AcceptanceRecorder(() => 1);
   r.setCriteria(['A worker named "Backend API" shows as backend-api']);
   const prompt = reviewPrompt(r.build(0), [], 'src/teamTools.ts +5', [], 'The start action takes a name ("Backend API"): `Started worker backend-api (1a2b3c4d)`.');
-  assert.match(prompt, /Where the request gives an example \(an input and what it must produce\), a test must give that very input to the code the user calls \(the tool, command or public function, not a helper behind it\)/);
-  assert.match(prompt, /a test of the helper alone, or with an input already in its final form, does not cover it/);
-  assert.match(prompt, /a test that expects the unconverted value on that path contradicts the request/);
+  assert.match(prompt, /the request gives an example \(an input and what it must produce\), and no test gives that very input \(not one already in its final form\) to the code the user calls \(the tool, command or public function, not a helper behind it\) and checks the stated output/);
+  assert.match(prompt, /where the request says a value is converted \(cleaned, normalized, formatted\) on a path it names, it expects the unconverted value there/);
   // Without a request there is no request line at all
-  assert.doesNotMatch(reviewPrompt(r.build(0), [], '', [], ''), /Where the request gives an example/);
+  assert.doesNotMatch(reviewPrompt(r.build(0), [], '', [], ''), /the request gives an example/);
 });
 
 test('evidence ids are given as text too: lists of strings are where models wrote invalid JSON', () => {
@@ -346,9 +345,8 @@ test('review shows production implementation and distinguishes the requested pub
     'Accept names in fenced and native tools: Front End! becomes front-end.',
     [{ path: 'src/teamService.ts', text: 'const name = cleanWorkerName(tool.name);' }]);
   assert.match(prompt, /Changed production implementation/);
-  assert.match(prompt, /distinct exact observed assertion for EACH entry point/);
-  assert.match(prompt, /public parser or adapter/);
-  assert.match(prompt, /answer REQUEST: no and name it/);
+  assert.match(prompt, /the request names several entry points \(tool-call forms, public functions or commands\) and one of them has no test of its own/);
+  assert.match(prompt, /Answer no only when one of these holds, and name it/);
 });
 
 test('review explicitly rejects downstream-only normalization and a passing assertion of the wrong parser value', () => {
@@ -357,8 +355,22 @@ test('review explicitly rejects downstream-only normalization and a passing asse
   const prompt = reviewPrompt(a.build(0), [], 'src/action.ts +3', [
     { path: 'tests/action.test.js', text: "assert.equal(parsed.name, 'Fancy UI!'); assert.equal(task.name, 'fancy-ui');" },
   ], 'Both public tool forms clean "Fancy UI!" into fancy-ui.');
-  assert.match(prompt, /answer REQUEST: no EVEN IF a downstream service eventually stores/);
-  assert.match(prompt, /Quote the contradicting assertion in the rejection/);
+  // The parser path is the one the request names, so a test expecting the uncleaned name there contradicts it
+  assert.match(prompt, /where the request says a value is converted \(cleaned, normalized, formatted\) on a path it names, it expects the unconverted value there \(quote that assertion\)/);
+});
+
+test('the reviewer disputes what the evidence contradicts or nothing checks, not what it would also have tested', () => {
+  const a = new AcceptanceRecorder(() => 1);
+  a.setCriteria(['scanToolFences returns each complete fence']);
+  const prompt = reviewPrompt(a.build(0), [], 'src/toolParser.ts +40 -3', [], 'Export scanToolFences from src/toolParser.ts.');
+  assert.match(prompt, /Answer no only when the evidence contradicts the criterion/);
+  // A loose assertion still shows nothing
+  assert.match(prompt, /an assertion that would also pass with a wrong result \(a substring or partial match where the criterion states an exact result\)/);
+  assert.match(prompt, /answer yes, even if you would have tested more cases or tested it another way/);
+  // What the request does not name (the provider's dispatcher, say) is no reason to dispute it
+  assert.match(prompt, /Do not answer no for what the request does not name \(internal wiring, callers or files you would also like tested\), or because more tests could be written/);
+  assert.match(prompt, /the request gives an example \(an input and what it must produce\), and no test gives that very input \(not one already in its final form\) to the code the user calls/);
+  assert.doesNotMatch(prompt, /Be strict|EACH entry point|Do not infer coverage/);
 });
 
 test('request-level dispute survives an absent acceptance checklist', () => {
@@ -380,8 +392,8 @@ test('request reviewer rejects parser-only service checks and missing checklist'
   const prompt = reviewPrompt(r.build(0), [], '', [
     { path: 'tests/workers.test.js', text: "const parsed = parseTeamFence('name: Backend API'); await service.run(parsed);" },
   ], 'The start action cleans Backend API to backend-api.');
-  assert.match(prompt, /service normalizes a RAW input passed directly by a caller/);
-  assert.match(prompt, /original unconverted user input and assert its observable output/);
+  // The request's example: "Backend API" given as it is to the start action, not already cleaned or through the parser alone
+  assert.match(prompt, /no test gives that very input \(not one already in its final form\) to the code the user calls \(the tool, command or public function, not a helper behind it\)/);
   const noCriteria = reviewPrompt({ verdict: 'unverified', criteria: [], steps: 0, consoleErrors: [] }, [], '', [], 'Implement the requested behavior.');
   assert.match(noCriteria, /No acceptance criteria were registered/);
   assert.match(noCriteria, /REQUEST: no/);

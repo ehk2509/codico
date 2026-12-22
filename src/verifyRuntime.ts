@@ -34,7 +34,7 @@ export const MAX_REVIEW_DISPUTES = 2;
 export const MAX_PREFLIGHT_PROMPTS = 1;
 /** How a reviewer's dispute starts: the agent loop may hand the turn to a stronger model on it. */
 export const REVIEW_DISPUTE_PREFIX = '[System Acceptance] An independent reviewer';
-const REVIEW_SYSTEM = 'You are an independent acceptance reviewer. You did not write the change. Judge only from the evidence given. Be strict: a criterion is shown only when the evidence exercises exactly what it says.';
+const REVIEW_SYSTEM = 'You are an independent acceptance reviewer. You did not write the change. Judge only from the evidence given. Say no when the evidence contradicts a criterion or the request, or does not check it at all; not because you would have tested more.';
 
 const describe = (tool: BrowserExpectTool) => tool.selector
     ? `${tool.selector}${tool.text !== undefined ? ` shows "${tool.text}"` : ` is ${tool.state ?? 'visible'}`}`
