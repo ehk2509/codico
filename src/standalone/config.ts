@@ -3,6 +3,7 @@
  * be able to redirect your model, endpoint or permissions (a cloned project could otherwise send its code
  * to a server of its choosing).
  */
+import { searxngBase } from '../webSearch';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -51,6 +52,10 @@ export interface UserConfig {
     autoReview?: 'on' | 'off';
     /** The side panel's share of the terminal's width, in percent (dragging its edge sets it). */
     panelWidth?: number;
+    /** Where web searches go: auto (searxngUrl if set, else Brave with BRAVE_SEARCH_API_KEY, else DuckDuckGo), or one of them. */
+    webSearch?: 'auto' | 'duckduckgo' | 'brave' | 'searxng';
+    /** The address of a SearXNG instance (one's own search engine, free and without a key). */
+    searxngUrl?: string;
     /** How the chat uses the terminal: 'compact' (in it), 'standard' (a screen of its own with a side panel), 'advanced' (more in the panel), 'auto' (standard in a large terminal). */
     layout?: 'compact' | 'standard' | 'advanced' | 'auto';
     /** The wheel scrolls and clicks work in the standard and advanced layouts (default true). */
@@ -91,6 +96,8 @@ export const CONFIG_KEYS: Record<keyof UserConfig, string> = {
     sandboxWritable: 'More folders sandboxed commands may write to, with commas between them',
     languageServers: 'Language servers that check each change and find definitions: ask (once a session for each language, the default), auto (start them alone, in the sandbox) or off',
     panelWidth: 'The side panel\'s share of the terminal\'s width, in percent from 15 to 60 (or drag its edge with the mouse)',
+    webSearch: 'Where web searches go: auto (your SearXNG if set, else Brave with BRAVE_SEARCH_API_KEY, else DuckDuckGo), duckduckgo, brave or searxng',
+    searxngUrl: 'The address of your SearXNG instance, a free search engine you run (e.g. http://localhost:8888); its JSON format must be on',
     autoReview: 'After a request that changed code, the reviewer model (reviewerModel, or the main one) reads the whole change and Codico fixes the problems it finds: on or off (the default)',
     layout: 'How the chat uses the terminal: compact, standard (with a side panel), advanced (more in the panel) or auto',
     mouse: 'Wheel and clicks in the standard and advanced layouts; hold shift to select text (true/false, default true)',
@@ -108,6 +115,14 @@ function validate(key: string, value: unknown): unknown {
         case 'links':
             if (value === 'vscode' || value === 'file' || value === 'off') { return value; }
             throw new Error('links must be vscode, file or off');
+        case 'webSearch':
+            if (value === 'auto' || value === 'duckduckgo' || value === 'brave' || value === 'searxng') { return value; }
+            throw new Error('webSearch must be auto, duckduckgo, brave or searxng');
+        case 'searxngUrl': {
+            const base = searxngBase(String(value));
+            if (!base) { throw new Error('searxngUrl must be an http(s) address, such as http://localhost:8888'); }
+            return base;
+        }
         case 'panelWidth': {
             const n = typeof value === 'number' ? value : Number(String(value).replace(/%$/, ''));
             if (!Number.isInteger(n) || n < 15 || n > 60) { throw new Error('panelWidth must be a whole percent from 15 to 60'); }

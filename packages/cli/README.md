@@ -91,6 +91,7 @@ In Agent mode, press `a` on a command to always allow it in this folder, such as
 | `/diff` | see what changed, file by file |
 | `/undo` or `/rewind` | go back |
 | `/timeline` | see each request's steps in time, and go back to one |
+| `/web` | let Codico search the web and read docs (free: DuckDuckGo, or your own SearXNG) |
 | `/effort` | set how hard the model thinks |
 | `/resume` | open an earlier conversation |
 | `/` or `?` | see every command or shortcut |

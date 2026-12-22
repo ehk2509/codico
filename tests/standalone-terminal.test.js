@@ -572,6 +572,19 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       assert.match(session.scrollback().join('\n'), /Layout: standard/);
     }),
 
+    t.test('/web turns the web tools on and off, and /status says where searches go', async t => {
+      const { session } = await setUp(t);
+      await session.until(READY, 'the prompt');
+      await session.type('/status', KEYS.enter);
+      await session.shows(/web +off \(\/web turns it on\)/, 'off at the start');
+      await session.type('/web', KEYS.enter);
+      await session.shows(/Web on: Codico can search \((?:DuckDuckGo|Brave Search|SearXNG[^)]*)\) and read pages\./, 'on');
+      await session.type('/status', KEYS.enter);
+      await session.shows(/web +on · (?:DuckDuckGo|Brave Search|SearXNG)/, 'where searches go');
+      await session.type('/web off', KEYS.enter);
+      await session.shows(/Web off: Codico cannot search or read pages\./, 'off again');
+    }),
+
     t.test('/team: an agent works in a copy of its own, and its work comes in once approved', { skip: !hasGit && 'git is not installed' }, async t => {
       const { cwd, session } = await setUp(t);
       await session.until(READY, 'the prompt');

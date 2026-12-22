@@ -591,15 +591,22 @@
           "enum": [
             "duckduckgo",
             "brave",
+            "searxng",
             "off"
           ],
           "enumDescriptions": [
             "DuckDuckGo, no key needed. It sometimes declines automated searches.",
             "Brave Search API. Needs a key: run \"Codico: Set Web Search Key\".",
+            "Your own SearXNG instance (free, no key): set codico.searxngUrl, and turn on its JSON format.",
             "The agent cannot search the web."
           ],
           "default": "duckduckgo",
           "description": "Search engine of the agent's web_search tool. Each search is asked about first, like any request to the outside, and sends the query to that engine."
+        },
+        "codico.searxngUrl": {
+          "type": "string",
+          "default": "",
+          "description": "The address of your SearXNG instance, for codico.webSearch set to searxng (e.g. http://localhost:8888). Its settings.yml must allow the JSON format: search: formats: [html, json]."
         },
         "codico.checkpoints": {
           "type": "boolean",
