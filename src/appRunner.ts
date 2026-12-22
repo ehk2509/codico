@@ -55,7 +55,7 @@ export class AppRunner {
      * Starts the command and waits until the address answers.
      * @param wrap the command sandbox, when it is on
      */
-    async start(options: { command: string; url: string; cwd: string | undefined; timeoutMs: number; signal: AbortSignal; wrap?: (shell: string, command: string) => { file: string; args: string[] }; wait?: (ms: number) => Promise<void> }): Promise<{ ok: boolean; text: string; origin?: string }> {
+    async start(options: { command: string; url: string; cwd: string | undefined; timeoutMs: number; signal: AbortSignal; wrap?: (shell: string, command: string) => { file: string; args: string[] }; wait?: (ms: number) => Promise<void>; ends?: string }): Promise<{ ok: boolean; text: string; origin?: string }> {
         const url = localAppUrl(options.url);
         if (!url) { return { ok: false, text: `ERROR: "${options.url}" is not an address on this machine (http://localhost:<port>/…). Only a local app can be started and checked.` }; }
         const already = this._apps.get(url.origin);
@@ -86,7 +86,7 @@ export class AppRunner {
                 this._apps.delete(url.origin);
                 return { ok: false, text: `ERROR: the command ended (exit ${app.exited}) before anything answered at ${url.origin}.\nOutput:\n${tail(app.output)}` };
             }
-            if (await probe(url)) { return { ok: true, origin: url.origin, text: `Running: ${url.origin} answers. It stops when the task ends, or with action "stop".\nOutput so far:\n${tail(app.output, 1500)}` }; }
+            if (await probe(url)) { return { ok: true, origin: url.origin, text: `Running: ${url.origin} answers. It stops ${options.ends ?? 'when the task ends'}, or with action "stop".\nOutput so far:\n${tail(app.output, 1500)}` }; }
             if (Date.now() >= until) {
                 this.stop(url.origin);
                 return { ok: false, text: `ERROR: nothing answered at ${url.href} within ${Math.round(options.timeoutMs / 1000)} s; the command was stopped. Check the address and port it prints.\nOutput:\n${tail(app.output)}` };

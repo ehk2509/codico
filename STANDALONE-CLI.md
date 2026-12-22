@@ -579,7 +579,7 @@ request's budget. `/review` still reviews the changes when you ask. The SDK take
 
 ### How to interpret verification
 
-After a successful code change through `write_file` or `edit_file`, the agent tracks recognized checks in that turn. A new edit invalidates older passes. If commands are allowed and the model tries to finish early, Codico can ask it to verify the change or repair a failure, once per status within the step limit. A declined check suppresses further reminders. Command permissions still apply.
+After a successful code change through `write_file` or `edit_file`, the agent tracks recognized checks in that turn. A check is a test command (`npm test`, `pytest`, `node --test`, a test script by its name such as `node test.js`, `python3 tests/test_app.py` or `./test.sh`), a build, type check or lint, or a `browser_expect` on the page. A new edit invalidates older passes. If commands are allowed and the model tries to finish early, Codico can ask it to verify the change or repair a failure, once per status within the step limit. A declined check suppresses further reminders. Command permissions still apply.
 
 The SDK exposes `agent.lastVerification` and a `verification` event. In `--json` output, read the event's `report.status`, `files`, `checks` and `note`.
 
@@ -660,6 +660,13 @@ come from a language server where one is installed ([Language servers](#language
 falls back to a lexical search. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.
+
+**Checking a web app.** With commands allowed and `--allow-browser`, the agent can check its work in the page:
+
+- **`app`** starts the project's dev server in the background (`npm run dev`, `python3 -m http.server 8000`). It waits until the address answers, keeps the server running until it is stopped or Codico ends, gives its recent log (`app logs`), and stops it (`app stop`). Starting it is asked like any command, and nobody approves it in Auto mode, it runs in the sandbox. The browser may open the address of an app Codico started, without `--browser-local`; `/status` lists the apps that run.
+- **Errors on the page.** Each browser step reports the console errors and uncaught exceptions the page showed since the step before.
+- **Dialogs.** A step that opens `prompt()`, `confirm()` or `alert()` can answer it: `dialog` is the text for a prompt, `true` to accept a confirm, or `false` to dismiss it. Without an answer, a prompt or confirm is dismissed, and the agent is told what it asked.
+- **`browser_expect`** checks the page itself: an element shows a text (or its field holds it), is visible, hidden, there or absent, or the page shows a text. It waits up to 5 s for the page to update after a step. A passing check counts as verifying the change, like a passing test.
 
 **Desktop control.** `codico --allow-desktop` lets the agent use the windows of other applications, through the
 system's accessibility interface, which is how screen readers see them:

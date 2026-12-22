@@ -1,6 +1,9 @@
 export { main, parseCliArgs, HELP } from './cli';
 export { StandaloneAgent, createCodicoAgent, CLI_SYSTEM_PROMPT } from './agent';
 export { NodeWorkspace } from './nodeWorkspace';
+export { TurnChecks } from './turnChecks';
+export { classifyCheck } from '../patchPassport';
+export { AppRunner } from '../appRunner';
 export { SessionStore } from './sessions';
 export { ProjectContext } from './projectContext';
 export { StdioMcp, loadMcpConfig } from './mcp';

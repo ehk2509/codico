@@ -1,4 +1,5 @@
 /** Portable Node.js workspace tools used by Codico outside the VS Code extension host. */
+import { AppRunner } from '../appRunner';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -166,6 +167,10 @@ export class NodeWorkspace {
     commandTimeoutMs = COMMAND_TIMEOUT_SECONDS * 1000;
     /** How a command runs: in the sandbox or not (`attended`: a person approved it). Not set: never in one. */
     sandbox?: (attended: boolean) => Promise<ConfinedCommand>;
+    /** Apps started to be checked in the browser (the app tool): they keep running until stopped or Codico ends. */
+    apps: AppRunner = new AppRunner();
+    /** An app answers at this origin: the browser may open it. */
+    onApp?: (origin: string) => void;
     readonly cwd: string;
     readonly permissions: CliPermission;
     private readonly approve: CliApproval;
@@ -556,6 +561,20 @@ export class NodeWorkspace {
                 });
                 const output = `${clipTerminalOutput(result.output, TOOL_LIMIT)}${result.error ? '\n' + result.error : ''}`;
                 return `Exit code: ${result.exitCode}${result.timedOut ? ' (timed out)' : ''}${result.stopped ? ' (stopped)' : ''}${box?.confined ? ' (sandboxed)' : ''}\n${changed}${output}${box?.explain(result.output, result.exitCode) ?? ''}`;
+            }
+            case 'app': {
+                if (tool.action === 'logs') { return `[app logs]\n${this.apps.logs()}`; }
+                if (tool.action === 'stop') { const n = this.apps.stop(); return `[app stop] ${n ? `Stopped ${n} app${n === 1 ? '' : 's'}.` : 'No app was running.'}`; }
+                if (this.permissions !== 'all') { return 'Denied: starting an app runs a command; commands are disabled. Use --allow-commands.'; }
+                const asked = tool.command ?? '';
+                const answer = await this.review('command', `Run command: ${asked}`, { command: asked });
+                if (!answer.approved) { return refusal('Denied: user did not approve starting the app', answer); }
+                const command = answer.content?.trim() || asked;
+                const box = await this.sandbox?.(answer.asked === true);
+                if (box?.refusal) { return box.refusal; }
+                const started = await this.apps.start({ command, url: tool.url ?? '', cwd: this.cwd, timeoutMs: Math.min(tool.timeoutSeconds ?? 90, 300) * 1000, signal, wrap: box?.wrap, ends: 'when Codico ends' });
+                if (started.origin) { this.onApp?.(started.origin); }
+                return `[app start: ${command}] ${started.text}${box?.confined ? '\n(It runs in the sandbox.)' : ''}`;
             }
             default: return `Tool '${tool.type}' is not supported in the standalone CLI yet`;
         }

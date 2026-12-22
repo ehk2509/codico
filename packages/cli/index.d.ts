@@ -60,6 +60,8 @@ export interface StandaloneConfig {
   budget?: { tokens?: number; costUsd?: number };
   /** The project's language servers: the agent's lsp tool, and the errors each of its edits brings. */
   languageServers?: LanguageServers;
+  /** Dev servers started with the app tool, shared among agents (default: each agent its own). */
+  apps?: AppRunner;
   /** Other applications' windows, read and used through the accessibility interface: the desktop tool (CliDesktop). */
   desktop?: { run(tool: { type: 'desktop'; action: 'windows' | 'read' | 'click' | 'type' | 'focus' | 'toggle' | 'open'; window?: string; element?: string; text?: string; command?: string }, signal: AbortSignal): Promise<string> };
   /**
@@ -136,7 +138,18 @@ export declare class SessionStore {
 }
 export declare class ProjectContext { constructor(workspace:string); readonly preamble:string; expand(request:string):string; }
 export declare class StdioMcp { constructor(workspace:string,approve:(kind:'write'|'command',description:string)=>Promise<boolean>); readonly tools:Array<{server:string;name:string;description:string}>; connect(configs:Array<{name:string;command:string;args:string[];env:Record<string,string>}>):Promise<string[]>; close():Promise<void>; }
-export declare class CliBrowser { constructor(approve:(kind:'write'|'command',description:string)=>Promise<boolean>, executablePath?:string, allowPrivateNetwork?:boolean); close():Promise<void>; }
+export declare class CliBrowser {
+  constructor(approve:(kind:'write'|'command',description:string)=>Promise<boolean>, executablePath?:string, allowPrivateNetwork?:boolean, folder?:string);
+  /** The browser may open this local origin (an app Codico started). */
+  allowOrigin(origin:string):void;
+  close():Promise<void>;
+}
+/** Dev servers started with the app tool: running until stopped; pass one as `apps` to share it among agents. */
+export declare class AppRunner {
+  readonly origins: string[];
+  logs(origin?: string): string;
+  stop(origin?: string): number;
+}
 export declare function loadMcpConfig(workspace:string, explicit?:string):Array<{name:string;command:string;args:string[];env:Record<string,string>}>;
 export declare function parseCliArgs(args:string[]):Record<string,unknown>;
 export declare function main(args:string[]):Promise<number>;

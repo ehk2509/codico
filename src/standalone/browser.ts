@@ -6,12 +6,29 @@ import { randomUUID } from 'node:crypto';
 import { chromium, Browser, Page } from 'playwright-core';
 import { wrapUntrusted } from '../untrustedContent';
 import { assertBrowserRequestAllowed } from '../browserNetworkPolicy';
-import type { ToolCall } from '../toolParser';
+import type { DialogAnswer, ToolCall } from '../toolParser';
+import type { BrowserExpectTool } from '../verifyTools';
+import { expectOnPage } from '../pageExpect';
 import type { CliApproval } from './nodeWorkspace';
 
 export class CliBrowser {
     private browser?: Browser;
     private page?: Page;
+    /** What the page reported as wrong since it was opened (console errors, uncaught exceptions); `told`: how many the model has seen. */
+    private errors: string[] = [];
+    private told = 0;
+    /** How the step that runs now answers a dialog, and the dialogs it met. */
+    private answer: DialogAnswer | undefined;
+    private dialogs: string[] = [];
+    /** Origins of apps Codico started (the app tool): the browser may open them, although they are on this machine. */
+    private readonly local = new Set<string>();
+
+    allowOrigin(origin: string): void { this.local.add(origin); }
+
+    private async allowed(url: string): Promise<void> {
+        try { if (this.local.has(new URL(url).origin)) { return; } } catch { /* not a URL: the policy refuses it */ }
+        await assertBrowserRequestAllowed(url, this.allowPrivateNetwork);
+    }
     /** `folder`: the project, where the looks of pages are saved (.codico/visual). */
     constructor(private readonly approve: CliApproval, private readonly executablePath?: string,
         private readonly allowPrivateNetwork = false, private readonly folder = process.cwd()) {}
@@ -27,13 +44,16 @@ export class CliBrowser {
             const context=await this.browser.newContext({acceptDownloads:false});
             await context.route('**/*',async route=>{
                 try {
-                    await assertBrowserRequestAllowed(route.request().url(),this.allowPrivateNetwork);
+                    await this.allowed(route.request().url());
                     await route.continue();
                 } catch {
                     await route.abort();
                 }
             });
             this.page=await context.newPage();
+            this.page.on('console',message=>{ if (message.type()==='error') { this.noteError(`console: ${message.text()}`); } });
+            this.page.on('pageerror',error=>this.noteError(`page error: ${error.message}`));
+            this.page.on('dialog',dialog=>{ void this.onDialog(dialog); });
         }
         return this.page;
     }
@@ -44,32 +64,45 @@ export class CliBrowser {
             await this.close(); return 'Browser closed';
         }
         if (tool.type === 'browser_navigate') {
-            const target = new URL(tool.url);
+            let target: URL;
             try {
-                await assertBrowserRequestAllowed(target.href,this.allowPrivateNetwork);
+                target = new URL(tool.url);
+                await this.allowed(target.href);
             } catch {
                 return 'Denied: unsupported, credential-bearing or private-network URL';
             }
             if (!await this.approve('command','Navigate browser to '+target.href)) { return 'Denied: browser navigation not approved'; }
             const page = await this.getPage();
-            await page.goto(target.href,{waitUntil:'domcontentloaded',timeout:30_000});
-            return wrapUntrusted('browser '+page.url(),(await page.locator('body').innerText({timeout:10_000})).slice(0,10000));
+            // A new page: its errors are counted from here.
+            this.errors = [];
+            this.told = 0;
+            return this.step(tool.dialog, async () => {
+                await page.goto(target.href,{waitUntil:'domcontentloaded',timeout:30_000});
+                return wrapUntrusted('browser '+page.url(),(await page.locator('body').innerText({timeout:10_000})).slice(0,10000));
+            });
         }
+        if (tool.type === 'browser_expect') { return this.expect(tool); }
         const page=await this.getPage();
         if (tool.type === 'browser_click') {
             if (!await this.approve('command','Click browser selector '+tool.selector)) { return 'Denied: browser click not approved'; }
-            await page.locator(tool.selector).first().click({timeout:10_000});
-            return 'Clicked '+tool.selector;
+            return this.step(tool.dialog, async () => {
+                await page.locator(tool.selector).first().click({timeout:10_000});
+                return 'Clicked '+tool.selector;
+            });
         }
         if (tool.type === 'browser_type') {
             if (!await this.approve('command','Type text into browser selector '+tool.selector)) { return 'Denied: browser typing not approved'; }
-            await page.locator(tool.selector).first().fill(tool.text,{timeout:10_000});
-            if (tool.submit) { await page.locator(tool.selector).first().press('Enter'); }
-            return 'Typed into '+tool.selector;
+            return this.step(tool.dialog, async () => {
+                await page.locator(tool.selector).first().fill(tool.text,{timeout:10_000});
+                if (tool.submit) { await page.locator(tool.selector).first().press('Enter'); }
+                return 'Typed into '+tool.selector;
+            });
         }
         if (tool.type === 'browser_get_text') {
-            const text=await (tool.selector ? page.locator(tool.selector).first() : page.locator('body')).innerText({timeout:10_000});
-            return wrapUntrusted('browser '+page.url(),text.slice(0,12000));
+            return this.step(undefined, async () => {
+                const text=await (tool.selector ? page.locator(tool.selector).first() : page.locator('body')).innerText({timeout:10_000});
+                return wrapUntrusted('browser '+page.url(),text.slice(0,12000));
+            });
         }
         if (tool.type === 'browser_screenshot') {
             const dir=path.join(os.tmpdir(),'codico-browser');
@@ -125,6 +158,65 @@ export class CliBrowser {
             share < 0.001 ? 'So small a difference is likely the rendering of text or images, not a change.' : '',
             `Differences are marked in red in ${marked}; the page as it is now: ${now}. If the change is intended, save it as the baseline: browser_screenshot with baseline "${name}" and update true.`,
         ].filter(Boolean).join('\n');
+    }
+
+    /**
+     * One step on the page, with the answer for the dialogs it opens; what it gives is followed by those
+     * dialogs and by the errors the page reported since the last step.
+     */
+    private async step(answer: DialogAnswer | undefined, run: () => Promise<string>): Promise<string> {
+        this.answer = answer;
+        this.dialogs = [];
+        let result: string;
+        try { result = await run(); }
+        finally {
+            // A dialog may answer just after the action returns.
+            await new Promise(resolve => setTimeout(resolve, 50));
+            this.answer = undefined;
+        }
+        return result + this.news();
+    }
+
+    /** The dialogs of the step, and the page's errors the model has not been told of. */
+    private news(): string {
+        const parts: string[] = [];
+        if (this.dialogs.length) { parts.push(`\nDialogs: ${this.dialogs.join(' ')}`); }
+        const fresh = this.errors.slice(this.told);
+        this.told = this.errors.length;
+        if (fresh.length) { parts.push(`\nErrors on the page (${fresh.length} new): ${fresh.slice(0, 5).join(' | ')}${fresh.length > 5 ? ` | … ${fresh.length - 5} more` : ''}`); }
+        return parts.join('');
+    }
+
+    private noteError(text: string): void {
+        if (this.errors.length < 200) { this.errors.push(text.replace(/\s+/g, ' ').slice(0, 300)); }
+    }
+
+    /** A dialog: answered as the step says; a question no one answered is dismissed, and the model told how to answer it. */
+    private async onDialog(dialog: import('playwright-core').Dialog): Promise<void> {
+        const kind = dialog.type();
+        const message = dialog.message().replace(/\s+/g, ' ').slice(0, 200);
+        const answer = this.answer;
+        try {
+            if (answer === false || (answer === undefined && kind !== 'alert')) {
+                await dialog.dismiss();
+                this.dialogs.push(`A ${kind} asked "${message}" and was dismissed${answer === undefined ? ' (give the step a dialog answer to accept it: text for a prompt, true for a confirm)' : ''}.`);
+            } else {
+                const text = typeof answer === 'string' ? answer : dialog.defaultValue();
+                await dialog.accept(kind === 'prompt' ? text : undefined);
+                this.dialogs.push(kind === 'alert' ? `An alert said "${message}" and was closed.` : kind === 'prompt' ? `A prompt asked "${message}" and was answered "${text}".` : `A ${kind} asked "${message}" and was accepted.`);
+            }
+        } catch { /* the page went away */ }
+    }
+
+    /** browser_expect: Codico checks the page itself, waiting for it to update. */
+    private async expect(tool: BrowserExpectTool): Promise<string> {
+        const description = tool.selector ? `${tool.selector}${tool.text !== undefined ? ` shows "${tool.text}"` : ` is ${tool.state ?? 'visible'}`}` : `the page shows "${tool.text ?? ''}"`;
+        if (!this.page || this.page.isClosed()) { return `[browser_expect: ${description}] FAILED: no page is open; open it with browser_navigate first.`; }
+        const result = await expectOnPage(this.page, { selector: tool.selector, text: tool.text, state: tool.state, timeoutMs: tool.timeoutMs })
+            .catch(error => ({ passed: false, detail: error instanceof Error ? error.message.split('\n')[0] : String(error) }));
+        const errors = [...new Set(this.errors)];
+        this.told = this.errors.length;
+        return `[browser_expect: ${description}] ${result.passed ? 'PASSED' : 'FAILED'}: ${result.detail}.` + (errors.length ? `\nErrors on this page so far (${errors.length}): ${errors.slice(0, 5).join(' | ')}` : '');
     }
 
     async close(): Promise<void> {

@@ -6,7 +6,12 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
+- Standalone CLI, **checking a web app**: the `app` tool starts the project's dev server in the background, waits until it answers, keeps it running, and gives its log or stops it; `python3 -m http.server` no longer blocks a request. Browser steps report the console errors and uncaught exceptions of the page and answer its dialogs (`dialog`: the text for a `prompt()`, `true` for a `confirm()`). `browser_expect` checks the page and counts as verifying the change.
 - Standalone CLI, **desktop control** (`--allow-desktop`): the agent reads the windows of other applications and uses their controls through the system's accessibility interface (AT-SPI on Linux, also under Wayland; System Events on macOS; UI Automation on Windows). It works by what the controls are and what they are called, not by pixels, so it also works with models that read only text. It lists windows, reads one (each element with a path, its role, name, value, states and actions), clicks, types into a field, focuses and toggles, and starts the program under test with accessibility on, ending it when Codico ends. Each step is asked first; starting a program is always asked. `codico doctor` says whether it works here.
+
+### Fixed
+
+- Standalone CLI: a test script known by its name at the top of the project (`node test.js`, `python3 test.py`, `./test.sh`, `node run-tests.js`) counts as a check, so a passing run no longer leaves "No successful project check was observed".
 
 ## 0.16.0 - 2026-12-22
 
