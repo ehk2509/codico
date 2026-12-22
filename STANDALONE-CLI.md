@@ -208,7 +208,9 @@ the panel. A click opens them too. The terminal then selects text with Shift hel
 to the terminal, so it stays in its history.
 
 The panel needs 100 columns. In a narrower terminal, and in the Compact layout, Ctrl+B shows the same in full screen
-(also `/overview`).
+(also `/overview`). To make the panel wider or narrower, drag its edge (the line between it and the conversation) with
+the mouse, or set its share of the width: `codico config set panelWidth 35` (15 to 60 percent). The conversation keeps
+at least 60 columns, and the width is kept for the next sessions.
 
 **Colours.** `/theme` tries them on as you move through the list: Codico, Light, High contrast, Colour-blind friendly (added
 is blue and removed is orange), Amber, Violet and Plain (bold and dim only). Without a choice, Codico asks the terminal

@@ -471,14 +471,14 @@ test('clicks and the wheel are read as such, never typed', () => {
   mouse('0;110;7m');
   mouse('2;1;1M');
   input.emit('keypress', 'a', { name: 'a', sequence: 'a' });
-  assert.deepEqual(events, [{ kind: 'up', x: 20, y: 5 }, { kind: 'down', x: 20, y: 5 }, { kind: 'press', x: 110, y: 7 }]);
+  assert.deepEqual(events, [{ kind: 'up', x: 20, y: 5 }, { kind: 'down', x: 20, y: 5 }, { kind: 'press', x: 110, y: 7 }, { kind: 'release', x: 110, y: 7 }]);
   assert.deepEqual([typed, router.wasKey], [['a'], true]);
   // A view that is open gets them, not the chat behind it.
   router.blocked = () => true;
   const seen = [];
   router.source.on('mouse', event => seen.push(event.kind));
   mouse('64;1;1M');
-  assert.deepEqual([seen, events.length], [['up'], 3]);
+  assert.deepEqual([seen, events.length], [['up'], 4]);
 });
 
 test('text for the clipboard goes through the system\'s tool, else through the terminal', async () => {

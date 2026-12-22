@@ -52,7 +52,7 @@ import { THEMES, Theme, backgroundFrom, backgroundFromEnv, currentTheme, setAcce
 import { keyColumns, welcome, welcomeName } from './tui/welcome';
 import { PanelAgent, PanelFacts, Sidebar, agentLine, duration, overview, panelSections } from './tui/sidebar';
 import { AGENT_ROLES, Agent, AgentRole, TEAM_DEFINITION, Team, agentSeconds, isBusy, leadPrompt, whose } from './agents';
-import { MIN_COLUMNS_FOR_PANEL, panelWidth } from './tui/fullScreen';
+import { MIN_COLUMNS_FOR_PANEL, panelWidth, setPanelShare, shareAt } from './tui/fullScreen';
 import { readSecret } from './tui/secret';
 import { Question, lastQuestion, questionsAsText } from '../clarify';
 import { addRule, allowedBy as ruleFor, isValidRule, isWildcardRule, suggestRules } from '../commandApprovals';
@@ -678,6 +678,7 @@ export async function main(argv:string[]):Promise<number> {
     /** The theme chosen, or the light or dark one that suits the terminal's background. */
     const applyTheme=(id:string|undefined):void=>{setTheme(themeById(id)??themeById(background==='light'?'light':'codico')!);setAccent(config.accent);};
     applyTheme(config.theme);
+    setPanelShare(config.panelWidth);
 
     if((SUBCOMMANDS as readonly string[]).includes(opts.mode)){
         const ctx:CommandContext={cwd:opts.cwd,json:opts.json,p,out:stdout,err:stderr,ollamaUrl:opts.ollamaUrl,interactive:!!stdin.isTTY&&!!stdout.isTTY};
@@ -2492,7 +2493,7 @@ export async function main(argv:string[]):Promise<number> {
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
-            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',panelWidth:config.panelWidth===undefined?'about 28%':`${config.panelWidth}%`,
             tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
@@ -2519,6 +2520,7 @@ export async function main(argv:string[]):Promise<number> {
             else if(name==='verbose'){opts.verbose=!!config.verbose;renderer.verbose=opts.verbose;}
             else if(name==='links'){setLinks();}
             else if(name==='mouse'&&footer.isWide){footer.setWide(false);footer.setWide(true);}
+            else if(name==='panelWidth'){setPanelShare(config.panelWidth);footer.relayout();}
             else if(name==='accent'){setAccent(config.accent);}
             agent=makeAgent(agent!.history);
         };
@@ -2776,8 +2778,22 @@ export async function main(argv:string[]):Promise<number> {
             return false;
         });
         if(keys){
+            /** The panel's edge was pressed: where the button is let go is its new place. */
+            let dragging=false;
             keys.mouse=({kind,x,y})=>{
+                if(kind==='release'){
+                    if(!dragging){return;}
+                    dragging=false;
+                    // The terminal's own width: in the wide layout, stdout is told its column's.
+                    const share=shareAt(x,footer.screen.columns||80);
+                    setPanelShare(share);
+                    try{Object.assign(config,setUserConfig('panelWidth',String(share)));}catch{/* this session still has it */}
+                    footer.relayout();
+                    showFlash(`panel: ${share}% of the width · codico config set panelWidth`);
+                    return;
+                }
                 if(kind!=='press'){footer.scroll(kind);return;}
+                if(footer.panelEdge(x)){dragging=true;return;}
                 const row=footer.panelRow(x,y);
                 if(row!==undefined){sidebar.click(row);}
             };

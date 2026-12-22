@@ -512,6 +512,13 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.send(`\x1b[<0;110;${row}M\x1b[<0;110;${row}m`);
       await session.shows(/^● Changes in this conversation/, 'the same by a click');
       await session.send(KEYS.esc);
+      // The panel's edge, dragged to the left: a wider panel, kept for the next sessions.
+      const edgeBefore = edge[0];
+      await session.send(`\x1b[<0;${edgeBefore + 1};5M\x1b[<0;${edgeBefore - 19};5m`);
+      await session.shows(/panel: \d+% of the width/, 'the new width');
+      const edgeAfter = session.screen().map(text => text.indexOf('│ ', 40)).filter(at => at >= 0)[0];
+      assert.ok(edgeAfter < edgeBefore - 10, `the edge moved from ${edgeBefore} to ${edgeAfter}`);
+      assert.match(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8'), /"panelWidth": ?\d+/);
       // A narrower terminal has no room for the panel, and shows the same in full screen.
       await session.resize({ columns: 90, rows: 24 });
       await session.shows(/Made it\.[\s\S]*─{89}\nagent ❯/, 'one column');

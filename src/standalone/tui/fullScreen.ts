@@ -19,9 +19,20 @@ export interface FrameParts {
 /** The left column and the side panel need this much room together. */
 export const MIN_COLUMNS_FOR_PANEL = 100;
 
-/** Columns of the side panel in a terminal of this width; 0: no room for one. */
+/** The side panel's share of the terminal's width, in percent, when the person set one (panelWidth). */
+let panelShare: number | undefined;
+export function setPanelShare(percent: number | undefined): void { panelShare = percent; }
+
+/** Columns of the side panel in a terminal of this width; 0: no room for one. The left column keeps 60. */
 export function panelWidth(columns: number): number {
-    return columns < MIN_COLUMNS_FOR_PANEL ? 0 : Math.max(30, Math.min(52, Math.round(columns * 0.28)));
+    if (columns < MIN_COLUMNS_FOR_PANEL) { return 0; }
+    if (panelShare !== undefined) { return Math.max(24, Math.min(columns - 63, Math.round(columns * panelShare / 100))); }
+    return Math.max(30, Math.min(52, Math.round(columns * 0.28)));
+}
+
+/** The share a panel edge dropped at column `x` (1-based) gives, in whole percent from 15 to 60. */
+export function shareAt(x: number, columns: number): number {
+    return Math.max(15, Math.min(60, Math.round(((columns - x - 1) / columns) * 100)));
 }
 
 // Clicks and the wheel are reported (1000) as numbers (1006), not typed as arrow keys (1007).
