@@ -170,8 +170,10 @@ test('replay: the patch an earlier run recorded for a task is found in its resul
   try {
     const repo = path.join(dir, 'repo');
     fs.mkdirSync(repo);
-    const git = (...args) => cp.execFileSync('git', ['-c', 'core.autocrlf=false', ...args], { cwd: repo, encoding: 'utf8' });
+    const git = (...args) => cp.execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
     git('init', '-q');
+    // In the repository's own settings, so the replay's git apply keeps line endings too (Windows runners convert them)
+    git('config', 'core.autocrlf', 'false');
     fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
     git('add', '.');
     git('-c', 'user.name=Eval', '-c', 'user.email=eval@example.invalid', 'commit', '-qm', 'base');
