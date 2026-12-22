@@ -141,6 +141,11 @@ test('two results compared task by task, with a sign test', () => {
   assert.match(md, /2 tasks run by both \(tasks only one side ran are left out\)/);
   assert.match(md, /A better on \*\*1\*\*, B better on \*\*0\*\*, equal on \*\*1\*\*/);
   assert.match(md, /\| t1 \| 1\/1 \| 0\/1 \| A \|/);
+  // A result split into one folder per workflow run, as its downloaded artifacts are: the same comparison
+  write(path.join(root, 'split'), []);
+  write(path.join(root, 'split', '51035190575'), [run('t1', true, {}, { agent: 'codico', model: 'm1' }), run('t2', true, {})]);
+  write(path.join(root, 'split', '51035200979'), [run('t3', false, {})]);
+  assert.equal(compare(path.join(root, 'split'), path.join(root, 'b')), md.replace('— a', '— split'));
   fs.rmSync(root, { recursive: true, force: true });
 });
 

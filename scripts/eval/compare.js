@@ -4,18 +4,20 @@
  *
  *   node scripts/eval/compare.js eval/results/<run A> eval/results/<run B>
  *
+ * A result may be split into several folders (the artifacts of several Coding Holdout workflow
+ * runs, downloaded into one folder): every run record under each folder counts.
+ *
  * Writes the comparison as Markdown to stdout. A task counts for A when A's success rate on
  * it is higher than B's; the sign test says how likely a split this uneven is by chance.
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const { summarizeQuality, TARGETS } = require('./quality');
+const { findRecords } = require('./summarize');
 
+/** Every run record under a folder, in its subfolders too. */
 function loadRecords(dir) {
-  return fs.readdirSync(dir)
-    .filter(name => name.endsWith('.json') && name !== 'summary.json' && !name.endsWith('-agent.json'))
-    .map(name => JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')))
-    .filter(record => record && record.taskId);
+  return findRecords(dir);
 }
 
 function label(dir, records) {
