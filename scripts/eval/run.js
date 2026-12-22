@@ -122,6 +122,13 @@ async function main() {
   const model = arg('--model', agentName === 'codico' || agentName === 'codico-cli' ? 'deepseek/deepseek-v4-flash' : agentName === 'oracle' ? 'reference-fix' : agentName === 'noop' ? 'no-change' : agentName === 'replay' ? 'recorded-patch' : '');
   const replayFrom = arg('--replay-from', '');
   if (agentName === 'replay' && (!replayFrom || !fs.existsSync(replayFrom))) { throw new Error('--agent replay needs --replay-from <results folder of an earlier run>.'); }
+  // Settings of the CLI's own for codico-cli, as JSON: { "autoReview": "on" } turns its review of each change on
+  const cliConfigText = arg('--cli-config', '');
+  let cliConfig = null;
+  if (cliConfigText) {
+    try { cliConfig = JSON.parse(cliConfigText); } catch { throw new Error(`--cli-config must be JSON, such as {"autoReview":"on"}: ${cliConfigText}`); }
+    if (!cliConfig || typeof cliConfig !== 'object' || Array.isArray(cliConfig)) { throw new Error('--cli-config must be a JSON object of CLI settings'); }
+  }
   const regressionCheck = !has('--no-regression-check');
   const filterRaw = arg('--filter', '.*');
   const repetitions = Math.max(1, Number(arg('--repetitions', '1')));
@@ -287,7 +294,8 @@ async function main() {
           ({ finalReply, passport, costUsd } = result);
           if (!result.ok) { record.agentError = tail(result.stderr, 4000) || 'Claude Code reported an error'; }
         } else if (agentName === 'codico-cli') {
-          const result = runCodicoCli(workspace, task.prompt, { root, model, effort: arg('--effort', ''), timeoutMs: timeoutMinutes > 0 ? timeoutMinutes * 60_000 : 0, PassportRecorder });
+          const result = runCodicoCli(workspace, task.prompt, { root, model, effort: arg('--effort', ''), cliConfig, timeoutMs: timeoutMinutes > 0 ? timeoutMinutes * 60_000 : 0, PassportRecorder });
+          if (cliConfig) { record.cliConfig = cliConfig; }
           record.agentOk = result.ok;
           record.agentTimedOut = result.timedOut;
           record.metrics = result.metrics;

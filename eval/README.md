@@ -417,6 +417,8 @@ npm run eval:coding -- --agent claude-code --model claude-sonnet-5-5 --repetitio
 # commands without asking (--auto), with at most 100 steps (the CLI's cap; the extension's runs have none) and 5-minute
 # commands, as in the extension.
 npm run eval:coding -- --agent codico-cli --model anthropic/claude-haiku-5.5
+# The same with settings of the CLI's own (its config file), here its review of each change
+npm run eval:coding -- --agent codico-cli --model anthropic/claude-haiku-5.5 --cli-config '{"autoReview":"on"}'
 
 # Task by task: which side is better on each task, a sign test, and the scorecards side by side
 node scripts/eval/compare.js eval/results/<codico run> eval/results/<claude-code run>
