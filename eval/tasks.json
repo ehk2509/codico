@@ -1,7 +1,7 @@
 {
-  "suiteVersion": "codico-coding-holdout-v7",
+  "suiteVersion": "codico-coding-holdout-v8",
   "frozen": true,
-  "description": "Oracle-validated historical Codico tasks: each verifier fails at the base without the fix and passes with the historical fix applied (scripts/eval/mine.js, --agent oracle / noop). 9 tasks carried over from v6 (the ones that can be scored) and 21 mined from fix commits. No step limit (maxIterations 0, as Codico runs by default), no evaluator wall-clock and no cumulative-token ceiling: a run ends when the agent stops. A first run with v6's 16-step limit cut 22 of 30 runs off mid-work.",
+  "description": "v7 with five tasks corrected whose hidden tests rejected solutions that met the request as written (eval/README.md, Suite v8): three checks that demanded a detail the request does not state now accept every reading it allows, one verifier no longer misses functions with type parameters, and one request now states the numbering its test checks. Oracle-validated historical Codico tasks: each verifier fails at the base without the fix and passes with the historical fix applied (scripts/eval/mine.js, --agent oracle / noop). No step limit (maxIterations 0, as Codico runs by default), no evaluator wall-clock and no cumulative-token ceiling: a run ends when the agent stops.",
   "maxTotalTokens": 0,
   "maxTaskMinutes": 0,
   "tasks": [
@@ -25,7 +25,7 @@
       "testNamePattern": "resume overlap calculation is applied at the recovery seam",
       "maxIterations": 0,
       "verifierCommit": "463c761813544f8f6b6755441430937823070edb",
-      "verifierPath": "eval/verifiers/streamResumeOverlapIntegrated.v7.verifier.js"
+      "verifierPath": "eval/verifiers/streamResumeOverlapIntegrated.v8.verifier.js"
     },
     {
       "id": "agent-unfulfilled-action",
@@ -96,7 +96,8 @@
       "verifierFile": "toolParser.test.js",
       "testNamePattern": "scanner waits for a complete closing line while streaming",
       "maxIterations": 0,
-      "verifierCommit": "463c761813544f8f6b6755441430937823070edb"
+      "verifierCommit": "463c761813544f8f6b6755441430937823070edb",
+      "verifierPath": "eval/verifiers/toolsStreamClosingLine.v8.verifier.js"
     },
     {
       "id": "passport-replay",
@@ -206,7 +207,8 @@
       "verifierFile": "nativeTools.test.js",
       "testNamePattern": "^(?:native clarify calls become the <clarify> block the chat panel renders|unknown tools and invalid arguments produce a corrective tool result)$",
       "maxIterations": 0,
-      "verifierCommit": "8fd3d6545bca7237b799d18ab9a48199c9664876"
+      "verifierCommit": "8fd3d6545bca7237b799d18ab9a48199c9664876",
+      "verifierPath": "eval/verifiers/nativeClarifyInvalidCalls.v8.verifier.js"
     },
     {
       "id": "direct-key-fallback",
@@ -301,7 +303,7 @@
       "category": "context",
       "baseCommit": "b4078e97eb32ce5e289416eaba1d415bf507336e",
       "fixCommit": "bd1491ae7fdb0b85d2b5a687431e49f0012a931b",
-      "prompt": "Edit results echo whole insertions back to the model, which wastes context. In src/fileReadWindow.ts, add `editResultSnippet(lines, start, count)`. `lines` is the file's lines after the edit; the edit occupies `count` lines from the 0-based index `start`. It returns `{ from, to, text }`: `from` and `to` are the 1-based numbers of the first and last lines shown (context included), not of the edit. The text shows numbered lines (`<n>\\t<line>`) with ten lines of context before and after, clamped at the file's edges.\n- For an edit of 10 lines or more, show only its first three and last three lines, with `\u2026 (N more lines you wrote, lines A\u2013B, as in your edit)` between them.\n- A line over 240 characters is cut to 240, followed by `\u2026 (+N chars)`.\n\nAlso, buildLocalInvariantAudit(source, changed, path?) should return '' for prose and data files (.md, .txt, .json, .yml, .css, .html and similar), and keep auditing code files, or when no path is given.",
+      "prompt": "Edit results echo whole insertions back to the model, which wastes context. In src/fileReadWindow.ts, add `editResultSnippet(lines, start, count)`. `lines` is the file's lines after the edit; the edit occupies `count` lines from the 0-based index `start`. It returns `{ from, to, text }`: `from` and `to` are the 1-based numbers of the first and last lines shown (context included), not of the edit. The text shows numbered lines (`<n>\\t<line>`) with ten lines of context before and after, clamped at the file's edges.\n- For an edit of 10 lines or more, show only its first three and last three lines, with `\u2026 (N more lines you wrote, lines A\u2013B, as in your edit)` between them, where A\u2013B are the file's line numbers of the lines left out.\n- A line over 240 characters is cut to 240, followed by `\u2026 (+N chars)`.\n\nAlso, buildLocalInvariantAudit(source, changed, path?) should return '' for prose and data files (.md, .txt, .json, .yml, .css, .html and similar), and keep auditing code files, or when no path is given.",
       "verifierFile": "historyDiet.test.js",
       "testNamePattern": "^(?:an edit result numbers its lines and does not echo a long insertion back in full|a very long line in an edit result is cut, with its length|the lifecycle audit is for code: prose and data files get none)$",
       "maxIterations": 0,
@@ -316,7 +318,8 @@
       "verifierFile": "markdown.test.js",
       "testNamePattern": "^(?:long code blocks start collapsed with a toggle; short ones do not)$",
       "maxIterations": 0,
-      "verifierCommit": "9b955153dc8d83142dcfffc733cbcf9461781faf"
+      "verifierCommit": "9b955153dc8d83142dcfffc733cbcf9461781faf",
+      "verifierPath": "eval/verifiers/markdownCollapsibleCode.v8.verifier.js"
     },
     {
       "id": "markdown-file-links",

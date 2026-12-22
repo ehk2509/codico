@@ -5,7 +5,7 @@ const path = require('node:path');
 const { missingVerifierOutModules } = require('./verifierPreflight');
 const { evaluateHoldoutResult } = require('./resultPolicy');
 const { parseTap, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
-const { runClaudeCode, referenceFiles, expectedTestChanges, applyOracle } = require('./agents');
+const { runClaudeCode, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
 
 const root = path.resolve(__dirname, '../..');
 
@@ -107,8 +107,9 @@ async function modelPricing(model) {
   }
 }
 
-// oracle and noop check the tasks themselves: every task must pass with the historical fix, and fail without any change
-const AGENTS = ['codico', 'claude-code', 'oracle', 'noop'];
+// oracle and noop check the tasks themselves: every task must pass with the historical fix, and fail without any change;
+// replay scores the solutions an earlier run recorded (--replay-from <its results folder>) again
+const AGENTS = ['codico', 'claude-code', 'oracle', 'noop', 'replay'];
 
 async function main() {
   const agentName = arg('--agent', 'codico');
@@ -118,7 +119,9 @@ async function main() {
     throw new Error('OPENROUTER_API_KEY is required. The benchmark never writes this key to results.');
   }
 
-  const model = arg('--model', agentName === 'codico' ? 'deepseek/deepseek-v4-flash' : agentName === 'oracle' ? 'reference-fix' : agentName === 'noop' ? 'no-change' : '');
+  const model = arg('--model', agentName === 'codico' ? 'deepseek/deepseek-v4-flash' : agentName === 'oracle' ? 'reference-fix' : agentName === 'noop' ? 'no-change' : agentName === 'replay' ? 'recorded-patch' : '');
+  const replayFrom = arg('--replay-from', '');
+  if (agentName === 'replay' && (!replayFrom || !fs.existsSync(replayFrom))) { throw new Error('--agent replay needs --replay-from <results folder of an earlier run>.'); }
   const regressionCheck = !has('--no-regression-check');
   const filterRaw = arg('--filter', '.*');
   const repetitions = Math.max(1, Number(arg('--repetitions', '1')));
@@ -283,6 +286,13 @@ async function main() {
           record.metrics = result.metrics;
           ({ finalReply, passport, costUsd } = result);
           if (!result.ok) { record.agentError = tail(result.stderr, 4000) || 'Claude Code reported an error'; }
+        } else if (agentName === 'replay') {
+          const result = applyRecordedPatch(workspace, recordedPatch(replayFrom, runId));
+          record.agentOk = result.ok;
+          record.metrics = { steps: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+          finalReply = result.finalReply;
+          costUsd = 0;
+          if (!result.ok) { record.agentError = result.finalReply; }
         } else if (agentName === 'noop') {
           record.agentOk = true;
           record.metrics = { steps: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };

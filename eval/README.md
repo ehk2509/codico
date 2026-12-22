@@ -2,9 +2,53 @@
 
 Codico's coding-quality evidence is measured with a frozen historical-regression suite rather than toy generation prompts.
 
-## Frozen suite v7
+## Suite v8
 
-`eval/tasks.json` contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:
+`eval/tasks.json` is v7 with five tasks corrected; v7 stays archived as `eval/tasks-v7.json`. In each of the five, the hidden test rejected a solution that met the request as written:
+
+| Task | The request says | v7's test required | v8 |
+|---|---|---|---|
+| native-clarify-invalid-calls | a rejected call shows the arguments it received "as JSON" | compact JSON only (`{"path":"a.ts"}`) | any JSON spacing |
+| tools-stream-closing-line | `start` and `end` give the fence's span, and `body` is the text between the fence lines | the span without the newline that ends the closing line, and the body without the newline before it | with or without each newline |
+| markdown-collapsible-code | the label is "followed by" a `<button class="code-toggle"` | the button directly after the label's `</span>` | anywhere after the label in the header, before the code |
+| stream-resume-overlap | a general overlap calculation, applied where a stream resumes | functions found by a pattern that missed type parameters (`function* name<C …>(`) | the code read with the TypeScript parser |
+| edit-result-snippet | "lines A–B, as in your edit", just after numbers said to be "not of the edit" | the file's line numbers | the request now says A–B are the file's line numbers |
+
+The first four are corrected copies of their tests in `eval/verifiers/*.v8.verifier.js`, each saying what it changes. The fifth task's test is unchanged: its request allowed two different behaviours, so it now says which one its test checks.
+
+Each correction was checked with the runner itself (`--no-regression-check`):
+
+- `--agent noop` fails all five, and `--agent oracle` passes all five.
+- `--agent replay` of the solutions Claude Haiku 5.5 wrote on 2026-12-22 (below): the four whose tests were loosened now pass. edit-result-snippet still fails, as it should: that solution used the other numbering.
+- A wrong variant of each of those four solutions still fails, on the check that was loosened: the arguments listed by name instead of shown as JSON; a span that stops before the closing line; the toggle before the label; the overlap calculation no longer called where the stream resumes.
+- The body check of tools-stream-closing-line was corrected after a first run on v8 as first drafted (29/30), whose one failure was that task again: its solution kept the newline before the closing line in each body. Replayed, that solution now passes, the earlier one still does, and a body that starts at the opening line fails.
+
+`tests/evalManifest.test.js` checks that v8 differs from v7 in these five tasks only.
+
+### Claude Haiku 5.5 on v8 (2026-12-22): 29/30, then 28/30
+
+Two runs, each of 15 workflow runs of 2 tasks, with the same Codico as the v7 run below (main at 2859837; the branch changed only the eval).
+
+| Measure | v8 as first drafted | Final v8 |
+|---|---|---|
+| Task success (pass@1) | **29/30** | **28/30** |
+| Regression-free (verified successes) | 29/29 | 28/28 |
+| Test passed after the last change | 30/30 | 30/30 |
+| Recovery after a failing check | 22/22 | 18/19 |
+| Edit precision (verified successes) | 29/29 | 28/28 |
+| False completion | 0 of 18 claims | 1 of 16 claims |
+| Cost | $1.02 | $1.01 |
+
+The first run's one failure led to the last correction (the body of tools-stream-closing-line), so all 30 of its solutions pass the final v8; that is a score after the fact, not a run. The fresh run on the final v8 failed two tasks that passed in both earlier runs, and in each the request states what its test checks:
+
+- projection-current-reads: an older read whose lines a later read left out, as already in the conversation, was still trimmed. The agent's criterion named that rule and its own test of it passed; the hidden test's case does not. It claimed the work done: the run's one false completion.
+- tools-write-nested-fences: the four-backtick workaround again. Content with its own code blocks parses only inside a four-backtick call, not in the ordinary three-backtick call the test writes. The agent said the request was not fully covered.
+
+These are the model's misses, and they vary from run to run. In both, the independent reviewer disputed the work twice before the turn ended. It also disputes most runs that pass (17 and 21 of 30 runs had a dispute, 10 and 6 had two), so escalating to a stronger model on a dispute (`codico.escalationModel`) would hand a third or more of the tasks to it.
+
+## Suite v7: the 30 tasks
+
+The suite contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:
 
 - **Its hidden verifier fails with no change.** `--agent noop` fails all 30.
 - **It passes with the historical fix applied.** `--agent oracle` passes all 30.
@@ -28,7 +72,7 @@ v7 has **no step limit** (`maxIterations: 0`, as Codico runs by default), so a r
 
 While a required change or post-edit verification is pending the iteration budget does not stop the agent; a turn ends once the model stops calling tools after 3 consecutive reminders. Writes to documentation and plain-text files do not require verification. Hidden verifiers still determine correctness. Periodic checkpoints preserve evidence if the host or CI process is interrupted externally.
 
-Burned v1-v6 suites remain archived as `eval/tasks-v1.json` through `eval/tasks-v6.json`. v5 retains its original 15-minute / 400k-token policy for reproducibility.
+Burned v1-v7 suites remain archived as `eval/tasks-v1.json` through `eval/tasks-v7.json`. v5 retains its original 15-minute / 400k-token policy for reproducibility.
 
 Finding more candidates (for a future version):
 
@@ -264,6 +308,79 @@ v6's verifier for stream-resume-overlap followed only *exported* functions writt
 - both Haiku solutions pass;
 - both Haiku solutions **fail** once their `agentProvider.ts` wiring is removed.
 
+### Codico against Claude Code on v8 (2026-12-22): 28/30 against 26/30, same model
+
+Claude Code 2.1.353 ran the 30 tasks with Claude Haiku 5.5 (`--agent claude-code --model claude-haiku-5-5`), one after another on a workstation, at its default effort, signed in with a Claude subscription, and without the user's own settings, hooks and MCP servers (`--setting-sources project,local --strict-mcp-config --no-session-persistence`). It is set against Codico's run on the final v8 above, with `node scripts/eval/compare.js`.
+
+| Measure | Codico | Claude Code |
+|---|---|---|
+| Task success (pass@1) | **28/30** | **26/30** |
+| Regression-free (verified successes) | 28/28 | 26/26 |
+| Edit precision (verified successes) | 28/28 | 26/26 |
+| False completion | 1 of 16 claims | 3 of 26 claims |
+| Steps per task (median) | 23 | 13 |
+| Tool calls per task (median) | 35.5 | 12 |
+| Minutes per task (median) | 2.5 | 0.8 |
+| Tokens per verified success | 955,383 | 495,959 |
+| Cost per verified success | $0.036 (charged by OpenRouter) | $0.019 (Claude Code's own figure at API prices) |
+
+- Codico solved two tasks Claude Code missed, and solved each in all three of its runs that day: agent-unfulfilled-action (Claude Code's detector misses the test's announcement that names a file in backticks, though it catches the three the request quotes) and tools-edit-nested-fences (the four-backtick workaround). Claude Code solved none that Codico missed. With one run each, a split of 2 to 0 is not significant (sign test p = 0.5).
+- Both missed projection-current-reads and tools-write-nested-fences, in the same ways. Claude Code presented three of its four failures as done; Codico one of its two.
+- Claude Code took about half the steps, tokens and cost of Codico, and a third of its time per task, which ran on a different machine. Codico's extra steps are mostly its own checks: acceptance criteria, the request check and the independent review.
+- Test verification and recovery are left out of this table: the recorder finds a change only through Claude Code's file tools, and Claude Code also edited files with Bash scripts. Six of its runs left no record although they changed files, so its figures (15/30 and 4/5) understate what it ran.
+- These are Codico's own tasks, and Codico's checks were tuned on this suite in October: home ground for Codico.
+
+### A more lenient reviewer, tried and not kept (2026-12-22)
+
+On v8 the independent reviewer disputed the work in 38 of 60 runs (54 disputes), though nearly all of those runs passed, and each dispute sends the finished reply back: a step, its reasoning and a new reply. So the reviewer was told to say no only when the evidence contradicts a criterion or nothing in it checks the criterion, and to stop disputing what the request does not name, such as internal wiring; the rules for named cases, contradicting assertions, other mechanisms, named entry points and the request's example stayed (branch perf/reviewer-precision, f805860). Measured with 60 runs (the 30 tasks twice) against the 60 on v8, Claude Haiku 5.5 at medium effort:
+
+| | Before | After |
+|---|---|---|
+| Solved | 57/60 | **53/60** |
+| False completion | 1 of 34 claims | **5 of 42 claims** |
+| Regression-free | 57/57 | 52/53 |
+| Disputes per run (mean) | 0.90 | 0.42 |
+| Steps per run (mean) | 24.7 | 22.1 |
+| Minutes per run (median) | 2.38 | 1.73 |
+| Output tokens per run (median) | 19.5k | 17.4k |
+| Tokens per solved task | 908k | 867k |
+
+Six of the seven failures had no dispute at all, and five of them presented the work as done: tools-write-nested-fences, projection-current-reads twice, docs-no-verification-gate and checkpoint-credentials. checkpoint-credentials, which no run on v8 had failed, failed twice; on v8 the strict reviewer had disputed it for leaving out the user-facing rewind path, which is what its hidden test checks. The strict reviewer's disputes fall mostly on runs that pass, but they also make the agent find real misses. The change was not kept: it saved 5% of the tokens per solved task, for four more failures and four more false completions. Fewer steps have to come from work that does not check less.
+
+### Test runs targeted while working, tried and not kept (2026-12-22)
+
+On v8 the agent ran a project's whole test suite about twice a task (1.93 runs), besides the test files it was working on. Rule 9 of the agent's system prompt was given one more sentence: while working, run only the tests that cover the change; run the whole suite once, after the last change, and again only if code changes after that (branch perf/targeted-tests, da6c23a). Measured with 60 runs against the 60 on v8, Claude Haiku 5.5 at medium effort:
+
+| | Before | After |
+|---|---|---|
+| Solved | 57/60 | 57/60 |
+| False completion | 1 of 34 claims | 1 of 31 claims |
+| Whole-suite runs per run | 1.93 | 2.05 |
+| Single-file test runs per run | 4.05 | 4.74 |
+| Steps per run (median / mean) | 20.5 / 24.7 | 25.5 / 25.1 |
+| Minutes per run (median) | 2.38 | 2.40 |
+| Tokens per solved task | 908k | 937k |
+
+The model added single-file runs and kept running the whole suite as often: the sentence changed nothing it was meant to. Not kept.
+
+### Claude Haiku 5.5 on v7 (2026-12-22): 25/30, and the corrections in v8
+
+All 30 tasks ran on `anthropic/claude-haiku-5.5`, as 15 workflow runs of 2 tasks, on main at 2859837 (Codico 0.17.0 and the changes since).
+
+| Measure | Result |
+|---|---|
+| Task success (pass@1) | **25/30** |
+| Regression-free (verified successes) | 25/25 |
+| Test passed after the last change | 29/30 |
+| Recovery after a failing check | 19/21 |
+| Edit precision (verified successes) | 24/25 |
+| False completion | 1 of 12 claims |
+| Cost per verified success | $0.039 ($0.98 in total; 1.0M tokens per success) |
+
+October's first Haiku pass scored 26/30 for $1.07. In all five failures, the solution met the request as written, or followed a reading the request allowed: the five tasks v8 corrects (above). The one false completion was the correct stream-resume-overlap solution that v7's verifier missed.
+
+Two runs ended with the agent handing a decision back: native-clarify-invalid-calls asked whether to also wire its helpers into the agent, which the request had not asked for, and edit-result-snippet asked which numbering was meant. Neither caused its failure.
+
 ### Reference agents and comparisons
 
 ```bash
@@ -277,6 +394,10 @@ npm run eval:coding -- --agent claude-code --model claude-sonnet-5-5 --repetitio
 
 # Task by task: which side is better on each task, a sign test, and the scorecards side by side
 node scripts/eval/compare.js eval/results/<codico run> eval/results/<claude-code run>
+
+# Replay: the solutions an earlier run recorded (each task's <task>.patch in its results folder, or in the
+# workflow's downloaded artifacts), scored again, for example after a verifier is corrected. No model, no key.
+npm run eval:coding -- --agent replay --replay-from eval/results/<run> --no-regression-check
 ```
 
 The manual **Coding Holdout** workflow runs any of the three agents (`agent` input) and shows the scorecard on the run's summary page. Claude Code there needs the `ANTHROPIC_API_KEY` secret.
@@ -318,6 +439,6 @@ Use the same checkout for both bundles and repeat runs on an idle machine. Ranke
 
 ## Freeze policy
 
-`codico-coding-holdout-v1` through `v6` are burned evidence and stay reproducible. `codico-coding-holdout-v7` is active and frozen.
+`codico-coding-holdout-v1` through `v7` are burned evidence and stay reproducible. `codico-coding-holdout-v8` is active and frozen.
 
 Any semantic scoring or quality-budget change creates a new suite version. Harness-only diagnostics improvements may land in place when they do not change what constitutes success.
