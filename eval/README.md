@@ -308,26 +308,26 @@ v6's verifier for stream-resume-overlap followed only *exported* functions writt
 - both Haiku solutions pass;
 - both Haiku solutions **fail** once their `agentProvider.ts` wiring is removed.
 
-### Codico's CLI on v8 (2026-12-22): 29/30, with a third of the extension's steps and tokens
+### Codico's CLI on v8 (2026-12-22): 56/60, with a third of the extension's steps and tokens
 
-The CLI (`--agent codico-cli`, branch feat/eval-cli) ran the 30 tasks once with Claude Haiku 5.5 at its default medium effort, as 15 workflow runs of 2 tasks: `codico agent "<task>" --json --auto --no-session`, with at most 100 steps and 5-minute commands. It includes the fix to its check tracker made while building this (a check that ran in the sandbox counted as one that did not finish).
+The CLI (`--agent codico-cli`) ran the 30 tasks twice with Claude Haiku 5.5 at its default medium effort, as 15 workflow runs of 2 tasks: `codico agent "<task>" --json --auto --no-session`, with at most 100 steps and 5-minute commands. It includes the fix to its check tracker made while building this (a check that ran in the sandbox counted as one that did not finish).
 
-| | Extension (60 runs) | CLI (30 runs) | Claude Code (30 runs) |
+| | Extension (60 runs) | CLI (60 runs: 29/30, then 27/30) | Claude Code (30 runs) |
 |---|---|---|---|
-| Solved | 57/60 | **29/30** | 26/30 |
-| False completion | 1 of 34 claims | 1 of 25 claims | 3 of 26 claims |
-| Regression-free | 57/57 | 29/29 | 26/26 |
+| Solved | 57/60 | **56/60** | 26/30 |
+| False completion | 1 of 34 claims | **4 of 50 claims** | 3 of 26 claims |
+| Regression-free | 57/57 | 56/56 | 26/26 |
 | Steps per task (median) | 20.5 | 12 | 13 |
 | Tool calls per task (median) | 32.5 | 18 | 12 |
-| Minutes per task (median) | 2.4 | 0.7 | 0.8 |
-| Output tokens per task (median) | 19.5k | 6.7k | 9.7k |
-| Tokens per solved task | 908k | 287k | 496k |
-| Cost per solved task | $0.036 | $0.011 | $0.019 (Claude Code's own figure) |
+| Minutes per task (median) | 2.4 | 0.8 | 0.8 |
+| Output tokens per task (median) | 19.5k | 7.4k | 9.7k |
+| Tokens per solved task | 908k | 305k | 496k |
+| Cost per solved task | $0.036 | $0.012 | $0.019 (Claude Code's own figure) |
 
-- Its one failure is projection-current-reads, which every agent missed in some run; it claimed it done.
-- The CLI checks less. It has no acceptance criteria and no independent reviewer by default (`autoReview` is off), and 7 of its 30 runs ended without a test run after the last change; they type-checked or ran the code another way, said so, and passed. The extension ran a passing test after its last change in all 60 runs.
+- Its failures: projection-current-reads twice (every agent missed it in some run), tools-write-nested-fences and docs-no-verification-gate. It presented all four as done; in three of them its own tests had passed after its last change, but they did not test what the request asked, which is what the extension's independent reviewer checks.
+- The CLI checks less. It has no acceptance criteria and no independent reviewer by default (`autoReview` is off), and 7 of the first run's 30 ended without a test run after the last change; they type-checked or ran the code another way, said so, and passed. The extension ran a passing test after its last change in all 60 runs.
 - The extension and the CLI ran on the same GitHub runners, so their times compare; Claude Code ran on a workstation.
-- One run of the CLI against two of the extension: the extension's two runs differed by one task, so a one-task difference is within that.
+- Correctness is a tie (56 and 57 of 60); the CLI's claims of completion are wrong more often (4 of 50 against 1 of 34).
 
 ### Codico against Claude Code on v8 (2026-12-22): 28/30 against 26/30, same model
 
