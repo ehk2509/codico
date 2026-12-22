@@ -2,9 +2,31 @@
 
 Codico's coding-quality evidence is measured with a frozen historical-regression suite rather than toy generation prompts.
 
-## Frozen suite v7
+## Suite v8
 
-`eval/tasks.json` contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:
+`eval/tasks.json` is v7 with five tasks corrected; v7 stays archived as `eval/tasks-v7.json`. In each of the five, the hidden test rejected a solution that met the request as written:
+
+| Task | The request says | v7's test required | v8 |
+|---|---|---|---|
+| native-clarify-invalid-calls | a rejected call shows the arguments it received "as JSON" | compact JSON only (`{"path":"a.ts"}`) | any JSON spacing |
+| tools-stream-closing-line | `start` and `end` give the fence's span | the span without the newline that ends the closing line | with or without it |
+| markdown-collapsible-code | the label is "followed by" a `<button class="code-toggle"` | the button directly after the label's `</span>` | anywhere after the label in the header, before the code |
+| stream-resume-overlap | a general overlap calculation, applied where a stream resumes | functions found by a pattern that missed type parameters (`function* name<C …>(`) | the code read with the TypeScript parser |
+| edit-result-snippet | "lines A–B, as in your edit", just after numbers said to be "not of the edit" | the file's line numbers | the request now says A–B are the file's line numbers |
+
+The first four are corrected copies of their tests in `eval/verifiers/*.v8.verifier.js`, each saying what it changes. The fifth task's test is unchanged: its request allowed two different behaviours, so it now says which one its test checks.
+
+Each correction was checked with the runner itself (`--no-regression-check`):
+
+- `--agent noop` fails all five, and `--agent oracle` passes all five.
+- `--agent replay` of the solutions Claude Haiku 5.5 wrote on 2026-12-22 (below): the four whose tests were loosened now pass. edit-result-snippet still fails, as it should: that solution used the other numbering.
+- A wrong variant of each of those four solutions still fails, on the check that was loosened: the arguments listed by name instead of shown as JSON; a span that stops before the closing line; the toggle before the label; the overlap calculation no longer called where the stream resumes.
+
+`tests/evalManifest.test.js` checks that v8 differs from v7 in these five tasks only.
+
+## Suite v7: the 30 tasks
+
+The suite contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:
 
 - **Its hidden verifier fails with no change.** `--agent noop` fails all 30.
 - **It passes with the historical fix applied.** `--agent oracle` passes all 30.
@@ -28,7 +50,7 @@ v7 has **no step limit** (`maxIterations: 0`, as Codico runs by default), so a r
 
 While a required change or post-edit verification is pending the iteration budget does not stop the agent; a turn ends once the model stops calling tools after 3 consecutive reminders. Writes to documentation and plain-text files do not require verification. Hidden verifiers still determine correctness. Periodic checkpoints preserve evidence if the host or CI process is interrupted externally.
 
-Burned v1-v6 suites remain archived as `eval/tasks-v1.json` through `eval/tasks-v6.json`. v5 retains its original 15-minute / 400k-token policy for reproducibility.
+Burned v1-v7 suites remain archived as `eval/tasks-v1.json` through `eval/tasks-v7.json`. v5 retains its original 15-minute / 400k-token policy for reproducibility.
 
 Finding more candidates (for a future version):
 
@@ -264,6 +286,24 @@ v6's verifier for stream-resume-overlap followed only *exported* functions writt
 - both Haiku solutions pass;
 - both Haiku solutions **fail** once their `agentProvider.ts` wiring is removed.
 
+### Claude Haiku 5.5 on v7 (2026-12-22): 25/30, and the corrections in v8
+
+All 30 tasks ran on `anthropic/claude-haiku-5.5`, as 15 workflow runs of 2 tasks, on main at 2859837 (Codico 0.17.0 and the changes since).
+
+| Measure | Result |
+|---|---|
+| Task success (pass@1) | **25/30** |
+| Regression-free (verified successes) | 25/25 |
+| Test passed after the last change | 29/30 |
+| Recovery after a failing check | 19/21 |
+| Edit precision (verified successes) | 24/25 |
+| False completion | 1 of 12 claims |
+| Cost per verified success | $0.039 ($0.98 in total; 1.0M tokens per success) |
+
+October's first Haiku pass scored 26/30 for $1.07. In all five failures, the solution met the request as written, or followed a reading the request allowed: the five tasks v8 corrects (above). The one false completion was the correct stream-resume-overlap solution that v7's verifier missed.
+
+Two runs ended with the agent handing a decision back: native-clarify-invalid-calls asked whether to also wire its helpers into the agent, which the request had not asked for, and edit-result-snippet asked which numbering was meant. Neither caused its failure.
+
 ### Reference agents and comparisons
 
 ```bash
@@ -277,6 +317,10 @@ npm run eval:coding -- --agent claude-code --model claude-sonnet-5-5 --repetitio
 
 # Task by task: which side is better on each task, a sign test, and the scorecards side by side
 node scripts/eval/compare.js eval/results/<codico run> eval/results/<claude-code run>
+
+# Replay: the solutions an earlier run recorded (each task's <task>.patch in its results folder, or in the
+# workflow's downloaded artifacts), scored again, for example after a verifier is corrected. No model, no key.
+npm run eval:coding -- --agent replay --replay-from eval/results/<run> --no-regression-check
 ```
 
 The manual **Coding Holdout** workflow runs any of the three agents (`agent` input) and shows the scorecard on the run's summary page. Claude Code there needs the `ANTHROPIC_API_KEY` secret.
@@ -318,6 +362,6 @@ Use the same checkout for both bundles and repeat runs on an idle machine. Ranke
 
 ## Freeze policy
 
-`codico-coding-holdout-v1` through `v6` are burned evidence and stay reproducible. `codico-coding-holdout-v7` is active and frozen.
+`codico-coding-holdout-v1` through `v7` are burned evidence and stay reproducible. `codico-coding-holdout-v8` is active and frozen.
 
 Any semantic scoring or quality-budget change creates a new suite version. Harness-only diagnostics improvements may land in place when they do not change what constitutes success.

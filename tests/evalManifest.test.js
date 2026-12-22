@@ -5,6 +5,7 @@ const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
 const suite = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks.json'), 'utf8'));
+const v7 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v7.json'), 'utf8'));
 const v6 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v6.json'), 'utf8'));
 const v5 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v5.json'), 'utf8'));
 const v4 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v4.json'), 'utf8'));
@@ -12,8 +13,8 @@ const v3 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v3.json'), 
 const v2 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v2.json'), 'utf8'));
 const v1 = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-v1.json'), 'utf8'));
 
-test('coding holdout v7 is frozen, non-trivial, and internally consistent', () => {
-  assert.equal(suite.suiteVersion, 'codico-coding-holdout-v7');
+test('coding holdout v8 is frozen, non-trivial, and internally consistent', () => {
+  assert.equal(suite.suiteVersion, 'codico-coding-holdout-v8');
   assert.equal(suite.frozen, true);
   assert.ok(Array.isArray(suite.tasks));
   assert.ok(suite.tasks.length >= 30);
@@ -27,28 +28,32 @@ test('coding holdout v7 is frozen, non-trivial, and internally consistent', () =
     ids.add(task.id);
     assert.match(task.baseCommit, /^[0-9a-f]{40}$/);
     assert.ok(task.prompt.length >= 80);
-    // v7 has no step limit: a run ends when the agent stops
+    // No step limit since v7: a run ends when the agent stops
     assert.equal(task.maxIterations, 0);
     assert.match(task.verifierCommit, /^[0-9a-f]{40}$/);
 
     if (task.verifierPath) {
       const verifierPath = path.join(root, task.verifierPath);
       assert.equal(fs.existsSync(verifierPath), true);
-      assert.ok(fs.readFileSync(verifierPath, 'utf8').includes(task.testNamePattern));
+      // The tests its pattern names are in the file: each name of a pattern ^(?:a|b)$, or a test a plain pattern matches
+      const names = [...fs.readFileSync(verifierPath, 'utf8').matchAll(/^test\((['"`])(.*?)\1/gm)].map(match => match[2]);
+      const alternation = /^\^\(\?:(.+)\)\$$/.exec(task.testNamePattern);
+      const wanted = alternation ? alternation[1].split('|').map(name => new RegExp(`^(?:${name})$`)) : [new RegExp(task.testNamePattern)];
+      for (const name of wanted) { assert.ok(names.some(test => name.test(test)), `${task.id}: ${task.verifierPath} has no test matching ${name}`); }
     } else {
       assert.match(task.verifierFile, /\.test\.js$/);
-      // Mined tasks: the verifier is the historical fix's own test, run only for the tests the fix made pass
-      if (task.fixCommit) {
-        assert.equal(task.verifierCommit, task.fixCommit);
-        assert.match(task.testNamePattern, /^\^\(\?:.+\)\$$/);
-      }
+    }
+    // Mined tasks: the verifier is the historical fix's own test (or a corrected copy of it), run only for the tests the fix made pass
+    if (task.fixCommit) {
+      assert.equal(task.verifierCommit, task.fixCommit);
+      assert.match(task.testNamePattern, /^\^\(\?:.+\)\$$/);
     }
 
     assert.equal(task.prompt.toLowerCase().includes(task.testNamePattern.toLowerCase()), false);
   }
 });
 
-test('burned v1-v6 suites remain archived', () => {
+test('burned v1-v7 suites remain archived', () => {
   assert.equal(v1.suiteVersion, 'codico-coding-holdout-v1');
   assert.equal(v2.suiteVersion, 'codico-coding-holdout-v2');
   assert.equal(v3.suiteVersion, 'codico-coding-holdout-v3');
@@ -61,19 +66,24 @@ test('burned v1-v6 suites remain archived', () => {
     assert.equal(archived.frozen, true);
     assert.equal(archived.tasks.length, v6.tasks.length);
   }
+  assert.equal(v7.suiteVersion, 'codico-coding-holdout-v7');
+  assert.equal(v7.frozen, true);
+  assert.equal(v7.tasks.length, suite.tasks.length);
 });
 
-test('v7 retains integrated resume-overlap scoring from v5', () => {
+test('v8 retains integrated resume-overlap scoring from v5', () => {
   const task = suite.tasks.find(t => t.id === 'stream-resume-overlap');
-  // v7's copy also follows internal helpers and generator functions; v6 keeps the original
-  assert.equal(task.verifierPath, 'eval/verifiers/streamResumeOverlapIntegrated.v7.verifier.js');
+  // v8's copy reads the code with the TypeScript parser (v7's pattern missed functions with type parameters);
+  // v7 keeps its copy, which also follows internal helpers and generator functions; v6 keeps the original
+  assert.equal(task.verifierPath, 'eval/verifiers/streamResumeOverlapIntegrated.v8.verifier.js');
+  assert.equal(v7.tasks.find(t => t.id === 'stream-resume-overlap').verifierPath, 'eval/verifiers/streamResumeOverlapIntegrated.v7.verifier.js');
   assert.equal(v6.tasks.find(t => t.id === 'stream-resume-overlap').verifierPath, 'eval/verifiers/streamResumeOverlapIntegrated.verifier.js');
   const source = fs.readFileSync(path.join(root, task.verifierPath), 'utf8');
   assert.match(source, /integratedRecoveryCall/);
   assert.match(source, /used directly or through an exported streamCompletion recovery helper/);
 });
 
-test('v7 retains behavior-level fingerprint and EOF verifiers', () => {
+test('v8 retains behavior-level fingerprint and EOF verifiers', () => {
   assert.equal(
     suite.tasks.find(t => t.id === 'stream-unexpected-eof').verifierPath,
     'eval/verifiers/streamUnexpectedEof.verifier.js',
@@ -92,17 +102,43 @@ test('holdout covers multiple historical failure families', () => {
   }
 });
 
-test('v7 keeps exactly the v6 tasks that could be scored, unchanged but for the step limit and the interface its prompt names', () => {
+test('v7 kept exactly the v6 tasks that could be scored, unchanged but for the step limit and the interface its prompt names', () => {
   const carried = ['stream-unexpected-eof', 'stream-resume-overlap', 'agent-unfulfilled-action', 'tools-unclosed-fence', 'tools-fingerprint-arguments',
     'tools-write-nested-fences', 'tools-four-backtick-envelope', 'tools-edit-nested-fences', 'tools-stream-closing-line'];
   for (const id of carried) {
     // Unchanged but for the step limit, which v7 removes, and a prompt that may name the function the verifier imports
-    const now = suite.tasks.find(t => t.id === id);
+    const now = v7.tasks.find(t => t.id === id);
     const then = v6.tasks.find(t => t.id === id);
     assert.ok(now.prompt.startsWith(then.prompt), id);
     assert.deepEqual({ ...now, maxIterations: 16, prompt: then.prompt, ...(then.verifierPath ? { verifierPath: then.verifierPath } : {}) }, then, id);
   }
-  assert.equal(suite.tasks.filter(t => v6.tasks.some(o => o.id === t.id)).length, carried.length);
+  assert.equal(v7.tasks.filter(t => v6.tasks.some(o => o.id === t.id)).length, carried.length);
+});
+
+test('v8 is v7 with five tasks corrected, and nothing else changed', () => {
+  // Hidden tests that rejected solutions meeting the request as written: a corrected copy each
+  const corrected = {
+    'native-clarify-invalid-calls': 'eval/verifiers/nativeClarifyInvalidCalls.v8.verifier.js',
+    'tools-stream-closing-line': 'eval/verifiers/toolsStreamClosingLine.v8.verifier.js',
+    'markdown-collapsible-code': 'eval/verifiers/markdownCollapsibleCode.v8.verifier.js',
+    'stream-resume-overlap': 'eval/verifiers/streamResumeOverlapIntegrated.v8.verifier.js',
+  };
+  // A request that allowed two different behaviours: it now says which one its test checks
+  const clarified = { 'edit-result-snippet': ['between them.', "between them, where A–B are the file's line numbers of the lines left out."] };
+  assert.deepEqual(suite.tasks.map(t => t.id), v7.tasks.map(t => t.id));
+  for (const task of suite.tasks) {
+    const then = v7.tasks.find(t => t.id === task.id);
+    const { verifierPath, prompt, ...rest } = task;
+    const { verifierPath: verifierBefore, prompt: promptBefore, ...restBefore } = then;
+    assert.deepEqual(rest, restBefore, task.id);
+    assert.equal(verifierPath, corrected[task.id] ?? verifierBefore, task.id);
+    assert.equal(prompt, clarified[task.id] ? promptBefore.replace(...clarified[task.id]) : promptBefore, task.id);
+    if (corrected[task.id]) {
+      // Each copy says what it corrects
+      assert.match(fs.readFileSync(path.join(root, verifierPath), 'utf8'), /^\/\/ v8 copy of /);
+    }
+  }
+  assert.notEqual(suite.tasks.find(t => t.id === 'edit-result-snippet').prompt, v7.tasks.find(t => t.id === 'edit-result-snippet').prompt);
 });
 
 test('no task can only be passed by guessing a name: what a verifier imports exists at the base or is named in the prompt', (t) => {

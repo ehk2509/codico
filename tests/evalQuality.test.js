@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { claimedCompletion, parseTap, regressions, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown } = require('../scripts/eval/quality.js');
-const { claudeCodeEvidence } = require('../scripts/eval/agents.js');
+const { claudeCodeEvidence, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
 const { compare, signTest } = require('../scripts/eval/compare.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 
@@ -163,4 +163,36 @@ test('mining: the tests a file declares, and a name pattern matching exactly tho
   assert.equal(pattern.test('x.y'), true);
   assert.equal(pattern.test('xzy'), false, 'dots are literal');
   assert.equal(pattern.test('a (b) c and more'), false, 'whole names only');
+});
+
+test('replay: the patch an earlier run recorded for a task is found in its results folder and applied as it was', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-replay-'));
+  try {
+    const repo = path.join(dir, 'repo');
+    fs.mkdirSync(repo);
+    const git = (...args) => cp.execFileSync('git', ['-c', 'core.autocrlf=false', ...args], { cwd: repo, encoding: 'utf8' });
+    git('init', '-q');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
+    git('add', '.');
+    git('-c', 'user.name=Eval', '-c', 'user.email=eval@example.invalid', 'commit', '-qm', 'base');
+    fs.writeFileSync(path.join(repo, 'a.txt'), 'two\n');
+    const patch = git('diff');
+    git('checkout', '--', 'a.txt');
+
+    // A results folder as the workflow's artifacts hold them: one folder per run, the patch named after the task
+    const results = path.join(dir, 'artifacts');
+    fs.mkdirSync(path.join(results, '51035190575', 'run'), { recursive: true });
+    fs.writeFileSync(path.join(results, '51035190575', 'run', 'some-task.patch'), patch);
+    const found = recordedPatch(results, 'some-task-r2'); // a repetition replays the task's patch
+    assert.equal(found, path.join(results, '51035190575', 'run', 'some-task.patch'));
+    assert.deepEqual(applyRecordedPatch(repo, found), { ok: true, finalReply: `Replayed ${found}.` });
+    assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'two\n');
+
+    // No patch for the task, or one that no longer applies: the run fails, saying why
+    assert.equal(recordedPatch(results, 'other-task'), null);
+    assert.equal(applyRecordedPatch(repo, null).ok, false);
+    assert.equal(applyRecordedPatch(repo, found).ok, false, 'already applied: it no longer applies');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

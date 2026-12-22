@@ -2,9 +2,13 @@
  * Agents other than Codico, run on the same holdout tasks for comparison:
  * - claude-code: Claude Code headless (`claude -p`), its evidence read from its stream of events;
  * - oracle: applies the historical fix itself — every task should pass with it, so a failure
- *   shows a broken task or verifier, not a weak agent.
+ *   shows a broken task or verifier, not a weak agent;
+ * - replay: applies the patch an earlier run recorded, to score the same solutions again (after a
+ *   verifier is corrected, for example).
  */
 const cp = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 
 /** The text of a tool result's content (a string, or text blocks). */
 function resultText(content) {
@@ -107,4 +111,29 @@ function applyOracle(root, workspace, baseCommit, fixCommit) {
     : { ok: false, finalReply: `The reference fix did not apply: ${apply.stderr.trim()}` };
 }
 
-module.exports = { claudeCodeEvidence, runClaudeCode, referenceFiles, expectedTestChanges, applyOracle };
+/**
+ * A recorded solution: the patch an earlier run left in its results folder (`<task>.patch`), applied as it was.
+ * Replaying the same solutions against a corrected verifier shows what the correction changes, and nothing else.
+ */
+function recordedPatch(folder, runId) {
+  const wanted = new Set([`${runId}.patch`, `${runId.replace(/-r\d+$/, '')}.patch`]);
+  const found = [];
+  (function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { walk(full); } else if (wanted.has(entry.name)) { found.push(full); }
+    }
+  })(folder);
+  return found.sort()[0] || null;
+}
+
+function applyRecordedPatch(workspace, patchFile) {
+  if (!patchFile) { return { ok: false, finalReply: 'No recorded patch for this task in the replay folder.' }; }
+  if (!fs.readFileSync(patchFile, 'utf8').trim()) { return { ok: true, finalReply: `Replayed ${patchFile}: the recorded run changed nothing.` }; }
+  const apply = cp.spawnSync('git', ['apply', '--whitespace=nowarn', patchFile], { cwd: workspace, encoding: 'utf8' });
+  return apply.status === 0
+    ? { ok: true, finalReply: `Replayed ${patchFile}.` }
+    : { ok: false, finalReply: `The recorded patch did not apply: ${apply.stderr.trim()}` };
+}
+
+module.exports = { claudeCodeEvidence, runClaudeCode, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch };
