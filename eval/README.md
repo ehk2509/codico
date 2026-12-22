@@ -392,6 +392,11 @@ npm run eval:coding -- --agent oracle
 # with every permission granted (--dangerously-skip-permissions), in a throwaway worktree.
 npm run eval:coding -- --agent claude-code --model claude-sonnet-5-5 --repetitions 3
 
+# Codico's CLI on the same tasks (codico agent "<task>" --json), the same model through OpenRouter. It edits and runs
+# commands without asking (--auto), with at most 100 steps (the CLI's cap; the extension's runs have none) and 5-minute
+# commands, as in the extension.
+npm run eval:coding -- --agent codico-cli --model anthropic/claude-haiku-5.5
+
 # Task by task: which side is better on each task, a sign test, and the scorecards side by side
 node scripts/eval/compare.js eval/results/<codico run> eval/results/<claude-code run>
 

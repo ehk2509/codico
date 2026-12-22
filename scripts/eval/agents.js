@@ -4,7 +4,9 @@
  * - oracle: applies the historical fix itself — every task should pass with it, so a failure
  *   shows a broken task or verifier, not a weak agent;
  * - replay: applies the patch an earlier run recorded, to score the same solutions again (after a
- *   verifier is corrected, for example).
+ *   verifier is corrected, for example);
+ * - codico-cli: Codico's own CLI (`codico agent "<task>" --json`), the same model through OpenRouter, its
+ *   evidence read from its JSON events.
  */
 const cp = require('node:child_process');
 const fs = require('node:fs');
@@ -87,6 +89,87 @@ function runClaudeCode(workspace, prompt, { model, timeoutMs, PassportRecorder, 
   return { ...evidence, ok: evidence.ok && run.status === 0, timedOut: !!run.error && /ETIMEDOUT/.test(String(run.error)), stderr: run.stderr || '' };
 }
 
+/**
+ * What a run of Codico's CLI did, from its JSON events (`codico agent --json`): the change report built from
+ * its commands and their results and the files it changed (the same recorder as for the other agents), its
+ * final answer, and its usage and cost as OpenRouter reported them. A request is a step.
+ * @param PassportRecorder Codico's recorder (out/patchPassport.js)
+ */
+function codicoCliEvidence(stdout, PassportRecorder) {
+  const recorder = new PassportRecorder();
+  const started = new Map();
+  let result = null;
+  let requests = 0;
+  let toolCalls = 0;
+  let edits = 0;
+  let lastText = '';
+  let error = '';
+  for (const line of String(stdout || '').split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) { continue; }
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event.type === 'usage') {
+      requests++;
+    } else if (event.type === 'toolStart') {
+      toolCalls++;
+      started.set(event.callId, event);
+    } else if (event.type === 'toolResult') {
+      const text = String(event.text || '');
+      if (event.tool === 'run_terminal') {
+        // The result starts with the command's exit code; the command is the tool's argument
+        const exit = /^Exit code: (-?\d+)/.exec(text);
+        const command = (started.get(event.callId) || {}).text || event.argument || '';
+        recorder.recordCommand(command, exit ? Number(exit[1]) : (event.ok ? 0 : 1), text.replace(/^Exit code:[^\n]*\n?/, ''));
+      } else if ((event.tool === 'edit_file' || event.tool === 'write_file') && event.ok) {
+        // Only that it changed matters here; what the lines were is read from git
+        recorder.recordChange(event.argument || '?', '', `edit ${++edits}`);
+      }
+    } else if (event.type === 'text' && event.text) {
+      lastText = event.text;
+    } else if (event.type === 'error' && event.message) {
+      error = event.message;
+    } else if (event.type === 'run_result') {
+      result = event;
+      if (event.error) { error = event.error; }
+    }
+  }
+  const usage = (result && result.usage) || {};
+  const promptTokens = usage.promptTokens || 0;
+  const completionTokens = usage.completionTokens || 0;
+  return {
+    passport: recorder.build() || null,
+    finalReply: result && typeof result.text === 'string' && result.text ? result.text : lastText,
+    ok: !!result && result.ok === true,
+    error,
+    costUsd: Number.isFinite(usage.costUsd) ? usage.costUsd : null,
+    metrics: {
+      durationMs: (result && result.durationMs) || 0,
+      // The CLI counts its own model requests; the usage events (one a request, when the provider reports it) otherwise
+      steps: result && Number.isFinite(result.steps) ? result.steps : requests,
+      toolCalls,
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+    },
+  };
+}
+
+/** The CLI's step cap (`--max-steps` takes at most 100); the extension's eval runs have none. */
+const CLI_MAX_STEPS = 100;
+
+/**
+ * Runs Codico's CLI on the task in its workspace, one-shot: edits and commands without asking (--auto), as a
+ * benchmark run must not stop for approvals; the workspace is a throwaway worktree, but the commands run on
+ * this machine. Commands may run 5 minutes, as in the extension (the CLI's own default is 2).
+ */
+function runCodicoCli(workspace, prompt, { root, model, effort, timeoutMs, PassportRecorder }) {
+  const args = [path.join(root, 'packages', 'cli', 'bin', 'codico.js'), 'agent', prompt, '--cwd', workspace, '--model', model,
+    '--auto', '--json', '--no-session', '--max-steps', String(CLI_MAX_STEPS), '--command-timeout', '300', ...(effort ? ['--effort', effort] : [])];
+  const run = cp.spawnSync(process.execPath, args, { cwd: workspace, encoding: 'utf8', timeout: timeoutMs || undefined, maxBuffer: 256 * 1024 * 1024 });
+  const evidence = codicoCliEvidence(run.stdout, PassportRecorder);
+  return { ...evidence, timedOut: !!run.error && /ETIMEDOUT/.test(String(run.error)), stderr: run.stderr || '' };
+}
+
 /** The files the historical fix changed: what the agent is compared against. */
 function referenceFiles(root, baseCommit, fixCommit) {
   const diff = cp.spawnSync('git', ['diff', '--name-only', baseCommit, fixCommit], { cwd: root, encoding: 'utf8' });
@@ -136,4 +219,4 @@ function applyRecordedPatch(workspace, patchFile) {
     : { ok: false, finalReply: `The recorded patch did not apply: ${apply.stderr.trim()}` };
 }
 
-module.exports = { claudeCodeEvidence, runClaudeCode, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch };
+module.exports = { claudeCodeEvidence, runClaudeCode, codicoCliEvidence, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch };

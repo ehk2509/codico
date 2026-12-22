@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { claimedCompletion, parseTap, regressions, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown } = require('../scripts/eval/quality.js');
-const { claudeCodeEvidence, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
+const { claudeCodeEvidence, codicoCliEvidence, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
 const { compare, signTest } = require('../scripts/eval/compare.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 
@@ -202,4 +202,38 @@ test('replay: the patch an earlier run recorded for a task is found in its resul
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the CLI's run read from its JSON events: its steps, the files it changed, the checks it ran after them, its answer", async t => {
+  const { fakeModel, tempDir } = require('./helpers/terminalSession.js');
+  // A test written, then run, then the answer: three model requests
+  const { url } = await fakeModel(t, ({ steps }) => [
+    { tool: ['write_file', { filepath: 'tests/sum.test.js', content: "const test = require('node:test');\ntest('adds', () => {});\n" }] },
+    { tool: ['run_terminal', { command: 'node --test tests/sum.test.js' }] },
+  ][steps] ?? { text: 'Done: the test passes.' });
+  const cwd = tempDir(t, 'codico-eval-cli-');
+  const home = tempDir(t, 'codico-eval-home-');
+  cp.execFileSync('git', ['init', '-q'], { cwd });
+  // Not spawnSync: the fake model answers from this process, which must keep running meanwhile
+  const child = cp.spawn(process.execPath, [path.join(__dirname, '..', 'packages', 'cli', 'bin', 'codico.js'), 'agent', 'Add a test.', '--cwd', cwd,
+    '--model', 'ollama/test-model', '--ollama-url', url, '--auto', '--json', '--no-session', '--max-steps', '100', '--command-timeout', '300'],
+  { cwd, env: { ...process.env, HOME: home, USERPROFILE: home, CODICO_CONFIG: path.join(home, '.codico', 'config.json') } });
+  child.stdin.end();
+  let out = '';
+  let err = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  child.stderr.on('data', chunk => { err += chunk; });
+  await new Promise(resolve => child.on('exit', resolve));
+  assert.equal(JSON.parse(out.trim().split('\n').pop()).type, 'run_result', out + err);
+  const result = codicoCliEvidence(out, PassportRecorder);
+  assert.equal(result.ok, true, out);
+  assert.equal(result.error, '');
+  assert.equal(result.metrics.steps, 3, 'the CLI counts its own requests');
+  assert.equal(result.metrics.toolCalls, 2);
+  assert.match(result.finalReply, /Done: the test passes\./);
+  assert.deepEqual(result.passport.files.map(f => f.path), ['tests/sum.test.js']);
+  assert.equal(result.passport.verdict, 'verified', 'a passing test after the last change');
+  // A run that cannot start says why
+  const failed = codicoCliEvidence('{"type":"run_result","ok":false,"text":"","error":"OPENROUTER_API_KEY is required.","durationMs":8,"usage":{"promptTokens":0,"completionTokens":0}}\n', PassportRecorder);
+  assert.deepEqual([failed.ok, failed.error, failed.metrics.steps], [false, 'OPENROUTER_API_KEY is required.', 0]);
 });

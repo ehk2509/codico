@@ -1624,7 +1624,7 @@ export async function main(argv:string[]):Promise<number> {
             const started=Date.now();
             const result=(ok:boolean,error?:string):void=>{
                 if(!opts.json){return;}
-                stdout.write(JSON.stringify({type:'run_result',ok,text:lastAnswer,...(error?{error}:{}),durationMs:Date.now()-started,
+                stdout.write(JSON.stringify({type:'run_result',ok,text:lastAnswer,...(error?{error}:{}),durationMs:Date.now()-started,steps:agent?.lastSteps??0,
                     model:currentModel(),session:session?.id,verification:agent?.lastVerification?.status,
                     usage:{promptTokens:usage.promptTokens,completionTokens:usage.completionTokens,...(usage.costUsd?{costUsd:usage.costUsd}:{})}})+'\n');
             };
