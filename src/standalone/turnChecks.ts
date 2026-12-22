@@ -54,8 +54,11 @@ export class TurnChecks {
         const command = tool.type === 'get_diagnostics' ? 'tsc --noEmit' : tool.command.trim();
         const kind = classifyCheck(command);
         if (!kind) { return; }
-        const exit = /^Exit code: (-?\d+)\r?$/m.exec(output.split('\n', 1)[0]);
-        const verdict = assessCheck(command, kind, exit ? Number(exit[1]) : null, output);
+        // The result's first line: the exit code, then how the command ran (sandboxed) or that it ended early
+        // (timed out, stopped), when it did; a command that ended early did not finish, whatever its code
+        const exit = /^Exit code: (-?\d+)((?: \([a-z ]+\))*)\r?$/.exec(output.split('\n', 1)[0]);
+        const finished = !!exit && !/\((?:timed out|stopped)\)/.test(exit[2]);
+        const verdict = assessCheck(command, kind, finished ? Number(exit[1]) : null, output);
         if (verdict.outcome === 'failed') { this.needsRerun.set(command, kind); }
         if (verdict.outcome === 'passed') { this.needsRerun.delete(command); }
         this.checks.set(command, { kind, ...verdict });

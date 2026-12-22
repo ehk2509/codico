@@ -66,6 +66,26 @@ test('a browser check that passes verifies the change; one that fails must pass 
   assert.equal(script.report().status, 'passed');
 });
 
+test('a check that ran in the sandbox counts like any other; one that timed out or was stopped did not finish', () => {
+  const edited = () => {
+    const checks = new m.TurnChecks();
+    checks.observe({ type: 'edit_file', filepath: 'sum.js', oldStr: 'a', newStr: 'b' }, 'Edited sum.js at line 1');
+    return checks;
+  };
+  // Commands nobody approved run in the sandbox (Auto mode), and their result says so after the exit code
+  const passed = edited();
+  passed.observe({ type: 'run_terminal', command: 'node --test tests/sum.test.js' }, 'Exit code: 0 (sandboxed)\n# pass 1\n# fail 0\n');
+  assert.equal(passed.report().status, 'passed', 'not "did not finish"');
+  const failed = edited();
+  failed.observe({ type: 'run_terminal', command: 'node --test tests/sum.test.js' }, 'Exit code: 1 (sandboxed)\n# pass 0\n# fail 1\n');
+  assert.equal(failed.report().status, 'failed');
+  for (const ending of ['Exit code: 124 (timed out) (sandboxed)', 'Exit code: 0 (stopped)']) {
+    const late = edited();
+    late.observe({ type: 'run_terminal', command: 'node --test tests/sum.test.js' }, `${ending}\n# pass 1\n`);
+    assert.deepEqual([late.report().status, late.report().note], ['failed', 'A post-edit test check failed (did not finish).'], ending);
+  }
+});
+
 test('the app tool starts a server that keeps running, gives its log, and stops it', async t => {
   const cwd = tempDir(t, 'codico-app-');
   const port = await freePort();
