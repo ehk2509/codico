@@ -623,6 +623,11 @@ function stringArg(args: Record<string, unknown>, key: string, allowEmpty = fals
     return value;
 }
 
+/** The answer to a dialog a browser step opens (the CLI): text for a prompt, true to accept, false to dismiss. */
+function dialogArg(args: Record<string, unknown>): { dialog?: string | boolean } {
+    return typeof args.dialog === 'boolean' || typeof args.dialog === 'string' ? { dialog: args.dialog } : {};
+}
+
 export function nativeToolCallToToolCall(call: NativeToolCall): ToolCall | null {
     const args = call.arguments ?? {};
     switch (call.name) {
@@ -701,17 +706,17 @@ export function nativeToolCallToToolCall(call: NativeToolCall): ToolCall | null 
         }
         case 'browser_navigate': {
             const url = stringArg(args, 'url');
-            return url ? { type: 'browser_navigate', url } : null;
+            return url ? { type: 'browser_navigate', url, ...dialogArg(args) } : null;
         }
         case 'browser_click': {
             const selector = stringArg(args, 'selector');
-            return selector ? { type: 'browser_click', selector } : null;
+            return selector ? { type: 'browser_click', selector, ...dialogArg(args) } : null;
         }
         case 'browser_type': {
             const selector = stringArg(args, 'selector');
             const text = stringArg(args, 'text', true);
             return selector !== undefined && text !== undefined
-                ? { type: 'browser_type', selector, text, submit: args.submit === true }
+                ? { type: 'browser_type', selector, text, submit: args.submit === true, ...dialogArg(args) }
                 : null;
         }
         case 'browser_get_text':

@@ -115,7 +115,7 @@ export class Spinner {
 
 const TOOL_LABELS: Record<string, string> = {
     read_file: 'Read', list_directory: 'List', find_files: 'Find', search_files: 'Search', search_code: 'Search code',
-    write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols', lsp: 'LSP', desktop: 'Desktop',
+    write_file: 'Write', edit_file: 'Update', run_terminal: 'Bash', get_diagnostics: 'Diagnostics', lsp_symbol: 'Symbols', lsp: 'LSP', desktop: 'Desktop', app: 'App', browser_expect: 'Check',
     update_todo: 'Plan', remember: 'Remember', delegate: 'Task', team: 'Team', fetch_url: 'Fetch', web_search: 'Web search', mcp_call: 'MCP',
     browser_navigate: 'Browser', browser_click: 'Click', browser_type: 'Type', browser_get_text: 'Page text',
     browser_screenshot: 'Screenshot', browser_close: 'Close browser',
@@ -168,6 +168,17 @@ export function summarizeResult(tool: string, text: string, ok: boolean): { summ
             // "Definition of x:" and its place; "3 places with x:" and the first of them.
             const first = (lines[0] ?? '').replace(/^\[lsp\] /, '').replace(/:$/, '');
             return { summary: truncate(first, 160) || 'Done', preview: lines.slice(1, 4).filter(l => l.trim()) };
+        }
+        case 'browser_navigate': case 'browser_click': case 'browser_type': case 'browser_get_text': {
+            // The page's own words are wrapped as untrusted: the summary is what happened, then its dialogs and errors.
+            const said = lines.filter(l => l.trim() && !/^<\/?untrusted_content\b/.test(l.trim()));
+            const notes = said.filter(l => /^(?:Dialogs|Errors on the page)/.test(l));
+            const first = tool === 'browser_navigate' ? (said.find(l => !notes.includes(l)) ?? 'Opened') : (said[0] ?? 'Done');
+            return { summary: truncate(first, 160), preview: notes.map(l => truncate(l, 200)) };
+        }
+        case 'app': case 'browser_expect': {
+            const first = (lines[0] ?? '').replace(/^\[(?:app \w+|browser_expect)(?:: [^\]]*)?\] /, '');
+            return { summary: truncate(first || 'Done', 160), preview: lines.slice(1).filter(l => /^Errors on this page/.test(l)).map(l => truncate(l, 200)) };
         }
         case 'team': return { summary: truncate((lines[0] ?? '').replace(/^\[team \w+\] /, '').replace(/ (?:Start the other|Wait for it to|When the other)[\s\S]*$/, ''), 160) || 'Done', preview: [] };
         default:

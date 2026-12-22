@@ -21,6 +21,7 @@ import { ProjectContext } from './projectContext';
 import { StdioMcp, loadMcpConfig } from './mcp';
 import { CliBrowser } from './browser';
 import { CliDesktop } from './desktop';
+import { AppRunner } from '../appRunner';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
@@ -1177,6 +1178,8 @@ export async function main(argv:string[]):Promise<number> {
 
     let browser:CliBrowser|undefined;
     let desktop:CliDesktop|undefined;
+    /** Dev servers started with the app tool: one for the session, whichever agent started them. */
+    const apps=new AppRunner();
     let web:CliWeb|undefined;
     let mcp:StdioMcp|undefined;
     let session:SavedSession|undefined;
@@ -1376,7 +1379,7 @@ export async function main(argv:string[]):Promise<number> {
         const makeAgent=(history:ChatMessage[]):StandaloneAgent=>{
             const instance=new StandaloneAgent({
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
-                maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,desktop,onEvent:event,
+                maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,desktop,apps,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
                 sandbox:sandboxChoice(),languageServers,
                 team:leading()?{definition:TEAM_DEFINITION,prompt:leadPrompt(config.maxAgents??4),run:(tool,signal)=>team.run(tool,signal),unfinished:()=>team.unfinished(),nudge:()=>team.nudge()}:undefined,
@@ -2150,7 +2153,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
-                ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],['desktop',opts.allowDesktop?'on: other windows, each step asked unless allowed':'off (--allow-desktop)'],
+                ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],['apps',apps.origins.join(', ')||'none running'],['desktop',opts.allowDesktop?'on: other windows, each step asked unless allowed':'off (--allow-desktop)'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
                 ['config',configFile()],
             ];
@@ -3433,6 +3436,7 @@ export async function main(argv:string[]):Promise<number> {
         await mcp?.close();
         await browser?.close();
         desktop?.stopAll();
+        apps.stop();
         terminal.close();
     }
 }

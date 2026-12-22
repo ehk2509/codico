@@ -49,7 +49,7 @@ You need Node.js 20 or later. You don't need an editor or a Codico account. To t
 | **You see what happens** | A command's output appears as it runs. Diagrams in answers are drawn right in the terminal. When a decision is yours, Codico asks and gives you answers to choose from. |
 | **Easy to go back** | `/undo` puts files back. `/rewind` takes the files and the conversation back to an earlier request. Both need git installed. |
 | **Agents side by side** | `/team` splits a task among agents that work at the same time, each in its own copy of the project. Their work comes in after you approve it. |
-| **Checks its work** | After a change, Codico tells you whether the project's tests or checks passed, or that nothing was verified. With `autoReview` on, a reviewer model reads each change and Codico fixes what it finds. |
+| **Checks its work** | After a change, Codico tells you whether the project's tests or checks passed, or that nothing was verified. With the browser on, it starts your dev server and checks the page itself: what it shows, its errors, its dialogs. With `autoReview` on, a reviewer model reads each change and Codico fixes what it finds. |
 | **Uses your apps** | With `--allow-desktop`, Codico can open the app you are building and click and type in its window, through the accessibility interface (Linux, macOS, Windows). You approve each step. |
 | **Knows your code** | With a language server installed (TypeScript, Python, Go, Rust, C/C++), Codico finds definitions and uses as your editor does, renames across files, and sees the errors each of its edits brings, so it fixes them right away. |
 | **Works in scripts** | Pipe text in, get JSON out, and run tasks in the background or on a schedule. |

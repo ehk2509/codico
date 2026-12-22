@@ -37,6 +37,15 @@ export class TurnChecks {
         // A rename through the language server changed these files.
         const renamed = tool.type === 'lsp' && tool.action === 'rename' ? /^Rename .+ in \d+ files?: (.+)$/.exec(output)?.[1].split(', ').filter(file => !isDocumentationFile(file)) : undefined;
         if (renamed?.length) { renamed.forEach(file => this.files.add(file)); this.checks.clear(); return; }
+        if (tool.type === 'browser_expect') {
+            if (!this.files.size) { return; }
+            const seen = /^\[browser_expect: (.*)\] (PASSED|FAILED): ([^\n]*)/.exec(output);
+            if (!seen) { return; }
+            const key = `browser: ${seen[1]}`;
+            if (seen[2] === 'FAILED') { this.needsRerun.set(key, 'test'); this.checks.set(key, { kind: 'test', outcome: 'failed', detail: `browser check ${seen[1]}: ${seen[3]}` }); }
+            else { this.needsRerun.delete(key); this.checks.set(key, { kind: 'test', outcome: 'passed', detail: `browser check ${seen[1]}` }); }
+            return;
+        }
         if (tool.type !== 'get_diagnostics' && tool.type !== 'run_terminal') { return; }
         if (output.startsWith('Denied:')) { this.denied = true; return; }
         if (!this.files.size) { return; }
@@ -70,7 +79,7 @@ export class TurnChecks {
         }
         const tests = checks.find(check => check.kind === 'test');
         if (tests || checks.length) {
-            const note = tests ? `Test command passed (${tests.detail}).` : 'Static checks passed. No test run was confirmed.';
+            const note = !tests ? 'Static checks passed. No test run was confirmed.' : tests.detail.startsWith('browser check') ? `A ${tests.detail} passed.` : `Test command passed (${tests.detail}).`;
             return { status: 'passed', files, checks, note };
         }
         return { status: 'unverified', files, checks: [], note: this.denied

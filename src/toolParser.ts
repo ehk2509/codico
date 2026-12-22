@@ -71,14 +71,19 @@ export interface RememberTool {
     replaces?: string;
 }
 
+/** The CLI: how a dialog the step opens is answered (prompt, alert, confirm): text for a prompt, true to accept, false to dismiss. */
+export type DialogAnswer = string | boolean;
+
 export interface BrowserNavigateTool {
     type: 'browser_navigate';
     url: string;
+    dialog?: DialogAnswer;
 }
 
 export interface BrowserClickTool {
     type: 'browser_click';
     selector: string;
+    dialog?: DialogAnswer;
 }
 
 export interface BrowserTypeTool {
@@ -86,6 +91,7 @@ export interface BrowserTypeTool {
     selector: string;
     text: string;
     submit?: boolean;
+    dialog?: DialogAnswer;
 }
 
 export interface BrowserGetTextTool {

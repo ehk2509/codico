@@ -28,6 +28,7 @@ import { findMentions } from './tui/input';
 import { failoverReason } from './models';
 import { SandboxChoice, commandBox } from './sandbox';
 import { LanguageServer, LanguageServers } from './lsp';
+import { AppRunner } from '../appRunner';
 import type { DesktopTool, LspTool } from '../toolParser';
 import { nativeClarifyBlock } from '../nativeTools';
 import { isDocumentationFile } from '../agentEfficiency';
@@ -74,6 +75,26 @@ const DESKTOP_DEFINITION: NativeToolDefinition = {
     },
 };
 
+/** The CLI's own definitions where they differ from the editor's: what its tools do here. */
+function cliDefinition(tool: NativeToolDefinition): NativeToolDefinition {
+    if (tool.name === 'browser_screenshot') { return BROWSER_SCREENSHOT_DEFINITION; }
+    if (tool.name === 'app') { return { ...tool, description: APP_DESCRIPTION }; }
+    if (tool.name === 'browser_expect') { return { ...tool, description: BROWSER_EXPECT_CLI }; }
+    if (tool.name === 'browser_navigate' || tool.name === 'browser_click' || tool.name === 'browser_type') {
+        const schema = tool.inputSchema as { properties?: Record<string, unknown> };
+        return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, dialog: DIALOG_PROPERTY } } as NativeToolDefinition['inputSchema'] };
+    }
+    return tool;
+}
+
+const APP_DESCRIPTION = 'Start the project\'s app (a dev server) in the background, to check it in the browser: it keeps running until you stop it or Codico ends (run_terminal waits for a command to end, so it cannot). '
+    + 'action "start" needs command (e.g. "npm run dev -- --port 5173") and url (the local address it serves, e.g. http://localhost:5173); it waits until the address answers, and the browser may then open it. '
+    + '"logs" gives its recent output (where server errors show); "stop" ends it.';
+const BROWSER_EXPECT_CLI = 'Check the current browser page; Codico runs the check itself, waiting up to timeout_ms (5000) for the page to update after a step. '
+    + 'With selector and text: the element shows the text (or its field holds it). With text alone: the page shows it. With selector and state: visible, hidden, exists or absent. '
+    + 'Errors the page reported (console errors, uncaught exceptions) are given with the result. A passing check counts as verifying the change.';
+const DIALOG_PROPERTY = { description: 'The answer to a dialog this step opens: text answers a prompt(), true accepts a confirm(), false dismisses it. Without it, a prompt or confirm is dismissed and you are told what it asked.', anyOf: [{ type: 'string' }, { type: 'boolean' }] };
+
 /** The CLI's screenshot: also a comparison with a saved look of the page (browser.ts). */
 const BROWSER_SCREENSHOT_DEFINITION: NativeToolDefinition = {
     name: 'browser_screenshot',
@@ -114,7 +135,7 @@ const lspDefinition = (languages: string[]): NativeToolDefinition => ({
 
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
-const BROWSER_TOOLS = ['browser_navigate','browser_click','browser_type','browser_get_text','browser_screenshot','browser_close'];
+const BROWSER_TOOLS = ['browser_navigate','browser_click','browser_type','browser_get_text','browser_screenshot','browser_close','browser_expect'];
 export const KEY_FOR_PROVIDER: Record<string, string> = {
     anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', google: 'GOOGLE_API_KEY',
     groq: 'GROQ_API_KEY', deepseek: 'DEEPSEEK_API_KEY', mistral: 'MISTRAL_API_KEY',
@@ -278,6 +299,8 @@ export interface StandaloneConfig {
     project?: ProjectContext;
     mcp?: StdioMcp;
     browser?: CliBrowser;
+    /** Apps started with the app tool, shared by the agents of a session (default: the agent's own). */
+    apps?: AppRunner;
     /** Other applications' windows, read and acted on (--allow-desktop): the desktop tool. */
     desktop?: { run(tool: DesktopTool, signal: AbortSignal): Promise<string> };
     web?: CliWeb;
@@ -387,6 +410,8 @@ export class StandaloneAgent {
         if (config.commandTimeoutSeconds) { this.workspace.commandTimeoutMs = config.commandTimeoutSeconds * 1000; }
         this.budget = config.budget;
         this.autoReview = config.autoReview;
+        if (config.apps) { this.workspace.apps = config.apps; }
+        this.workspace.onApp = origin => this.config.browser?.allowOrigin(origin);
         if (config.sandbox && config.sandbox.setting !== 'off') { const choice = config.sandbox; this.workspace.sandbox = attended => commandBox(choice, this.workspace.cwd, attended); }
     }
 
@@ -441,6 +466,9 @@ export class StandaloneAgent {
         }
         if (permission !== 'all') {
             tools.delete('run_terminal'); tools.delete('get_diagnostics');
+        } else {
+            // A dev server that keeps running, to be checked in the browser (run_terminal waits for a command to end).
+            tools.add('app');
         }
         if (this.config.allowDelegation === false) { tools.delete('delegate'); }
         if (this.config.team) { tools.add('team'); }
@@ -456,7 +484,7 @@ export class StandaloneAgent {
 
     private definitions(): NativeToolDefinition[] {
         const available = this.available();
-        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)).map(tool => tool.name === 'browser_screenshot' ? BROWSER_SCREENSHOT_DEFINITION : tool), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : []), ...(available.has('desktop') ? [DESKTOP_DEFINITION] : [])];
+        return [...getNativeToolDefinitions().filter(tool => available.has(tool.name)).map(cliDefinition), ...(this.config.team ? [this.config.team.definition] : []), ...(available.has('lsp') ? [lspDefinition(this.config.languageServers!.languages())] : []), ...(available.has('desktop') ? [DESKTOP_DEFINITION] : [])];
     }
 
     private systemPrompt(): string {
@@ -1068,6 +1096,8 @@ export function toolArgument(tool: ToolCall): string {
     if (tool.type === 'mcp_call') { return `${tool.server}/${tool.tool}`; }
     if (tool.type === 'team') { return tool.action === 'start' ? `start ${teamLabel({ ...tool, name: tool.name ?? tool.role ?? tool.roleName })}` : tool.action === 'wait' ? `wait${tool.workers?.length ? ` for ${tool.workers.join(', ')}` : ''}` : teamLabel(tool); }
     if (tool.type === 'search_files') { return tool.pattern + (tool.glob ? ` in ${tool.glob}` : ''); }
+    if (tool.type === 'app') { return `${tool.action}${tool.action === 'start' && tool.url ? ` ${tool.url}` : ''}`; }
+    if (tool.type === 'browser_expect') { return tool.selector ? `${tool.selector}${tool.text !== undefined ? ` "${tool.text.slice(0, 60)}"` : tool.state ? ` ${tool.state}` : ''}` : `"${(tool.text ?? '').slice(0, 60)}"`; }
     if (tool.type === 'desktop') { return tool.action === 'open' ? `open ${tool.command ?? ''}` : `${tool.action}${tool.element ? ` ${tool.element}` : ''}${tool.text !== undefined ? ` "${tool.text.slice(0, 60)}"` : ''}${tool.window ? ` · ${tool.window}` : ''}`; }
     if (tool.type === 'lsp') { return `${tool.action}${tool.symbol ? ` ${tool.symbol}` : ''}${tool.newName ? ` → ${tool.newName}` : ''} · ${tool.file}${tool.line ? `:${tool.line}` : ''}`; }
     for (const key of ['command', 'filepath', 'dirpath', 'pattern', 'query', 'url', 'task', 'selector', 'content']) {
