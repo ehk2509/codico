@@ -127,8 +127,12 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       const download = start(t, { url: ollama.url, cwd, home: first, env, args: ['--ollama-url', ollama.url] });
       await download.until(/2\. With a free model on this computer/, 'the choices');
       await download.send('2');
-      await download.until(/has no model yet\. Download qwen2\.5-coder:7b\?/, 'the offer');
+      // The models offered depend on the computer: the test names its own.
+      await download.until(/This computer: \d+ GB of memory[\s\S]*Ollama has no model yet\. Which one should Codico download\?[\s\S]*Another model…/, 'the offer');
+      await download.type('Another');
       await download.send(KEYS.enter);
+      await download.until(/Its name in Ollama/, 'the question for its name');
+      await download.type('qwen2.5-coder:7b', KEYS.enter);
       await download.until(/40%[\s\S]*qwen2\.5-coder:7b is ready[\s\S]*How should Codico work/, 'the download');
       assert.equal(settings(first).model, 'ollama/qwen2.5-coder:7b');
       await download.send(KEYS.enter);

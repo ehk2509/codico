@@ -10,6 +10,7 @@ import { PROVIDER_KEYS, saveKey } from './commands/auth';
 import { localCommand } from './commands/local';
 import type { CommandContext } from './commands/context';
 import { ADD_KEY, CUSTOM_MODEL, OTHER_SERVER, isModel, modelChoices, ollamaModels, providerModels } from './models';
+import { Hardware, describeHardware, detectHardware, recommendModels } from './hardware';
 
 /** What the steps need from the terminal. */
 export interface SetupUi {
@@ -20,6 +21,8 @@ export interface SetupUi {
     secret(label: string): Promise<string | undefined>;
     /** For downloading a model with its progress. */
     context(ollamaUrl: string): CommandContext;
+    /** What this computer has (tests give their own). */
+    hardware?(): Promise<Hardware>;
 }
 
 /** The model chosen, and the local server it is on when that is another one now. */
@@ -37,8 +40,6 @@ const KEY_PROVIDERS: KeyProvider[] = [
     { id: 'xai', name: 'xAI (Grok)', page: 'https://console.x.ai' },
     { id: 'cerebras', name: 'Cerebras', page: 'https://cloud.cerebras.ai' },
 ];
-/** Small enough for most computers, and good at code. */
-const FIRST_LOCAL_MODEL = 'qwen2.5-coder:7b';
 
 async function typeId(ui: SetupUi): Promise<string | undefined> {
     ui.say(ui.p.gray('  For example ollama/llama3.2, direct:openai/gpt-6-sol, or an OpenRouter ID such as qwen/qwen3.8-27b'));
@@ -67,21 +68,36 @@ async function withKey(ui: SetupUi): Promise<SetupResult | undefined> {
 
 async function withOllama(ui: SetupUi, url: string): Promise<SetupResult | undefined> {
     const { p } = ui;
-    const found = await ollamaModels(url);
+    const [found, hardware] = await Promise.all([ollamaModels(url), (ui.hardware ?? (() => detectHardware()))()]);
+    // The models that run on this computer, the one to start with first.
+    const fitting = recommendModels(hardware).filter(item => item.fit !== 'no').sort((a, b) => Number(b.best) - Number(a.best));
+    const best = fitting[0];
     if (found instanceof Error) {
-        ui.say(`  1. Install Ollama from ${p.accent('https://ollama.com/download')} and start it.\n  2. Choose this again: Codico then downloads a model for you.\n`);
+        ui.say(`  1. Install Ollama from ${p.accent('https://ollama.com/download')} and start it.\n  2. Choose this again: Codico then downloads a model that suits this computer${best ? ` (${best.model.name}, ${best.model.size} GB)` : ''}.\n`);
+        ui.say(p.gray(`  This computer: ${describeHardware(hardware)}\n`));
         return undefined;
     }
     if (found.length) {
         const model = await pickModel(ui, 'Which local model?', found.map(name => ({ value: 'ollama/' + name, label: name, hint: 'runs on this computer' })));
         return model ? { model } : undefined;
     }
-    const download = await ui.pick({ title: `Ollama is running but has no model yet. Download ${FIRST_LOCAL_MODEL}?`,
-        choices: [{ value: true, label: 'Yes, download it', hint: 'about 5 GB' }, { value: false, label: 'No' }] });
-    if (!download) { return undefined; }
-    try { await localCommand(['pull', FIRST_LOCAL_MODEL], ui.context(url)); }
+    ui.say(p.gray(`  This computer: ${describeHardware(hardware)}`));
+    if (!fitting.length) {
+        ui.say(p.yellow('  No local model for code fits in this computer\'s memory: an API key, or your Claude Code or Codex login, works better here.'));
+        return undefined;
+    }
+    const chosen = await ui.pick<string>({
+        title: 'Ollama has no model yet. Which one should Codico download?', filter: true, maxVisible: 8,
+        choices: [...fitting.slice(0, 5).map(item => ({ value: item.model.name, label: `${item.best ? '★ ' : ''}${item.model.name}`,
+            hint: `${item.model.size} GB · ${item.fit === 'gpu' ? 'on the graphics card, fast' : item.model.moe ? 'on the processor, quick enough' : 'on the processor, slower'} · ${item.model.note}` })),
+        { value: CUSTOM_MODEL, label: 'Another model…', hint: 'any name from ollama.com/library' }],
+        footer: '★ suits this computer best · enter downloads it · esc goes back',
+    });
+    const name = chosen === CUSTOM_MODEL ? (await ui.ask(p.gray('  Its name in Ollama (for example llama3.2): ')))?.trim() : chosen;
+    if (!name) { return undefined; }
+    try { await localCommand(['pull', name], ui.context(url)); }
     catch (error) { ui.say(p.red(`  ${(error as Error).message}`)); return undefined; }
-    return { model: 'ollama/' + FIRST_LOCAL_MODEL };
+    return { model: 'ollama/' + name };
 }
 
 async function withServer(ui: SetupUi): Promise<SetupResult | undefined> {
@@ -105,10 +121,13 @@ export function followChoice(ui: SetupUi, chosen: string): Promise<SetupResult |
     return typeId(ui).then(model => model ? { model } : undefined);
 }
 
-/** Nothing here can run a model yet: ways to get one, until one is chosen or the person leaves (esc). */
-export async function setUpModel(ui: SetupUi, ollamaUrl: string): Promise<SetupResult | undefined> {
+/**
+ * Ways to get a model, until one is chosen or the person leaves (esc): on a first run, when nothing here can
+ * run one yet (`first`), and with codico setup.
+ */
+export async function setUpModel(ui: SetupUi, ollamaUrl: string, first = true): Promise<SetupResult | undefined> {
     const { p } = ui;
-    ui.say(`  ${p.bold('No model is set up on this computer yet.')} Codico works with any of these:\n`);
+    ui.say(first ? `  ${p.bold('No model is set up on this computer yet.')} Codico works with any of these:\n` : `  ${p.bold('Set up the model Codico uses.')} Any of these works:\n`);
     for (;;) {
         const way = await ui.pick<'key' | 'ollama' | 'login' | 'server' | 'id'>({ title: 'How do you want to run Codico?', choices: [
             { value: 'key', label: 'With an API key', hint: 'Anthropic, OpenAI, Google, OpenRouter… · paste it here' },

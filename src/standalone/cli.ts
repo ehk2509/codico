@@ -86,7 +86,8 @@ export const HELP = [
 '  codico mcp [list|add|remove|login|logout]',
 '                                    MCP servers of this project (local commands or http URLs)',
 '  codico auth [list|set|remove]     Save provider API keys (~/.codico/credentials.json)',
-'  codico local [list|pull|rm|use]   Models on this computer (Ollama)',
+'  codico local [list|recommend|bench|pull|rm|use]   Models on this computer (Ollama)',
+'  codico setup                      Choose how Codico runs: an API key, a local model, a login',
 '  codico skill [list|add|remove]    Install skills from a git repository (owner/repo)',
 '  codico update                     Update Codico (npm install, or pull and rebuild a checkout)',
 '  codico --version                  Print the version',
@@ -172,6 +173,8 @@ export interface CliOptions {
     /** Plan mode: read-only, every request produces a plan to approve. */
     plan:boolean;
     yes:boolean;
+    /** codico setup: the ways to run a model are offered before the chat starts. */
+    setup?:boolean;
     maxSteps:number;
     maxStepsExplicit:boolean;
     /** Reasoning effort sent to models that take one. */
@@ -222,13 +225,14 @@ export function parseCliArgs(argv:string[],parse:{stdinPrompt?:boolean}={}):CliO
     const subcommand=(SUBCOMMANDS as readonly string[]).includes(first)?first as Subcommand:undefined;
     const mode:CliOptions['mode']=subcommand??(first==='agent'||first==='run'?'agent':first==='doctor'?'doctor':first==='config'?'config'
         :first==='--version'||first==='-v'?'version':'chat');
-    if(['agent','chat','run','doctor','config',...SUBCOMMANDS].includes(first)){args.shift();}
+    if(['agent','chat','run','doctor','config','setup',...SUBCOMMANDS].includes(first)){args.shift();}
     const opts:CliOptions={
         mode,prompt:'',cwd:process.cwd(),model:process.env.CODICO_MODEL||DEFAULT_MODEL,
         modelExplicit:!!process.env.CODICO_MODEL,planModelExplicit:false,permissions:'read',permissionsExplicit:false,auto:false,plan:false,yes:false,maxSteps:50,maxStepsExplicit:false,effort:'medium',effortExplicit:false,
         ollamaUrl:'http://localhost:11434',ollamaUrlExplicit:false,
         json:false,help:false,noSession:false,allowMcp:false,allowBrowser:false,allowWeb:false,browserLocal:false,
         verbose:false,args:[],compaction:'auto',allowHooks:false,worktree:false,background:false,noStdin:false,team:false,
+        setup:first==='setup',
     };
     if(subcommand){
         // A subcommand parses its own arguments; only the global options are taken out here.
@@ -1675,11 +1679,13 @@ export async function main(argv:string[]):Promise<number> {
          * Let the user pick a model that works on this machine; returns true when the model changed.
          * `target: 'plan'`: the model that writes plans.
          */
-        const chooseModel=async(title:string,save:boolean,target:'model'|'plan'='model'):Promise<boolean>=>{
+        /** `wizard`: the ways to run a model (codico setup), also when models are there to choose from. */
+        const chooseModel=async(title:string,save:boolean,target:'model'|'plan'='model',wizard=false):Promise<boolean>=>{
             renderer.spinner.start('Looking for models');
             const choices=await modelChoices(target==='plan'?opts.planModel??opts.model:opts.model,opts.ollamaUrl).finally(()=>renderer.spinner.stop());
             let result:SetupResult|undefined;
-            if(choices.some(c=>isModel(c.value))){
+            if(wizard){result=await setUpModel(setupUi,opts.ollamaUrl,false);}
+            else if(choices.some(c=>isModel(c.value))){
                 const recent=[...new Set((store?.list()??[]).map(saved=>saved.model))].slice(0,5);
                 const shown=arrangeModels(choices,config.favoriteModels??[],recent);
                 const picked=await pick({title,choices:shown,maxVisible:12,filter:true,footer:'type to filter · enter chooses · tab marks a favourite · esc cancels',
@@ -1734,8 +1740,13 @@ export async function main(argv:string[]):Promise<number> {
         const remembered=opts.permissionsExplicit?undefined:normalizeMode(workspaceMode(opts.cwd));
         const askMode=!opts.permissionsExplicit;
         await themed;
-        if(problem||askMode){footer.print(welcomeName(p,version,terminalWidth(stdout)));}
-        if(problem){
+        if(problem||askMode||opts.setup){footer.print(welcomeName(p,version,terminalWidth(stdout)));}
+        if(opts.setup){
+            // codico setup: the ways to run a model, whatever is set up already; then it is done.
+            const chosen=await chooseModel('Which model should Codico use?',true,undefined,true);
+            say(chosen?p.gray(`  Start Codico with: codico   ·   codico doctor checks the rest`):p.gray('  Nothing was changed. codico setup takes you here again.'));
+            return 0;
+        }else if(problem){
             // What is wrong with the model matters to someone who chose it; a first run has not chosen one.
             if(config.model){say(p.yellow(`  ${problem}`));}
             await chooseModel('Which model should Codico use?',true);

@@ -414,10 +414,13 @@ Continuing a conversation shows the latest part of it again, and `/rewind`, `/un
 ### API keys, local models, MCP servers and skills
 
 ```sh
+codico setup                    # choose how Codico runs: an API key, a free local model, a login, another server
 codico auth                     # choose a provider and type its key (hidden); saved in ~/.codico/credentials.json
 codico auth set deepseek <key>  ·  codico auth list  ·  codico auth remove deepseek
 
 codico local                    # models on the local server (Ollama, or any OpenAI-compatible server)
+codico local recommend          # what this computer has, and the models that suit it
+codico local bench qwen2.5-coder:7b   # how fast it reads and writes here, and whether it calls tools
 codico local pull qwen2.5-coder:7b    # download into Ollama, with progress
 codico local use qwen2.5-coder:7b     # make it the default model
 codico local rm qwen2.5-coder:7b
@@ -435,6 +438,20 @@ codico update                   # the latest npm release, or pull and rebuild a 
 
 Saved keys are used when the environment has none (an environment variable wins). The key file is readable only by
 you. Skills are instructions the agent reads: look through what you install.
+
+**Which local model?** `codico local recommend` looks at the computer: its memory, and its graphics cards with their
+own memory (NVIDIA through `nvidia-smi`, AMD and Intel on Linux, Apple's shared memory, Windows' video controllers).
+It lists the models for code that run on it, fast on the graphics card or slower on the processor, marks the one to
+start with, and names those that are too large. On a processor, a mixture of experts such as `qwen3-coder:30b` is
+quick enough where it fits, since few of its weights work at a time. The first-run setup and `codico setup` offer the
+same choice when Ollama has no model yet, and `codico doctor` names the model that suits the computer.
+`codico local bench` loads a model and measures it:
+- the time it takes to load, and how much of it is on the graphics card;
+- how fast it reads a prompt and writes an answer, in tokens a second;
+- whether it calls tools natively;
+- a verdict: 20 tokens a second or more is fast enough to work with.
+
+With another server (LM Studio, llama.cpp), it measures the time to the first word and the speed after it.
 
 **MCP servers** can be local commands (stdio) or remote URLs (streamable HTTP; `${VARIABLE}` in a header is read from
 the environment). They start with `--allow-mcp`, or from the chat: `/mcp` offers to start the folder's servers. Each

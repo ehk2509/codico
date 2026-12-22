@@ -1,6 +1,7 @@
 /** `codico doctor`: checks the environment the CLI needs and says how to fix what is missing. */
 import { sandboxMissing } from './sandbox';
 import { serverPrograms } from './lsp';
+import { describeHardware, detectHardware, recommendModels } from './hardware';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -40,6 +41,10 @@ export async function runDoctor(model: string, ollamaUrl: string, cwd: string): 
     const rgVersion = rg ? spawnSync(rg, ['--version'], { encoding: 'utf8', timeout: 4000, windowsHide: true }).stdout?.split('\n')[0]?.trim() : '';
     const confined = await sandboxMissing();
     checks.push({ name: 'Sandbox', status: confined ? 'warn' : 'ok', detail: confined ? `commands that run without asking are not confined: ${confined}` : `commands that run without asking run in the ${process.platform === 'darwin' ? 'macOS sandbox' : 'bubblewrap sandbox'}` });
+    // What this computer can run, and the local model that suits it.
+    const hardware = await detectHardware();
+    const suited = recommendModels(hardware).find(item => item.best);
+    checks.push({ name: 'Hardware', status: 'ok', detail: `${describeHardware(hardware)} · ${suited ? `local models: ${suited.model.name} suits it (codico local recommend)` : 'local models for code do not fit: use an API key'}` });
     // Language servers check each change and find definitions and uses: missing ones of the project's languages are named.
     const servers = serverPrograms(cwd);
     const installed = servers.filter(server => server.program);
