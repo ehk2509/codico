@@ -308,6 +308,28 @@ v6's verifier for stream-resume-overlap followed only *exported* functions writt
 - both Haiku solutions pass;
 - both Haiku solutions **fail** once their `agentProvider.ts` wiring is removed.
 
+### Codico against Claude Code on v8 (2026-12-22): 28/30 against 26/30, same model
+
+Claude Code 2.1.353 ran the 30 tasks with Claude Haiku 5.5 (`--agent claude-code --model claude-haiku-5-5`), one after another on a workstation, at its default effort, signed in with a Claude subscription, and without the user's own settings, hooks and MCP servers (`--setting-sources project,local --strict-mcp-config --no-session-persistence`). It is set against Codico's run on the final v8 above, with `node scripts/eval/compare.js`.
+
+| Measure | Codico | Claude Code |
+|---|---|---|
+| Task success (pass@1) | **28/30** | **26/30** |
+| Regression-free (verified successes) | 28/28 | 26/26 |
+| Edit precision (verified successes) | 28/28 | 26/26 |
+| False completion | 1 of 16 claims | 3 of 26 claims |
+| Steps per task (median) | 23 | 13 |
+| Tool calls per task (median) | 35.5 | 12 |
+| Minutes per task (median) | 2.5 | 0.8 |
+| Tokens per verified success | 955,383 | 495,959 |
+| Cost per verified success | $0.036 (charged by OpenRouter) | $0.019 (Claude Code's own figure at API prices) |
+
+- Codico solved two tasks Claude Code missed, and solved each in all three of its runs that day: agent-unfulfilled-action (Claude Code's detector misses the test's announcement that names a file in backticks, though it catches the three the request quotes) and tools-edit-nested-fences (the four-backtick workaround). Claude Code solved none that Codico missed. With one run each, a split of 2 to 0 is not significant (sign test p = 0.5).
+- Both missed projection-current-reads and tools-write-nested-fences, in the same ways. Claude Code presented three of its four failures as done; Codico one of its two.
+- Claude Code took about half the steps, tokens and cost of Codico, and a third of its time per task, which ran on a different machine. Codico's extra steps are mostly its own checks: acceptance criteria, the request check and the independent review.
+- Test verification and recovery are left out of this table: the recorder finds a change only through Claude Code's file tools, and Claude Code also edited files with Bash scripts. Six of its runs left no record although they changed files, so its figures (15/30 and 4/5) understate what it ran.
+- These are Codico's own tasks, and Codico's checks were tuned on this suite in October: home ground for Codico.
+
 ### Claude Haiku 5.5 on v7 (2026-12-22): 25/30, and the corrections in v8
 
 All 30 tasks ran on `anthropic/claude-haiku-5.5`, as 15 workflow runs of 2 tasks, on main at 2859837 (Codico 0.17.0 and the changes since).
