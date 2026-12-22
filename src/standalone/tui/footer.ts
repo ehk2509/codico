@@ -188,6 +188,12 @@ export class Footer {
     /** The row of the side panel at this place of the screen (both count from 1), or undefined. */
     panelRow(x: number, y: number): number | undefined { return this.panelShown && x > this.full.width + 2 ? y - 1 : undefined; }
 
+    /** The column is the panel's edge (the line between it and the transcript), give or take one. */
+    panelEdge(x: number): boolean { return this.panelShown && Math.abs(x - (this.full.width + 2)) <= 1; }
+
+    /** The panel's width changed: everything is laid out again, as after a change of size. */
+    relayout(): void { this.full.invalidate(); this.onResize(); }
+
     private get rows(): number { return Math.max(FIXED_ROWS + 4, this.out.rows || 24); }
 
     /** The terminal's own width. In the wide layout, what prints to the streams is told the width of its column. */

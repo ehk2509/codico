@@ -160,6 +160,7 @@ export function page(input: KeyInput, out: PagerScreen, paint: Paint, content: P
             if (next !== undefined) { goTo(next); } else { draw(); }
         };
         const onMouse = (event: MouseEvent): void => {
+            if (event.kind === 'release') { return; }
             if (event.kind !== 'press') { scroll(top + (event.kind === 'up' ? -3 : 3)); return; }
             const row = rows[top + event.y - 2];
             // A click on a step or a file is Tab and Enter in one.

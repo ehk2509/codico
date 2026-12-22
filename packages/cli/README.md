@@ -44,7 +44,7 @@ You need Node.js 20 or later. You don't need an editor or a Codico account. To t
 | Feature | What you get |
 | --- | --- |
 | **Your choice of model** | Run a local model, use your own API key, or use the Claude Code or Codex login you already have. Switch with `/model` during a conversation. |
-| **Private if you want it** | With a model on your computer, your code isn't sent to a cloud model. Codico collects no telemetry. |
+| **Private if you want it** | With a model on your computer, your code isn't sent to a cloud model. `codico local recommend` finds the models your computer runs well, and `codico local bench` measures them. Codico collects no telemetry. |
 | **You approve changes** | You see the diff before a file changes and the command before it runs. Approve it, edit it, or say what to do instead. |
 | **You see what happens** | A command's output appears as it runs. Diagrams in answers are drawn right in the terminal. When a decision is yours, Codico asks and gives you answers to choose from. |
 | **Easy to go back** | `/undo` puts files back. `/rewind` takes the files and the conversation back to an earlier request. Both need git installed. |

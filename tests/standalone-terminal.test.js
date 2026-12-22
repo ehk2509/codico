@@ -127,8 +127,12 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       const download = start(t, { url: ollama.url, cwd, home: first, env, args: ['--ollama-url', ollama.url] });
       await download.until(/2\. With a free model on this computer/, 'the choices');
       await download.send('2');
-      await download.until(/has no model yet\. Download qwen2\.5-coder:7b\?/, 'the offer');
+      // The models offered depend on the computer: the test names its own.
+      await download.until(/This computer: \d+ GB of memory[\s\S]*Ollama has no model yet\. Which one should Codico download\?[\s\S]*Another model…/, 'the offer');
+      await download.type('Another');
       await download.send(KEYS.enter);
+      await download.until(/Its name in Ollama/, 'the question for its name');
+      await download.type('qwen2.5-coder:7b', KEYS.enter);
       await download.until(/40%[\s\S]*qwen2\.5-coder:7b is ready[\s\S]*How should Codico work/, 'the download');
       assert.equal(settings(first).model, 'ollama/qwen2.5-coder:7b');
       await download.send(KEYS.enter);
@@ -508,6 +512,13 @@ test('the chat in a terminal', { concurrency: 4 }, async t => {
       await session.send(`\x1b[<0;110;${row}M\x1b[<0;110;${row}m`);
       await session.shows(/^● Changes in this conversation/, 'the same by a click');
       await session.send(KEYS.esc);
+      // The panel's edge, dragged to the left: a wider panel, kept for the next sessions.
+      const edgeBefore = edge[0];
+      await session.send(`\x1b[<0;${edgeBefore + 1};5M\x1b[<0;${edgeBefore - 19};5m`);
+      await session.shows(/panel: \d+% of the width/, 'the new width');
+      const edgeAfter = session.screen().map(text => text.indexOf('│ ', 40)).filter(at => at >= 0)[0];
+      assert.ok(edgeAfter < edgeBefore - 10, `the edge moved from ${edgeBefore} to ${edgeAfter}`);
+      assert.match(fs.readFileSync(path.join(home, '.codico', 'config.json'), 'utf8'), /"panelWidth": ?\d+/);
       // A narrower terminal has no room for the panel, and shows the same in full screen.
       await session.resize({ columns: 90, rows: 24 });
       await session.shows(/Made it\.[\s\S]*─{89}\nagent ❯/, 'one column');

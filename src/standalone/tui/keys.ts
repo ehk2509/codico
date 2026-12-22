@@ -14,7 +14,8 @@ import { EventEmitter } from 'node:events';
 export interface Key { name?: string; ctrl?: boolean; meta?: boolean; shift?: boolean; sequence?: string }
 export type KeyHandler = (text: string | undefined, key: Key) => boolean;
 /** A click or a turn of the wheel, at a column and row that count from 1. */
-export interface MouseEvent { kind: 'press' | 'up' | 'down'; x: number; y: number }
+/** `press` and `release` of the left button (a drag is one, then the other), `up` and `down` of the wheel. */
+export interface MouseEvent { kind: 'press' | 'release' | 'up' | 'down'; x: number; y: number }
 
 /** The part of readline's Interface the router edits: its line buffer and cursor. */
 export interface EditableLine { line: string; cursor: number }
@@ -165,7 +166,7 @@ export class KeyRouter {
         this.pointer = undefined;
         if (sequence !== 'M' && sequence !== 'm') { return false; }
         // 64 and 65 are the wheel; the lowest bits 0 the left button; "m" lets it go.
-        const kind = button >= 64 ? (button & 1 ? 'down' : 'up') : sequence === 'M' && (button & 3) === 0 && !(button & 32) ? 'press' : undefined;
+        const kind = button >= 64 ? (button & 1 ? 'down' : 'up') : (button & 3) === 0 && !(button & 32) ? (sequence === 'M' ? 'press' : 'release') : undefined;
         if (!kind || button > 95) { return true; }
         const event: MouseEvent = { kind, x, y };
         if (this.blocked()) { this.source.emit('mouse', event); } else { this.mouse(event); }
