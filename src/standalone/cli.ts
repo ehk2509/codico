@@ -392,6 +392,7 @@ const COMMAND_INFO:{name:string;description:string;arg?:string}[]=[
     {name:'/resume',description:'Go back to an earlier conversation'},
     {name:'/undo',description:'Put files back as they were before the last request'},
     {name:'/redo',description:'Take back the last /undo'},
+    {name:'/web',description:'Let Codico search the web and read pages, or not, for this session (/web on, /web off)'},
     {name:'/rewind',description:'Go back to before an earlier request: files, conversation or both (esc esc)'},
     {name:'/timeline',description:'What each request did and how long each step took; go back to one (r)'},
     {name:'/permissions',description:'Choose what Codico may do without asking'},
@@ -1178,6 +1179,8 @@ export async function main(argv:string[]):Promise<number> {
 
     let browser:CliBrowser|undefined;
     let desktop:CliDesktop|undefined;
+    /** Where web searches go: the person's settings, read at each search. */
+    const webChoice=()=>({engine:config.webSearch??'auto',searxngUrl:config.searxngUrl});
     /** Dev servers started with the app tool: one for the session, whichever agent started them. */
     const apps=new AppRunner();
     let web:CliWeb|undefined;
@@ -1289,7 +1292,7 @@ export async function main(argv:string[]):Promise<number> {
         }
         if(opts.allowBrowser){browser=new CliBrowser(approve,opts.browserPath??process.env.CODICO_CHROME_PATH,opts.browserLocal,opts.cwd);}
         if(opts.allowDesktop){desktop=new CliDesktop(approve);process.once('exit',()=>desktop?.stopAll());}
-        if(opts.allowWeb){web=new CliWeb(approve);}
+        if(opts.allowWeb){web=new CliWeb(approve,webChoice);}
         // Other agents, led by this one (/team, --team): each that writes works in a copy of the project.
         let teaming=opts.mode==='agent'&&opts.team;
         /** The model for a kind of work: the main one, unless one is set for it. */
@@ -2153,7 +2156,7 @@ export async function main(argv:string[]):Promise<number> {
                 ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
-                ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],['apps',apps.origins.join(', ')||'none running'],['desktop',opts.allowDesktop?'on: other windows, each step asked unless allowed':'off (--allow-desktop)'],
+                ['web',opts.allowWeb&&web?`on · ${web.describe()}`:'off (/web turns it on)'],['browser',opts.allowBrowser?'on':'off'],['apps',apps.origins.join(', ')||'none running'],['desktop',opts.allowDesktop?'on: other windows, each step asked unless allowed':'off (--allow-desktop)'],
                 ['mcp',mcp?`${mcp.tools.length} tools`:'off'],['verbose',opts.verbose?'on':'off'],
                 ['config',configFile()],
             ];
@@ -2506,7 +2509,7 @@ export async function main(argv:string[]):Promise<number> {
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
-            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',panelWidth:config.panelWidth===undefined?'about 28%':`${config.panelWidth}%`,
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',webSearch:config.webSearch??'auto',searxngUrl:config.searxngUrl??'not set',panelWidth:config.panelWidth===undefined?'about 28%':`${config.panelWidth}%`,
             tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
@@ -2519,7 +2522,7 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='theme'){await chooseTheme('');return;}
             if(name==='layout'){await chooseLayout('');return;}
             if(/Model$/.test(name)||name==='fallback'){await modelsMenu();return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false'],languageServers:['ask','auto','off'],autoReview:['on','off']}[name as string];
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false'],languageServers:['ask','auto','off'],autoReview:['on','off'],webSearch:['auto','duckduckgo','brave','searxng']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();
@@ -2975,6 +2978,17 @@ export async function main(argv:string[]):Promise<number> {
             }
             if(command==='/settings'){await settingsMenu(rest);continue;}
             if(command==='/status'){status();continue;}
+            if(command==='/web'){
+                // The web tools for this session: the agent is made again with them, or without.
+                const wanted=rest==='on'?true:rest==='off'?false:!opts.allowWeb;
+                if(rest&&!['on','off'].includes(rest)){say(p.yellow('  /web takes on or off, or nothing to switch.'));continue;}
+                opts.allowWeb=wanted;
+                web=wanted?(web??new CliWeb(approve,webChoice)):undefined;
+                agent=makeAgent(agent!.history);
+                if(wanted){say(`  ${p.green(SYMBOLS.check)} Web on: Codico can search (${web!.describe()}) and read pages. ${p.gray('Each request asks first; a on one allows them for this session.')}`);}
+                else{say(`  ${p.green(SYMBOLS.check)} Web off: Codico cannot search or read pages.`);}
+                continue;
+            }
             if(command==='/verbose'){opts.verbose=!opts.verbose;renderer.verbose=opts.verbose;stdout.write(`  Verbose tool output ${opts.verbose?'on':'off'}\n`);continue;}
             if(command==='/cost'){
                 const cost=usage.costUsd?`$${usage.costUsd.toFixed(4)}`:opts.model.startsWith('ollama/')?'$0 (runs on this computer)':'cost not reported by this provider';

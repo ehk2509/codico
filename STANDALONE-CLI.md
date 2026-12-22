@@ -374,6 +374,7 @@ skips it (for a CI runner that leaves standard input open).
 | `--mcp-config <file>` | Read the MCP servers from this file instead of `.mcp.json` (with `--allow-mcp`) |
 | `--browser-path <file>` | The Chrome or Chromium program that `--allow-browser` uses |
 | `--allow-desktop` | Let Codico read and use other applications' windows; each step asks (see Desktop control) |
+| `--allow-web` | Let Codico search the web and read pages; each request asks (`/web` does the same in the chat) |
 
 ### Background jobs and schedules
 
@@ -660,6 +661,37 @@ come from a language server where one is installed ([Language servers](#language
 falls back to a lexical search. Therefore, this is not complete VS Code feature parity.
 
 For browser automation, private-network and localhost navigation are disabled by default. Pass `--allow-browser --browser-local` only for trusted local development servers; browser interactions still require approval.
+
+**Web search.** `codico --allow-web`, or `/web` in the chat (`/web off` takes it back), gives the agent `web_search`
+and `fetch_url`, to read official docs and package pages instead of relying on memory. Each request asks first; `a` on one
+allows them for the session. Searching is free:
+
+| Engine | How to use it |
+| --- | --- |
+| DuckDuckGo | The default: no key, no setup. It sometimes declines automated searches. |
+| SearXNG | A search engine you run yourself, free and without a key, which asks many others: `codico config set searxngUrl http://localhost:8888` |
+| Brave Search | An API key in `BRAVE_SEARCH_API_KEY` (Brave has had a free plan with a monthly quota) |
+
+`webSearch` chooses one (`codico config set webSearch searxng`); on `auto`, the default, a search goes to your SearXNG
+if its address is set, else to Brave if there is a key, else to DuckDuckGo. `/status` says where searches go.
+
+To run SearXNG with Docker, allow its JSON format, which is off by default, then start it:
+
+```sh
+mkdir -p ~/searxng && cat > ~/searxng/settings.yml <<'YAML'
+use_default_settings: true
+server:
+  secret_key: "change-me-to-something-random"
+  limiter: false
+search:
+  formats: [html, json]
+YAML
+docker run -d --name searxng -p 8888:8080 -v ~/searxng:/etc/searxng searxng/searxng
+codico config set searxngUrl http://localhost:8888
+```
+
+Codico reaches your SearXNG at that address even on this machine; fetching a page still refuses local addresses. In
+VS Code, set `codico.webSearch` to `searxng` and `codico.searxngUrl` to its address.
 
 **Checking a web app.** With commands allowed and `--allow-browser`, the agent can check its work in the page:
 

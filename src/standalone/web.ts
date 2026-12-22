@@ -2,7 +2,8 @@
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { resolvePublicHttpUrl } from '../networkSecurity';
-import { searchRequest, parseDuckDuckGo, parseBrave, renderResults, duckDuckGoRefused } from '../webSearch';
+import { SEARXNG_JSON_OFF, SearchEngine, duckDuckGoRefused, engineName, parseBrave, parseDuckDuckGo, parseSearxng, renderResults, searchRequest, searxngBase } from '../webSearch';
+import { fetchInstance } from '../searchInstance';
 import { wrapUntrusted } from '../untrustedContent';
 import type { CliApproval } from './nodeWorkspace';
 import type { ToolCall } from '../toolParser';
@@ -53,8 +54,30 @@ function readable(html: string): string {
         .replace(/[ \t]{2,}/g,' ').replace(/\n{3,}/g,'\n\n').trim().slice(0,12000);
 }
 
+/** The engine the person chose (auto: their SearXNG if set, else Brave with a key, else DuckDuckGo), and their SearXNG's address. */
+export interface SearchChoice { engine: 'auto' | SearchEngine; searxngUrl?: string }
+
 export class CliWeb {
-    constructor(private readonly approve:CliApproval) {}
+    /** `choice` is read at each search, so a change of setting applies at once. */
+    constructor(private readonly approve:CliApproval, private readonly choice:()=>SearchChoice=()=>({engine:'auto'})) {}
+
+    /** Where a search goes now, or why it cannot go anywhere. */
+    engine(): { engine: SearchEngine; base?: string; key?: string } | string {
+        const { engine, searxngUrl } = this.choice();
+        const base = searxngBase(searxngUrl ?? process.env.SEARXNG_URL);
+        const key = process.env.BRAVE_SEARCH_API_KEY?.trim() || undefined;
+        if (engine === 'searxng') { return base ? { engine, base } : 'SearXNG is chosen but its address is not set: codico config set searxngUrl http://localhost:8888'; }
+        if (engine === 'brave') { return key ? { engine, key } : 'Brave Search is chosen but BRAVE_SEARCH_API_KEY is not set'; }
+        if (engine === 'duckduckgo') { return { engine }; }
+        return base ? { engine: 'searxng', base } : key ? { engine: 'brave', key } : { engine: 'duckduckgo' };
+    }
+
+    /** The engine in a few words, for /status and /web. */
+    describe(): string {
+        const chosen = this.engine();
+        return typeof chosen === 'string' ? chosen : `${engineName(chosen.engine)}${chosen.base ? ` at ${chosen.base}` : ''}`;
+    }
+
     async execute(tool:ToolCall, signal:AbortSignal):Promise<string> {
         if(tool.type==='fetch_url'){
             await resolvePublicHttpUrl(tool.url);
@@ -64,18 +87,25 @@ export class CliWeb {
             return wrapUntrusted('web '+tool.url,readable(await download(tool.url,{},signal)));
         }
         if(tool.type==='web_search'){
-            if(!await this.approve('command','Search the web for '+tool.query.slice(0,400))){
+            const chosen=this.engine();
+            if(typeof chosen==='string'){ return `Web search is not available: ${chosen}.`; }
+            const {engine,base,key}=chosen;
+            if(!await this.approve('command',`Search the web for ${tool.query.slice(0,400)} (sent to ${engineName(engine)}${base?` at ${base}`:''})`)){
                 return 'Denied: web search was not approved';
             }
-            const key=process.env.BRAVE_SEARCH_API_KEY;
-            const engine=key?'brave':'duckduckgo';
-            const {url,headers}=searchRequest(engine,tool.query,key);
-            const body=await download(url,headers,signal);
-            if(engine==='duckduckgo'&&duckDuckGoRefused(body)){
-                return 'Web search was declined by DuckDuckGo. Set BRAVE_SEARCH_API_KEY to use Brave.';
+            const {url,headers}=searchRequest(engine,tool.query,key,base);
+            let body:string;
+            try { body=engine==='searxng'?await fetchInstance(url,headers,15_000,signal):await download(url,headers,signal); }
+            catch(error){
+                if(engine!=='searxng'){ throw error; }
+                const message=(error as Error).message;
+                return /HTTP 403/.test(message)?SEARXNG_JSON_OFF:`SearXNG at ${base} did not answer (${message}). Is it running?`;
             }
-            const results=engine==='brave'?parseBrave(body):parseDuckDuckGo(body);
-            return wrapUntrusted('web search',renderResults(results).slice(0,12000));
+            if(engine==='duckduckgo'&&duckDuckGoRefused(body)){
+                return 'Web search was declined by DuckDuckGo (it does this to automated searches at times). A search engine of your own avoids it: codico config set searxngUrl <your SearXNG address>; or set BRAVE_SEARCH_API_KEY for Brave.';
+            }
+            const results=engine==='brave'?parseBrave(body):engine==='searxng'?parseSearxng(body):parseDuckDuckGo(body);
+            return wrapUntrusted(`web search (${engineName(engine)})`,renderResults(results).slice(0,12000));
         }
         return 'Web tool unavailable';
     }

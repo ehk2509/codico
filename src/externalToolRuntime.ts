@@ -6,7 +6,8 @@ import {
     FetchUrlTool, WebSearchTool, GetDiagnosticsTool, McpCallTool, LspSymbolTool, DebugGetVariablesTool,
 } from './toolParser';
 import { fetchPublicRaw, fetchPublicText } from './urlFetcher';
-import { duckDuckGoRefused, engineName, parseBrave, parseDuckDuckGo, renderResults, SearchEngine, searchRequest } from './webSearch';
+import { duckDuckGoRefused, engineName, parseBrave, parseDuckDuckGo, renderResults, SearchEngine, searchRequest, parseSearxng, searxngBase, SEARXNG_JSON_OFF } from './webSearch';
+import { fetchInstance } from './searchInstance';
 import { resolveSymbol } from './symbolProvider';
 import { ExtensionMessage } from './chatProtocol';
 import { isWorkspaceUriAllowed, resolveWorkspaceToolPath } from './workspaceSecurity';
@@ -195,25 +196,29 @@ export class ExternalToolRuntime {
         };
         const setting = vscode.workspace.getConfiguration('codico').get<string>('webSearch', 'duckduckgo');
         if (setting === 'off') { return fail('Web search is turned off (the codico.webSearch setting). Ask the user for an address, or work from what is in the workspace.'); }
-        const engine: SearchEngine = setting === 'brave' ? 'brave' : 'duckduckgo';
+        const engine: SearchEngine = setting === 'brave' ? 'brave' : setting === 'searxng' ? 'searxng' : 'duckduckgo';
         const key = engine === 'brave' ? (await this.searchKey?.())?.trim() : undefined;
         if (engine === 'brave' && !key) { return fail('Brave Search is selected but no key is set. The user can set one with "Codico: Set Web Search Key", or choose DuckDuckGo in the codico.webSearch setting.'); }
+        const base = engine === 'searxng' ? searxngBase(vscode.workspace.getConfiguration('codico').get<string>('searxngUrl', '')) : undefined;
+        if (engine === 'searxng' && !base) { return fail('SearXNG is selected but codico.searxngUrl is not set to its address (e.g. http://localhost:8888).'); }
         // The words of the query leave the machine: asked like any other request to the outside
         if (!await this._confirmExternalAction('search the web', `"${tool.query}"\n\nThe query is sent to ${engineName(engine)}.`)) {
             return `[web_search: ${tool.query}] Denied by user`;
         }
         try {
-            const request = searchRequest(engine, tool.query, key);
-            const body = await fetchPublicRaw(request.url, request.headers);
+            const request = searchRequest(engine, tool.query, key, base);
+            // One's own SearXNG is often on this machine: only its configured address is reached.
+            const body = engine === 'searxng' ? await fetchInstance(request.url, request.headers) : await fetchPublicRaw(request.url, request.headers);
             if (engine === 'duckduckgo' && duckDuckGoRefused(body)) {
                 return fail('DuckDuckGo declined the request (it does this to automated searches at times). Try again later, or the user can switch to Brave Search with a key in the codico.webSearch setting.');
             }
-            const results = engine === 'brave' ? parseBrave(body) : parseDuckDuckGo(body);
+            const results = engine === 'brave' ? parseBrave(body) : engine === 'searxng' ? parseSearxng(body) : parseDuckDuckGo(body);
             this._post({ type: 'toolResult', id: msgId, tool: 'web_search', label: `${label} \u2014 ${results.length} result${results.length === 1 ? '' : 's'}`, success: true });
             return `[web_search: ${tool.query}] ${engineName(engine)}\n${this._untrusted(`web search results from ${engineName(engine)}`, renderResults(results))}`;
         } catch (err: unknown) {
             const message = err instanceof Error ? err.message : String(err);
-            return fail(/^HTTP 4(?:01|03)$/.test(message) && engine === 'brave' ? 'Brave Search refused the key. The user can set another with "Codico: Set Web Search Key".' : message);
+            return fail(/^HTTP 4(?:01|03)$/.test(message) && engine === 'brave' ? 'Brave Search refused the key. The user can set another with "Codico: Set Web Search Key".'
+                : engine === 'searxng' ? (/^HTTP 403$/.test(message) ? SEARXNG_JSON_OFF : `SearXNG at ${base} did not answer (${message}). Is it running?`) : message);
         }
     }
 

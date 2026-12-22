@@ -16,6 +16,7 @@ export type { StandaloneConfig, StandaloneEvent } from './agent';
 export type { CliOptions } from './cli';
 export type { SavedSession } from './sessions';
 export { CliWeb } from './web';
+export { searxngBase, searchRequest, parseSearxng, SEARXNG_JSON_OFF } from '../webSearch';
 export { TranscriptRenderer, colorDiff, summarizeResult, toolLabel } from './tui/renderer';
 export { MarkdownStream, renderInline, highlightCode } from './tui/markdown';
 export { painter, detectColor, stripAnsi, sanitize } from './tui/ansi';
