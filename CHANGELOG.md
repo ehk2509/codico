@@ -9,6 +9,10 @@ All notable changes to Codico will be documented in this file.
 - **Web search with SearXNG**, a free search engine you run yourself: `codico config set searxngUrl http://localhost:8888` in the CLI, `codico.webSearch: searxng` with `codico.searxngUrl` in VS Code. In the CLI, `webSearch` chooses the engine; on `auto`, a search goes to your SearXNG if set, else Brave with a key, else DuckDuckGo. When DuckDuckGo declines a search, Codico points to SearXNG.
 - Standalone CLI, **`/web`**: turn web search and page reading on or off during a conversation (`/web on`, `/web off`), without restarting with `--allow-web`. `/status` says where searches go.
 
+### Fixed
+
+- Standalone CLI: a test or build that ran in the sandbox (Auto mode, where the sandbox is available, such as Linux with bubblewrap) counted as one that did not finish, so after each edit the agent was told its passing check had failed and did the work again. It now counts with its exit code; a command that timed out or was stopped still did not finish.
+
 ## 0.17.0 - 2026-12-22
 
 ### Added
