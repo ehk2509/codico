@@ -9,6 +9,9 @@ const path = require('node:path');
 const m = require('../dist/standalone.js');
 
 const p = m.painter(false);
+/** The console's own symbols: Windows' classic console has plain ones. */
+const S = m.SYMBOLS;
+const esc = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const T = Date.UTC(2026, 11, 22, 10, 0, 0);
 const plainKey = name => ({ name, ctrl: false, meta: false, shift: false });
 
@@ -46,15 +49,15 @@ test('/timeline shows each request with its time, length and tokens, and its ste
   const view = m.timelineView(conversation(), { paint: p, copy: () => {}, time: () => '10:00' });
   assert.equal(view.title(), '● Timeline · 2 requests · 3 steps · 58s of work · 12.3k tokens');
   const rows = view.rows(110, undefined).map(row => row.text);
-  assert.match(rows[0], /^ ▾ ❯ fix the parser\s+10:00 · 48s · 12\.3k tokens$/);
+  assert.match(rows[0], new RegExp(`^ ${esc(S.open)} ${esc(S.prompt)} fix the parser\\s+10:00 · 48s · 12\\.3k tokens$`));
   const command = rows.find(row => row.includes('Bash(npm test)'));
-  assert.match(command, /^ ▸ 0:06  ✗ Bash\(npm test\)  Exited with code 1\s+12s  ▕\s*█+\s*▏$/);
+  assert.match(command, new RegExp(`^ ${esc(S.folded)} 0:06  ${esc(S.cross)} Bash\\(npm test\\)  Exited with code 1\\s+12s  ▕\\s*█+\\s*▏$`));
   // Where the command ran: 6 s into 48, for 12.4 s.
   const cells = command.slice(command.indexOf('▕') + 1, command.indexOf('▏'));
   assert.equal(cells.length, 40);
   assert.equal(cells.indexOf('█'), 5);
   assert.equal(cells.split('█').length - 1, 10);
-  assert.ok(rows.some(row => /^\s+0:20  ⎿ Review: 1 problem$/.test(row)));
+  assert.ok(rows.some(row => new RegExp(`^\\s+0:20  ${esc(S.branch)} Review: 1 problem$`).test(row)));
   assert.ok(rows.some(row => /^\s+- src\/parser\.ts: empty input still throws$/.test(row)));
   assert.ok(rows.some(row => /^\s+0:48  answered: The parser now reads empty input\.$/.test(row)));
   // A narrow screen leaves the bars out.
@@ -104,7 +107,7 @@ test('what the agent did is recorded with its time: steps, answers, reviews, che
   assert.ok(answer.kind === 'codico' && answer.at);
   // The conversation view shows the notes too.
   const rows = m.conversationView(talk, { paint: p, toolNames: new Set(), copy: () => {} }).rows(80, undefined).map(row => row.text);
-  assert.ok(rows.some(row => /⎿  Review: 1 problem$/.test(row)));
+  assert.ok(rows.some(row => row.endsWith(`${S.branch}  Review: 1 problem`)));
 });
 
 test('the timeline is saved with the conversation and comes back when it is continued, its requests still in place', t => {
@@ -145,7 +148,8 @@ test('a saved conversation plays again as it happened, faster, or all at once', 
   const entries = m.savedTimeline(conversation().blocks);
   let all = '';
   await m.playTimeline(entries, { paint: p, width: 80, toolNames: new Set(), speed: 0, write: text => { all += text; } });
-  assert.match(all, /^\n❯ fix the parser\n● Read\(src\/parser\.ts\)\n  ⎿  120 lines\n● Update\(src\/parser\.ts\)\n  ⎿  \+4 −1\n● Bash\(npm test\)\n  ⎿  Exited with code 1 · 12\.4s\n  ⎿  Review: 1 problem\n     - src\/parser\.ts: empty input still throws\n\nThe parser now reads empty input\.\n/);
+  const [you, dot, branch] = [S.prompt, S.dot, S.branch];
+  assert.ok(all.startsWith(`\n${you} fix the parser\n${dot} Read(src/parser.ts)\n  ${branch}  120 lines\n${dot} Update(src/parser.ts)\n  ${branch}  +4 −1\n${dot} Bash(npm test)\n  ${branch}  Exited with code 1 · 12.4s\n  ${branch}  Review: 1 problem\n     - src/parser.ts: empty input still throws\n\nThe parser now reads empty input.\n`), all);
   // Paced: the gaps are divided by the speed and held to the longest wait.
   const times = [];
   const started = Date.now();
