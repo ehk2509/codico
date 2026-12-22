@@ -329,6 +329,24 @@ The CLI (`--agent codico-cli`) ran the 30 tasks twice with Claude Haiku 5.5 at i
 - The extension and the CLI ran on the same GitHub runners, so their times compare; Claude Code ran on a workstation.
 - Correctness is a tie (56 and 57 of 60); the CLI's claims of completion are wrong more often (4 of 50 against 1 of 34).
 
+### The CLI with its reviewer on (2026-12-22): 58/60, false completions down to the extension's level
+
+The CLI's own review (`--cli-config '{"autoReview":"on"}'`: after a request that changed code, the reviewer, the same model, reads the whole change, and Codico fixes what it finds) was turned on for 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort, against the CLI's two runs with its defaults:
+
+| | Extension (60 runs) | CLI (60 runs) | CLI with autoReview (60 runs) |
+|---|---|---|---|
+| Solved | 57/60 | 56/60 | **58/60** |
+| False completion | 1 of 34 claims | 4 of 50 claims | **1 of 40 claims** |
+| Regression-free | 57/57 | 56/56 | 58/58 |
+| Reviews per task (mean) | — | 0 | 1.77 |
+| Steps per task (median) | 20.5 | 12 | 17.5 |
+| Minutes per task (median) | 2.4 | 0.8 | 1.6 |
+| Output tokens per task (median) | 19.5k | 7.4k | 15.6k |
+| Tokens per solved task | 908k | 305k | 597k |
+| Cost per solved task | $0.036 | $0.012 | $0.023 |
+
+The review brings the CLI's false completions down to the extension's level and solves as many tasks as the extension, at about two thirds of its tokens, time and cost; it doubles the CLI's own. Its two failures were native-clarify-invalid-calls and projection-current-reads. (The extension's 57 counts its run on v8 as first drafted; on the final v8 it is 58.)
+
 ### Codico against Claude Code on v8 (2026-12-22): 28/30 against 26/30, same model
 
 Claude Code 2.1.353 ran the 30 tasks with Claude Haiku 5.5 (`--agent claude-code --model claude-haiku-5-5`), one after another on a workstation, at its default effort, signed in with a Claude subscription, and without the user's own settings, hooks and MCP servers (`--setting-sources project,local --strict-mcp-config --no-session-persistence`). It is set against Codico's run on the final v8 above, with `node scripts/eval/compare.js`.
