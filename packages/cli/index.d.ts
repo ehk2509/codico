@@ -12,7 +12,7 @@ export interface CheckReport {
  * `toolOutput` is a piece of what a running command prints; its `toolResult` has all of it.
  * `model`: another model (`text`) goes on with the request, because the one before (`argument`) failed for the reason in `tool`.
  */
-export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number }
+export interface StandaloneEvent { type: 'text' | 'delta' | 'toolStart' | 'toolOutput' | 'toolResult' | 'usage' | 'thinking' | 'compacted' | 'verification' | 'steered' | 'rule' | 'model' | 'review'; items?: Array<{status: 'active' | 'pending' | 'done' | 'failed'; text: string}>; callId?: string; argument?: string; report?: CheckReport; text?: string; tool?: string; ok?: boolean; promptTokens?: number; completionTokens?: number; /** toolResult of a write or edit: the errors and warnings the language server sees in the file afterwards. */ problems?: { errors: number; warnings: number }; /** review: what the reviewer (`argument`) found, one line each; `final`: no fix follows. */ findings?: string[]; final?: boolean }
 /** What is asked: a file and its complete proposed content, or a command. */
 export interface ReviewRequest { filepath?: string; proposed?: string; command?: string }
 /** `reason` goes to the model with a refusal; `content` replaces the proposed file content or command. */
@@ -58,6 +58,13 @@ export interface StandaloneConfig {
   sandbox?: { setting: 'unattended' | 'always' | 'off'; network: boolean; writable?: string[] };
   /** The most one request may use; it stops with an error past it. */
   budget?: { tokens?: number; costUsd?: number };
+  /** The project's language servers: the agent's lsp tool, and the errors each of its edits brings. */
+  languageServers?: LanguageServers;
+  /**
+   * After a request that changed code, a reviewer (`model`, default the agent's) reads the whole change; the
+   * problems it finds go back to the agent `rounds` times (default 1), and a last review says what is left.
+   */
+  autoReview?: { model?: string; rounds?: number };
 }
 export declare class StandaloneAgent {
   constructor(config: StandaloneConfig);
@@ -66,12 +73,37 @@ export declare class StandaloneAgent {
   readonly workspace: NodeWorkspace;
   /** The model that answers now: another one while it stands in after a failure (onModelFailure). */
   readonly model: string;
+  /** The review of each request's change from now on (see StandaloneConfig.autoReview). */
+  autoReview: { model?: string; rounds?: number } | undefined;
   contextWindow(): Promise<number | undefined>;
   compact(signal?: AbortSignal): Promise<boolean>;
   run(prompt: string, signal?: AbortSignal): Promise<string>;
   runStream(prompt: string, signal?: AbortSignal): AsyncIterable<StandaloneEvent>;
 }
 export declare function createCodicoAgent(config: StandaloneConfig): StandaloneAgent;
+export interface LanguageServerSpec { id: string; name: string; extensions: string[]; command: string; args: string[] }
+/** Starts a server program in the project folder, with its input and output as pipes. */
+export type LanguageServerLaunch = (program: string, args: string[], cwd: string) => import('node:child_process').ChildProcess;
+export declare const plainLaunch: LanguageServerLaunch;
+/** Through the operating system's sandbox: `wrap` is commandBox(...).wrap. */
+export declare function confinedLaunch(wrap: (shell: string, command: string) => { file: string; args: string[] }): LanguageServerLaunch;
+export interface LanguageServerProgram { name: string; commands: string[]; command?: string; program?: string; used: boolean; install: string }
+/** Each language: its servers, the one installed (on PATH, outside the project) and whether the project uses it. */
+export declare function serverPrograms(root: string, env?: Record<string, string | undefined>): LanguageServerProgram[];
+/**
+ * The language servers of a project (TypeScript, Python, Go, Rust, C and C++), started when a file of their
+ * language is worked on. `permit` is asked once for each language: how the server starts, or why it does not.
+ */
+export declare class LanguageServers {
+  constructor(root: string, permit: (spec: LanguageServerSpec, program: string) => Promise<LanguageServerLaunch | string>, env?: Record<string, string | undefined>);
+  readonly root: string;
+  /** The languages with a server installed. */
+  languages(): string[];
+  status(): Array<LanguageServerProgram & { state: 'idle' | 'starting' | 'running' | 'stopped' | 'unavailable'; why?: string }>;
+  stopAll(): Promise<void>;
+  /** Ends every server at once; resolves when they have ended (at most 3 s). */
+  killAll(): Promise<void>;
+}
 export declare class NodeWorkspace {
   constructor(cwd:string, permissions?:CliPermission, approve?:(kind:'write'|'command',description:string)=>Promise<boolean>);
   readonly cwd: string;
@@ -133,6 +165,7 @@ export interface UserConfig {
   fallbackModels?: string[]; fallback?: 'ask' | 'auto' | 'off';
   sandbox?: 'unattended' | 'always' | 'off'; sandboxNetwork?: boolean; sandboxWritable?: string[];
   tokenBudget?: number; agentTokenBudget?: number; costBudget?: number;
+  languageServers?: 'ask' | 'auto' | 'off'; autoReview?: 'on' | 'off';
 }
 export declare function loadUserConfig(file?: string): { config: UserConfig; warning?: string };
 export declare function setUserConfig(key: string, value: string | undefined, file?: string): UserConfig;

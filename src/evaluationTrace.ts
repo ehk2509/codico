@@ -57,6 +57,8 @@ export function evaluationToolTarget(tool: ToolCall): string {
             return clip(`${tool.server}:${tool.tool}`);
         case 'lsp_symbol':
             return clip(tool.query);
+        case 'lsp':
+            return clip(`${tool.action} ${tool.symbol ?? ''} ${tool.file}`.replace(/\s+/g, ' '));
         case 'debug_get_variables':
             return `frame ${tool.frameId ?? 0}`;
         case 'debug_get_callstack':

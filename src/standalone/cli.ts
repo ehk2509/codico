@@ -23,7 +23,8 @@ import { CliBrowser } from './browser';
 import { CliWeb } from './web';
 import { PLAN_PROMPT, REVIEW_PROMPT } from '../agentPrompts';
 import { CONFIG_KEYS, UserConfig, configFile, firstTime, loadUserConfig, setUserConfig, workspaceMode, rememberWorkspaceMode, workspaceSettings, updateWorkspaceSettings } from './config';
-import { sandboxMissing } from './sandbox';
+import { commandBox, sandboxMissing } from './sandbox';
+import { LanguageServers, confinedLaunch, plainLaunch } from './lsp';
 import { IMAGE_REFUSED, arrangeModels, couldRun, friendlyError, isModel, modelChoices, modelProblem } from './models';
 import { SetupResult, SetupUi, followChoice, setUpModel } from './setup';
 import { replayItems, replayText } from './replay';
@@ -811,6 +812,31 @@ export async function main(argv:string[]):Promise<number> {
     /** What is said when Codico starts to work without asking. */
     const autoWarning=():string=>`  ! Auto mode: Codico will edit files and run commands without asking. `+((config.sandbox??'unattended')==='off'?'Commands run with your account\'s full rights.'
         :sandboxProblem?`Commands run with your account's full rights: ${sandboxProblem}.`:'Commands run in a sandbox: they write only in this folder, package caches and temporary folders.');
+    /**
+     * Language servers: started when the agent first changes or asks about a file of their language. A server
+     * reads the project and may run its tools (such as the project's own TypeScript), so it is asked once a
+     * session, like a command; one that starts without asking runs in the sandbox.
+     */
+    const serverAnswers=new Map<string,boolean>();
+    // A one-shot run that cannot ask has none, unless they may start without asking.
+    const serversMayStart=config.languageServers!=='off'&&((interactive&&stdin.isTTY)||opts.yes||opts.auto||config.languageServers==='auto');
+    const languageServers=!serversMayStart?undefined:new LanguageServers(opts.cwd,async(spec,program)=>{
+        let attended=serverAnswers.get(spec.name);
+        if(attended===undefined){
+            attended=false;
+            if(config.languageServers!=='auto'&&!opts.yes&&!opts.auto){
+                if(!await approve('command',`Start the ${spec.name} language server: ${tildify(program)}\nIt reads this project and may run its tools, to check each change and find where symbols are defined and used.`,true)){
+                    return `the user did not approve starting the ${spec.name} language server`;
+                }
+                attended=true;
+            }
+            serverAnswers.set(spec.name,attended);
+        }
+        const box=await commandBox(sandboxChoice(),opts.cwd,attended);
+        if(box.refusal){return `the ${spec.name} language server must run in the sandbox (codico config set sandbox always), which is not available here`;}
+        return box.wrap?confinedLaunch(box.wrap):plainLaunch;
+    });
+    process.once('exit',()=>{void languageServers?.killAll();});
     /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
     const notifyEnabled=():boolean=>!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
@@ -1170,6 +1196,7 @@ export async function main(argv:string[]):Promise<number> {
         else if(e.type==='toolStart'){warn('  > '+e.tool+' '+(e.text??''));}
         else if(e.type==='toolResult'&&e.items){warn(sanitize(e.text??''));}
         else if(e.type==='toolResult'&&!e.ok){warn('  ! '+e.tool+': '+(e.text??'').slice(0,300));}
+        else if(e.type==='review'){warn('  > review: '+(e.ok===false?e.text??'':e.findings?.length?[`${e.findings.length} problem${e.findings.length===1?'':'s'}${e.final?' left':''}`,...e.findings.map(item=>'    - '+item)].join('\n'):'no problems found'));}
     };
     // The agent's own step-limit note is replaced by the friendly failure line.
     const event=(e:StandaloneEvent):void=>{
@@ -1184,7 +1211,7 @@ export async function main(argv:string[]):Promise<number> {
         if(e.type==='compacted'&&e.ok){for(const mark of marks){mark.history=undefined;}conversation.forgetPlaces();}
         if(e.type==='toolResult'&&e.items){todoItems=lastTasks=e.items;footer.render();}
         if(e.type==='toolResult'&&(e.tool==='fetch_url'||e.tool==='web_search'||e.tool==='mcp_call'||/^browser_/.test(e.tool??''))){readOutside=true;}
-        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal'||e.tool==='team')){turnChanges++;}
+        if(e.type==='toolResult'&&(e.tool==='write_file'||e.tool==='edit_file'||e.tool==='run_terminal'||e.tool==='team'||(e.tool==='lsp'&&/^Rename /.test(e.text??'')))){turnChanges++;}
         if(e.type==='toolStart'&&e.tool==='run_terminal'&&notifyEnabled()){
             const command=e.text??'';
             if(commandTimer){clearTimeout(commandTimer);}
@@ -1334,7 +1361,7 @@ export async function main(argv:string[]):Promise<number> {
                 cwd:opts.cwd,model:currentModel(),permissions:opts.permissions,approve,review,
                 maxSteps:opts.maxSteps,effort:opts.effort,ollamaUrl:opts.ollamaUrl,project,mcp,browser,web,onEvent:event,
                 extraInstructions:opts.system,compaction:opts.compaction,canAsk:interactive,commandTimeoutSeconds:opts.commandTimeoutSeconds,hooks:hooks.hooks.length?hooks:undefined,
-                sandbox:sandboxChoice(),
+                sandbox:sandboxChoice(),languageServers,
                 team:leading()?{definition:TEAM_DEFINITION,prompt:leadPrompt(config.maxAgents??4),run:(tool,signal)=>team.run(tool,signal),unfinished:()=>team.unfinished(),nudge:()=>team.nudge()}:undefined,
                 onHelper:task=>team.helper(task),
                 summaryModel:config.summaryModel,onModelFailure:modelFailure,
@@ -1457,6 +1484,8 @@ export async function main(argv:string[]):Promise<number> {
                     if(shellContext){task=shellContext+'\n\n'+task;shellContext='';}
                 }
                 agent!.budget={tokens:config.tokenBudget,costUsd:config.costBudget===undefined?undefined:config.costBudget+costAllowance-usage.costUsd};
+                // A review of the change, when asked for: by the reviewer model if one is set.
+                agent!.autoReview=config.autoReview==='on'?{model:config.reviewerModel}:undefined;
                 const answer=await agent!.run(task,controller.signal,images);
                 if(interactive){question=lastQuestion(answer);}
                 lastAnswer=questionsAsText(answer);
@@ -2086,6 +2115,8 @@ export async function main(argv:string[]):Promise<number> {
                 ['changes',sessionStats?.files?`${sessionStats.files} file${sessionStats.files===1?'':'s'} · +${sessionStats.added} −${sessionStats.removed} this session (/diff)`:'none this session'],
                 ['messages',String(agent!.history.length)],['max steps',String(opts.maxSteps)],['effort',opts.effort],
                 ['commands',`stopped after ${opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS} s`],
+                ['review',config.autoReview==='on'?`after each change, by ${config.reviewerModel??opts.model}`:'off (codico config set autoReview on)'],
+                ['code checks',!languageServers?'off (codico config set languageServers ask)':languageServers.status().filter(s=>s.state!=='idle'||s.program).map(s=>s.state==='unavailable'?`${s.name}: ${s.why}`:`${s.name} ${s.state==='idle'?'when needed':s.state}`).join(' · ')||'no language server installed (codico doctor says how)'],
                 ['sandbox',(config.sandbox??'unattended')==='off'?'off':sandboxProblem?`not available: ${sandboxProblem}`:`${(config.sandbox??'unattended')==='always'?'every command':'commands that run without asking'}${config.sandboxNetwork===false?', without network':''}`],
                 ['tokens',`${formatTokens(renderer.totals.promptTokens)} in · ${formatTokens(renderer.totals.completionTokens)} out`],
                 ['web',opts.allowWeb?'on':'off'],['browser',opts.allowBrowser?'on':'off'],
@@ -2429,7 +2460,7 @@ export async function main(argv:string[]):Promise<number> {
         const settingNow=(name:Setting):string=>String({
             model:opts.model,planModel:opts.planModel??'the same model',ollamaUrl:opts.ollamaUrl,maxSteps:opts.maxSteps,commandTimeout:opts.commandTimeoutSeconds??COMMAND_TIMEOUT_SECONDS,
             effort:opts.effort,verbose:opts.verbose,notify:!!config.notify,links:config.links??'automatic',layout:config.layout??'compact',mouse:config.mouse!==false,maxAgents:config.maxAgents??4,team:config.team??'ask',theme:config.theme??'auto',fallback:config.fallback??'ask',
-            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,
+            sandbox:config.sandbox??'unattended',sandboxNetwork:config.sandboxNetwork!==false,languageServers:config.languageServers??'ask',autoReview:config.autoReview??'off',
             tokenBudget:config.tokenBudget??'none',agentTokenBudget:config.agentTokenBudget??'none',costBudget:config.costBudget===undefined?'none':`$${config.costBudget}`,
             explorerModel:config.explorerModel??'the main model',developerModel:config.developerModel??'the main model',testerModel:config.testerModel??'the main model',
             reviewerModel:config.reviewerModel??'the main model',writerModel:config.writerModel??'the main model',summaryModel:config.summaryModel??'the main model',accent:config.accent??'the theme\'s',
@@ -2442,7 +2473,7 @@ export async function main(argv:string[]):Promise<number> {
             if(name==='theme'){await chooseTheme('');return;}
             if(name==='layout'){await chooseLayout('');return;}
             if(/Model$/.test(name)||name==='fallback'){await modelsMenu();return;}
-            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false']}[name as string];
+            const options={effort:['low','medium','high'],links:['vscode','file','off'],team:['ask','auto'],verbose:['true','false'],notify:['true','false'],mouse:['true','false'],sandbox:['unattended','always','off'],sandboxNetwork:['true','false'],languageServers:['ask','auto','off'],autoReview:['on','off']}[name as string];
             const typed=options?await pick({title:name,quiet:true,footer:'enter to choose · esc leaves it',
                     choices:[...options.map(value=>({value,label:value,current:value===settingNow(name)})),{value:'default',label:'the usual one'}]})
                 :(await ask(p.gray(`  ${name} (now ${truncate(settingNow(name),40)}; empty leaves it, "default" is the usual one): `)))?.trim();
@@ -3335,6 +3366,7 @@ export async function main(argv:string[]):Promise<number> {
         renderer.spinner.stop();
         releaseTerminal();
         keys?.dispose();
+        void languageServers?.killAll();
         await mcp?.close();
         await browser?.close();
         terminal.close();
