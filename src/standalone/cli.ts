@@ -836,7 +836,7 @@ export async function main(argv:string[]):Promise<number> {
         if(box.refusal){return `the ${spec.name} language server must run in the sandbox (codico config set sandbox always), which is not available here`;}
         return box.wrap?confinedLaunch(box.wrap):plainLaunch;
     });
-    process.once('exit',()=>languageServers?.killAll());
+    process.once('exit',()=>{void languageServers?.killAll();});
     /** Notifications, when the user asked for them (codico config set notify true): the bell and a desktop notification. */
     const notifyEnabled=():boolean=>!!config.notify;
     /** Give the terminal back as it was: no paste marking, no tab progress, no pinned box. */
@@ -3366,7 +3366,7 @@ export async function main(argv:string[]):Promise<number> {
         renderer.spinner.stop();
         releaseTerminal();
         keys?.dispose();
-        languageServers?.killAll();
+        void languageServers?.killAll();
         await mcp?.close();
         await browser?.close();
         terminal.close();

@@ -9,6 +9,7 @@ import { ChildProcess, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { killWindowsTree } from '../terminalProcess';
 
 export interface ServerSpec {
     id: string;
@@ -172,7 +173,17 @@ const SEVERITY = ['', 'error', 'warning', 'info', 'hint'];
 
 /** Starts a server: the program and its arguments, in the project folder. */
 export type Launch = (program: string, args: string[], cwd: string) => ChildProcess;
-export const plainLaunch: Launch = (program, args, cwd) => spawn(program, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, shell: process.platform === 'win32' && /\.cmd$/i.test(program) });
+export const plainLaunch: Launch = (program, args, cwd) => {
+    // npm's programs on Windows are .cmd files, which run through cmd.exe: their path is quoted for it.
+    const shell = process.platform === 'win32' && /\.cmd$/i.test(program);
+    return spawn(shell ? `"${program}"` : program, args, { cwd, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, shell });
+};
+
+/** Ends a server; on Windows with what it started (a .cmd server runs under cmd.exe, which alone would end). */
+function end(child: ChildProcess): void {
+    if (child.exitCode !== null || child.signalCode !== null) { return; }
+    if (process.platform === 'win32' && child.pid) { killWindowsTree(child.pid, true); } else { child.kill(); }
+}
 
 /** A server started through the operating system's sandbox (sandbox.ts): `wrap` turns a shell command into the confined one. */
 export function confinedLaunch(wrap: (shell: string, command: string) => { file: string; args: string[] }): Launch {
@@ -296,7 +307,7 @@ export class LanguageServer {
             server.pull = !!answer?.capabilities?.diagnosticProvider;
             connection.notify('initialized', {});
             return server;
-        } catch (error) { child.kill(); throw error; }
+        } catch (error) { end(child); throw error; }
     }
 
     get alive(): boolean { return this.connection.alive; }
@@ -499,11 +510,11 @@ export class LanguageServer {
 
     stop(): void {
         if (!this.connection.alive) { return; }
-        void this.connection.request('shutdown', null, 2000).then(() => this.connection.notify('exit', null), () => undefined).finally(() => setTimeout(() => this.child.kill(), 500).unref());
+        void this.connection.request('shutdown', null, 2000).then(() => this.connection.notify('exit', null), () => undefined).finally(() => setTimeout(() => end(this.child), 500).unref());
     }
 
     /** At once, as Codico exits. */
-    kill(): void { if (this.child.exitCode === null) { this.child.kill(); } }
+    kill(): void { end(this.child); }
 }
 
 /** Text edits applied to a text, the last first so that the earlier positions stay right. */
@@ -602,8 +613,12 @@ export class LanguageServers {
         this.settled.clear();
     }
 
-    /** At once, as Codico exits: every server, also one still starting. */
-    killAll(): void {
-        for (const child of this.children) { if (child.exitCode === null) { child.kill(); } }
+    /** At once, as Codico exits: every server, also one still starting. Resolves when they have ended (at most 3 s). */
+    killAll(): Promise<void> {
+        const ending = [...this.children].filter(child => child.exitCode === null && child.signalCode === null).map(child => new Promise<void>(resolve => {
+            child.once('exit', () => resolve());
+            end(child);
+        }));
+        return Promise.race([Promise.all(ending).then(() => undefined), new Promise<void>(resolve => setTimeout(resolve, 3000).unref())]);
     }
 }

@@ -101,7 +101,8 @@ export declare class LanguageServers {
   languages(): string[];
   status(): Array<LanguageServerProgram & { state: 'idle' | 'starting' | 'running' | 'stopped' | 'unavailable'; why?: string }>;
   stopAll(): Promise<void>;
-  killAll(): void;
+  /** Ends every server at once; resolves when they have ended (at most 3 s). */
+  killAll(): Promise<void>;
 }
 export declare class NodeWorkspace {
   constructor(cwd:string, permissions?:CliPermission, approve?:(kind:'write'|'command',description:string)=>Promise<boolean>);

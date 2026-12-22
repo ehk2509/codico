@@ -9,10 +9,37 @@ const os = require('node:os');
 const path = require('node:path');
 const m = require('../dist/standalone.js');
 
+/**
+ * What a test made, undone in the reverse order of its making: its servers end before their folders go
+ * (Windows keeps the folder a process runs in). Each step runs even when one before it failed.
+ */
+const undo = new WeakMap();
+const later = (t, step) => {
+  if (!undo.has(t)) {
+    const steps = [];
+    undo.set(t, steps);
+    t.after(async () => {
+      let failure;
+      for (const next of steps.reverse()) { try { await next(); } catch (error) { failure ??= error; } }
+      if (failure) { throw failure; }
+    });
+  }
+  undo.get(t).push(step);
+};
 const tempDir = (t, prefix) => {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  later(t, async () => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch (error) { if (attempt === 19) { throw error; } await new Promise(resolve => setTimeout(resolve, 250)); }
+    }
+  });
   return dir;
+};
+/** An environment variable for this test only. */
+const withEnv = (t, name, value) => {
+  const previous = process.env[name];
+  process.env[name] = value;
+  later(t, () => { if (previous === undefined) { delete process.env[name]; } else { process.env[name] = previous; } });
 };
 
 /** A folder with a program of this name that starts the fake server. */
@@ -41,11 +68,9 @@ function project(t) {
 function servers(t, cwd, bin, answer = m.plainLaunch) {
   const asked = [];
   const log = path.join(tempDir(t, 'codico-lsp-log-'), 'log');
-  const env = { PATH: bin, FAKE_LSP_LOG: log };
-  const previous = process.env.FAKE_LSP_LOG;
-  process.env.FAKE_LSP_LOG = log;
-  const all = new m.LanguageServers(cwd, async (spec, program) => { asked.push([spec.name, program]); return answer; }, env);
-  t.after(async () => { await all.stopAll(); all.killAll(); if (previous === undefined) { delete process.env.FAKE_LSP_LOG; } else { process.env.FAKE_LSP_LOG = previous; } });
+  withEnv(t, 'FAKE_LSP_LOG', log);
+  const all = new m.LanguageServers(cwd, async (spec, program) => { asked.push([spec.name, program]); return answer; }, { PATH: bin });
+  later(t, () => all.killAll());
   return { all, asked, log };
 }
 
@@ -56,7 +81,8 @@ test('a server is found on PATH, outside the project: a cloned repository cannot
   fs.mkdirSync(inside, { recursive: true });
   fs.copyFileSync(path.join(bin, fs.readdirSync(bin)[0]), path.join(inside, fs.readdirSync(bin)[0]));
   const found = m.findProgram('vtsls', cwd, { PATH: [inside, 'relative/bin', bin].join(path.delimiter) });
-  assert.equal(path.dirname(found), bin);
+  // The folder as the system names it (Windows: its long name).
+  assert.equal(path.dirname(found), fs.realpathSync.native(bin));
   assert.equal(m.findProgram('vtsls', cwd, { PATH: [inside, '.'].join(path.delimiter) }), undefined);
   const programs = m.serverPrograms(cwd, { PATH: bin });
   const typescript = programs.find(item => item.name === 'TypeScript');
@@ -127,8 +153,7 @@ test('a server starts once a language is needed, asked once, and answers what th
 
 test('a server that gives diagnostics only when asked (TypeScript 7) is asked, for the file and the others it knows', async t => {
   const cwd = project(t);
-  process.env.FAKE_LSP_PULL = '1';
-  t.after(() => { delete process.env.FAKE_LSP_PULL; });
+  withEnv(t, 'FAKE_LSP_PULL', '1');
   const { all, log } = servers(t, cwd, installFake(t));
   const server = await all.for('src/a.ts');
   assert.equal(typeof server, 'object', String(server));
@@ -146,8 +171,7 @@ test('a server that gives diagnostics only when asked (TypeScript 7) is asked, f
 
 test('a server that sends only what changed: no word on a file it spoke of means no change, and is not waited for long', async t => {
   const cwd = project(t);
-  process.env.FAKE_LSP_CHANGES = '1';
-  t.after(() => { delete process.env.FAKE_LSP_CHANGES; });
+  withEnv(t, 'FAKE_LSP_CHANGES', '1');
   const { all } = servers(t, cwd, installFake(t));
   const server = await all.for('src/a.ts');
   assert.deepEqual((await server.problems('src/a.ts', 5000)).map(item => item.message), ['found ERROR', 'found WARN']);
