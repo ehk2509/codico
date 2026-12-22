@@ -168,6 +168,7 @@ test('a real window on Windows: a form read, typed in and clicked through UI Aut
   t.diagnostic(started);
   let read = '';
   for (let i = 0; i < 20 && !/Greet/.test(read); i++) { read = await run({ action: 'read', window: 'Codico desktop test' }); if (!/Greet/.test(read)) { await new Promise(resolve => setTimeout(resolve, 500)); } }
+  if (!/Greet/.test(read)) { t.diagnostic(`windows: ${await run({ action: 'windows' })}`); }
   assert.match(read, /\[[\d/]+\] edit "Name"[^\n]*· type/, read);
   assert.match(read, /\[[\d/]+\] button "Greet"[^\n]*· click/, read);
   assert.match(await run({ action: 'type', window: 'Codico desktop test', element: 'Name', text: 'Ada' }), /^Typed into the edit "Name"/);

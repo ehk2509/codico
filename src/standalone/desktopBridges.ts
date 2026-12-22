@@ -206,40 +206,39 @@ function run(argv) {
 }
 `;
 
-/** Windows: UI Automation. */
+/**
+ * Windows: UI Automation. One result is written at the end (exit inside a function does not end a script
+ * run this way), lists stay lists (-InputObject), and what goes wrong is thrown and answered once.
+ */
 export const WINDOWS_BRIDGE = String.raw`
-param([string]$Request)
+param([string]$Encoded)
 $ErrorActionPreference = 'Stop'
-function Answer($value) { [Console]::Out.Write(($value | ConvertTo-Json -Depth 6 -Compress)); exit 0 }
-try { Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes } catch { Answer @{ error = 'unavailable'; detail = 'UI Automation could not be loaded: ' + $_.Exception.Message } }
-$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Request)) | ConvertFrom-Json
-$Automation = [System.Windows.Automation.AutomationElement]
-$Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+function Fail($kind, $detail) { throw [System.InvalidOperationException]::new("$($kind): $detail") }
 function Children($element) {
     $list = New-Object System.Collections.ArrayList
     $child = $Walker.GetFirstChild($element)
-    while ($child -ne $null) { [void]$list.Add($child); $child = $Walker.GetNextSibling($child) }
-    return ,$list
+    while ($null -ne $child) { [void]$list.Add($child); $child = $Walker.GetNextSibling($child) }
+    Write-Output -NoEnumerate $list
 }
-function Windows {
+function AllWindows {
     $found = New-Object System.Collections.ArrayList
     $index = 0
-    foreach ($window in (Children $Automation::RootElement)) {
+    foreach ($window in (Children ([System.Windows.Automation.AutomationElement]::RootElement))) {
         $current = $window.Current
         if ($current.Name) {
             $app = ''
-            try { $app = (Get-Process -Id $current.ProcessId).ProcessName } catch { }
-            [void]$found.Add([pscustomobject]@{ id = "$($current.ProcessId):$index"; app = $app; title = $current.Name; pid = $current.ProcessId; role = $current.LocalizedControlType; node = $window })
+            try { $app = (Get-Process -Id $current.ProcessId -ErrorAction Stop).ProcessName } catch { }
+            [void]$found.Add([pscustomobject]@{ id = "$($current.ProcessId):$index"; app = $app; title = [string]$current.Name; pid = [int]$current.ProcessId; role = [string]$current.LocalizedControlType; node = $window })
         }
         $index++
     }
-    return ,$found
+    Write-Output -NoEnumerate $found
 }
 function WindowOf($id) {
-    foreach ($item in (Windows)) { if ($item.id -eq $id) { return $item.node } }
-    Answer @{ error = 'gone'; detail = 'the window is not open any more' }
+    foreach ($item in (AllWindows)) { if ($item.id -eq $id) { return $item.node } }
+    Fail 'gone' 'the window is not open any more'
 }
-function Pattern($element, $pattern) { $found = $null; if ($element.TryGetCurrentPattern($pattern, [ref]$found)) { return $found } return $null }
+function Pattern($element, $pattern) { $found = $null; if ($element.TryGetCurrentPattern($pattern, [ref]$found)) { return $found }; return $null }
 function Describe($element, $path) {
     $current = $element.Current
     $role = ($current.ControlType.ProgrammaticName -replace '^ControlType\.', '') -creplace '([a-z])([A-Z])', '$1 $2'
@@ -250,35 +249,33 @@ function Describe($element, $path) {
     if ($current.IsOffscreen) { [void]$states.Add('hidden') }
     if (Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern)) { [void]$actions.Add('click') }
     $toggle = Pattern $element ([System.Windows.Automation.TogglePattern]::Pattern)
-    if ($toggle) { [void]$actions.Add('toggle'); if ($toggle.Current.ToggleState -eq 'On') { [void]$states.Add('checked') } }
+    if ($toggle) { [void]$actions.Add('toggle'); if ([string]$toggle.Current.ToggleState -eq 'On') { [void]$states.Add('checked') } }
     $select = Pattern $element ([System.Windows.Automation.SelectionItemPattern]::Pattern)
     if ($select) { [void]$actions.Add('select'); if ($select.Current.IsSelected) { [void]$states.Add('selected') } }
-    $item = [ordered]@{ path = $path; role = $role.ToLower(); name = [string]$current.Name; states = @($states); actions = @($actions) }
     $value = Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern)
+    if ($value -and -not $value.Current.IsReadOnly) { [void]$actions.Add('type') }
+    $item = [ordered]@{ path = $path; role = $role.ToLower(); name = [string]$current.Name; states = @($states); actions = @($actions) }
     if ($value) {
-        if (-not $value.Current.IsReadOnly) { $item.actions = @($actions) + @('type') }
         $text = [string]$value.Current.Value
         if ($text -ne $item.name) { $item.value = $text.Substring(0, [Math]::Min(500, $text.Length)) }
     }
     return $item
 }
-function Read($window, $limit) {
+function ReadWindow($window, $limit) {
     $elements = New-Object System.Collections.ArrayList
     $more = 0
-    $queue = New-Object System.Collections.Queue
-    $queue.Enqueue(@($window, ''))
     $stack = New-Object System.Collections.Stack
     $stack.Push(@($window, '', 0))
     while ($stack.Count -gt 0) {
         $entry = $stack.Pop()
+        if ($entry[1]) {
+            if ($elements.Count -ge $limit) { $more++ } else { [void]$elements.Add((Describe $entry[0] $entry[1])) }
+        }
         if ($entry[2] -gt 40) { continue }
         $children = Children $entry[0]
         for ($i = $children.Count - 1; $i -ge 0; $i--) {
             $path = if ($entry[1]) { "$($entry[1])/$i" } else { "$i" }
             $stack.Push(@($children[$i], $path, $entry[2] + 1))
-        }
-        if ($entry[1]) {
-            if ($elements.Count -ge $limit) { $more++ } else { [void]$elements.Add((Describe $entry[0] $entry[1])) }
         }
     }
     return @{ elements = @($elements); more = $more }
@@ -288,34 +285,46 @@ function At($window, $path) {
     foreach ($part in ($path -split '/')) {
         if ($part -eq '') { continue }
         $children = Children $element
-        if ([int]$part -ge $children.Count) { Answer @{ error = 'gone'; detail = "nothing is at $path any more: read the window again" } }
+        if ([int]$part -ge $children.Count) { Fail 'gone' "nothing is at $path any more: read the window again" }
         $element = $children[[int]$part]
     }
     return $element
 }
-try {
-    if ($request.op -eq 'windows') { Answer @(Windows | ForEach-Object { [ordered]@{ id = $_.id; app = $_.app; title = $_.title; pid = $_.pid; role = $_.role } }) }
-    $window = WindowOf $request.window
-    if ($request.op -eq 'read') { Answer (Read $window ([int]$request.limit)) }
-    if ($request.op -eq 'act') {
-        $element = At $window $request.path
-        switch ($request.action) {
-            'type' { $value = Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern); if (-not $value) { Answer @{ error = 'refused'; detail = 'it is not a field one can type in' } }; $value.SetValue([string]$request.text) }
-            'focus' { $element.SetFocus() }
-            'toggle' { $toggle = Pattern $element ([System.Windows.Automation.TogglePattern]::Pattern); if ($toggle) { $toggle.Toggle() } else { $invoke = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern); if (-not $invoke) { Answer @{ error = 'refused'; detail = 'it has no action to toggle it' } }; $invoke.Invoke() } }
-            default {
-                $invoke = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern)
-                if ($invoke) { $invoke.Invoke() }
-                else {
-                    $select = Pattern $element ([System.Windows.Automation.SelectionItemPattern]::Pattern)
-                    $toggle = Pattern $element ([System.Windows.Automation.TogglePattern]::Pattern)
-                    if ($select) { $select.Select() } elseif ($toggle) { $toggle.Toggle() } else { Answer @{ error = 'refused'; detail = 'it has no action to click it' } }
-                }
-            }
+function Act($window, $path, $action, $text) {
+    $element = At $window $path
+    switch ($action) {
+        'type' { $value = Pattern $element ([System.Windows.Automation.ValuePattern]::Pattern); if (-not $value) { Fail 'refused' 'it is not a field one can type in' }; $value.SetValue([string]$text) }
+        'focus' { $element.SetFocus() }
+        'toggle' {
+            $toggle = Pattern $element ([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($toggle) { $toggle.Toggle() } else { $invoke = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern); if (-not $invoke) { Fail 'refused' 'it has no action to toggle it' }; $invoke.Invoke() }
         }
-        Start-Sleep -Milliseconds 300
-        Answer @{ ok = $true; element = (Describe $element $request.path) }
+        default {
+            $invoke = Pattern $element ([System.Windows.Automation.InvokePattern]::Pattern)
+            $select = Pattern $element ([System.Windows.Automation.SelectionItemPattern]::Pattern)
+            $toggle = Pattern $element ([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($invoke) { $invoke.Invoke() } elseif ($select) { $select.Select() } elseif ($toggle) { $toggle.Toggle() } else { Fail 'refused' "it has no action to $action it" }
+        }
     }
-    Answer @{ error = 'unknown'; detail = "unknown request $($request.op)" }
-} catch { Answer @{ error = 'failed'; detail = $_.Exception.Message } }
+    Start-Sleep -Milliseconds 300
+    return [ordered]@{ ok = $true; element = (Describe $element $path) }
+}
+$result = $null
+try {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $Walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded)) | ConvertFrom-Json
+    switch ($request.op) {
+        'windows' { $result = @(foreach ($item in (AllWindows)) { [ordered]@{ id = $item.id; app = $item.app; title = $item.title; pid = $item.pid; role = $item.role } }) }
+        'read' { $result = ReadWindow (WindowOf $request.window) ([int]$request.limit) }
+        'act' { $result = Act (WindowOf $request.window) ([string]$request.path) ([string]$request.action) ([string]$request.text) }
+        default { $result = @{ error = 'unknown'; detail = "unknown request $($request.op)" } }
+    }
+} catch {
+    $message = $_.Exception.Message
+    if ($message -match '^(gone|refused): (.*)$') { $result = @{ error = $Matches[1]; detail = $Matches[2] } }
+    elseif ($message -match 'UIAutomation') { $result = @{ error = 'unavailable'; detail = 'UI Automation could not be loaded: ' + $message } }
+    else { $result = @{ error = 'failed'; detail = $message } }
+}
+[Console]::Out.Write((ConvertTo-Json -InputObject $result -Depth 6 -Compress))
 `;
