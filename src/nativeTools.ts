@@ -3,6 +3,7 @@ import {
     ToolCall,
     UpdateTodoTool,
     lspToolFromArgs,
+    desktopToolFromArgs,
 } from './toolParser';
 import { TEAM_ACTIONS, TEAM_TOOL_DESCRIPTION, teamToolFromArgs } from './teamTools';
 import { DEBUG_ACTIONS, DEBUG_DESCRIPTION, debugToolFromArgs } from './debugTools';
@@ -736,6 +737,8 @@ export function nativeToolCallToToolCall(call: NativeToolCall): ToolCall | null 
         }
         case 'lsp':
             return lspToolFromArgs(args);
+        case 'desktop':
+            return desktopToolFromArgs(args);
         case 'debug_get_variables': {
             const raw = args.frame_id;
             return { type: 'debug_get_variables', frameId: typeof raw === 'number' && Number.isInteger(raw) ? raw : undefined };

@@ -16,7 +16,8 @@ import { CompiledRule, compileIgnoreRules, ignoredByRules } from '../ignorePatte
 import type { ConfinedCommand } from './sandbox';
 
 export type CliPermission = 'read' | 'edits' | 'all';
-export type CliApproval = (kind: 'write' | 'command', description: string) => Promise<boolean>;
+/** `always`: asked even when that kind of action is allowed without asking (Auto mode, --yes, "a"). */
+export type CliApproval = (kind: 'write' | 'command', description: string, always?: boolean) => Promise<boolean>;
 
 /** What an edit or command approval is about, so the person can change it before it happens. */
 export interface ReviewRequest {

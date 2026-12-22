@@ -60,6 +60,8 @@ export interface StandaloneConfig {
   budget?: { tokens?: number; costUsd?: number };
   /** The project's language servers: the agent's lsp tool, and the errors each of its edits brings. */
   languageServers?: LanguageServers;
+  /** Other applications' windows, read and used through the accessibility interface: the desktop tool (CliDesktop). */
+  desktop?: { run(tool: { type: 'desktop'; action: 'windows' | 'read' | 'click' | 'type' | 'focus' | 'toggle' | 'open'; window?: string; element?: string; text?: string; command?: string }, signal: AbortSignal): Promise<string> };
   /**
    * After a request that changed code, a reviewer (`model`, default the agent's) reads the whole change; the
    * problems it finds go back to the agent `rounds` times (default 1), and a last review says what is left.
@@ -81,6 +83,16 @@ export declare class StandaloneAgent {
   runStream(prompt: string, signal?: AbortSignal): AsyncIterable<StandaloneEvent>;
 }
 export declare function createCodicoAgent(config: StandaloneConfig): StandaloneAgent;
+/**
+ * Desktop control: other applications' windows through AT-SPI (Linux), System Events (macOS) or UI
+ * Automation (Windows). `approve` is asked before each step; starting a program asks with `always`.
+ */
+export declare class CliDesktop {
+  constructor(approve: (kind: 'write' | 'command', description: string, always?: boolean) => Promise<boolean>, platform?: NodeJS.Platform);
+  run(tool: { type: 'desktop'; action: 'windows' | 'read' | 'click' | 'type' | 'focus' | 'toggle' | 'open'; window?: string; element?: string; text?: string; command?: string }, signal: AbortSignal): Promise<string>;
+  /** Ends the programs it started. */
+  stopAll(): void;
+}
 export interface LanguageServerSpec { id: string; name: string; extensions: string[]; command: string; args: string[] }
 /** Starts a server program in the project folder, with its input and output as pipes. */
 export type LanguageServerLaunch = (program: string, args: string[], cwd: string) => import('node:child_process').ChildProcess;

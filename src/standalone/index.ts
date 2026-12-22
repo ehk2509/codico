@@ -5,6 +5,8 @@ export { SessionStore } from './sessions';
 export { ProjectContext } from './projectContext';
 export { StdioMcp, loadMcpConfig } from './mcp';
 export { CliBrowser, pngSize } from './browser';
+export { CliDesktop, matchWindow, matchElement, elementLine, bridgeRunner } from './desktop';
+export { LINUX_BRIDGE, MAC_BRIDGE, WINDOWS_BRIDGE } from './desktopBridges';
 export { nativeToolCallToToolCall } from '../nativeTools';
 export { parseToolCalls } from '../toolParser';
 export type { StandaloneConfig, StandaloneEvent } from './agent';

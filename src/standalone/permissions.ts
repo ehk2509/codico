@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { CompiledRule, compileIgnoreRules, ignoredByRules } from '../ignorePattern';
 
 /** Kinds of action that can be approved for the session (or saved for the folder) instead of each time. */
-export type ApprovalKind = 'edits' | 'read-commands' | 'commands' | 'mcp' | 'browser' | 'web';
+export type ApprovalKind = 'edits' | 'read-commands' | 'commands' | 'mcp' | 'browser' | 'web' | 'desktop';
 
 export const APPROVAL_KINDS: { kind: ApprovalKind; label: string; hint: string }[] = [
     { kind: 'edits', label: 'File edits', hint: 'write and edit files in this folder' },
@@ -16,6 +16,7 @@ export const APPROVAL_KINDS: { kind: ApprovalKind; label: string; hint: string }
     { kind: 'commands', label: 'All commands', hint: 'any shell command, with your account\'s rights' },
     { kind: 'mcp', label: 'MCP tool calls', hint: 'tools of the connected MCP servers' },
     { kind: 'browser', label: 'Browser actions', hint: 'open pages, click and type' },
+    { kind: 'desktop', label: 'Desktop actions', hint: 'read other windows, click and type in them' },
     { kind: 'web', label: 'Web pages and searches', hint: 'read a URL, search the web' },
 ];
 
@@ -34,6 +35,7 @@ export function approvalKind(kind: 'write' | 'command', description: string, cwd
     if (/^Run local TypeScript diagnostics/.test(description)) { return 'commands'; }
     if (/^Call MCP tool /.test(description)) { return 'mcp'; }
     if (/^(?:Navigate browser|Click browser|Type text into browser)/.test(description)) { return 'browser'; }
+    if (/^Desktop: /.test(description)) { return 'desktop'; }
     if (/^(?:Read external webpage|Search the web)/.test(description)) { return 'web'; }
     return undefined;
 }
