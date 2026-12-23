@@ -48,6 +48,11 @@ function providerErrors(record) {
   return (record.metrics?.trace || []).filter(event => event.tool === 'error').map(event => event.target);
 }
 
+/** Milliseconds as minutes, one decimal; '-' when not measured. */
+function minutes(ms) {
+  return Number.isFinite(ms) ? (ms / 60_000).toFixed(1) : '-';
+}
+
 function median(values) {
   if (!values.length) { return 0; }
   const xs = [...values].sort((a,b) => a-b);
@@ -242,6 +247,10 @@ async function main() {
       console.log(`\n=== [${results.length + 1}/${tasks.length * repetitions}] ${runId} ===`);
       console.log(`base: ${task.baseCommit.slice(0, 12)}  category: ${task.category}`);
 
+      // How long each phase of the run took, whatever the agent (oracle and noop take no model time, but their setup and tests do)
+      const runStarted = Date.now();
+      let lapStarted = runStarted;
+      const lap = name => { const now = Date.now(); record.timings[name] = now - lapStarted; lapStarted = now; };
       let record = {
         suiteVersion: suite.suiteVersion,
         taskId: task.id,
@@ -262,6 +271,7 @@ async function main() {
         diffStat: '',
         verifier: {},
         invalidVerifier: false,
+        timings: {},
       };
 
       let instanceDir = '';
@@ -301,6 +311,7 @@ async function main() {
           throw new Error(record.verifier.stderr);
         }
 
+        lap('setupMs'); // the workspace, its install and the verifier
         record.setupOk = true;
         record.agent = agentName;
         const fixCommit = task.fixCommit || task.verifierCommit;
@@ -309,6 +320,7 @@ async function main() {
         // The project's own tests before the agent: what it must not break
         const projectTestsIn = (dir, files) => external ? externalTests(dir, external, files) : projectTests(dir);
         const testsBefore = regressionCheck ? projectTestsIn(workspace) : null;
+        lap('testsBeforeMs');
         let finalReply = '';
         let passport = null;
         let costUsd = null;
@@ -400,6 +412,7 @@ async function main() {
           if (!result.ok) { record.agentError = result.finalReply; }
         }
 
+        lap('agentMs');
         // Capture the agent's edits BEFORE injecting the hidden verifier.
         const status = run('git', ['status', '--porcelain'], { cwd: workspace });
         record.changedFiles = status.stdout.split(/\r?\n/).filter(Boolean).map(line => line.slice(3));
@@ -434,6 +447,7 @@ async function main() {
           }
         }
 
+        lap('testsAfterMs'); // the agent's patch, and the project's tests after it
         const verifierName = `__codico_eval_${safeName(task.id)}.test.js`;
         // Another project's verifier sits where its test file was, so that its imports and the test runner find it
         const verifierRelative = external ? path.posix.join(path.posix.dirname(task.verifierFile), verifierName) : `tests/${verifierName}`;
@@ -449,6 +463,7 @@ async function main() {
           ? vitest(external, [verifierRelative, '-t', task.testNamePattern])
           : [npmCommand(), ['test', '--', `--test-name-pattern=${task.testNamePattern}`, `tests/${verifierName}`]];
         const verify = run(verifyCommand, verifyArgs, { cwd: workspace, timeout: 5 * 60_000 });
+        lap('verifierMs');
         record.verifierOk = verify.status === 0;
         record.verifier = {
           status: verify.status,
@@ -470,6 +485,7 @@ async function main() {
       } catch (error) {
         record.error = error instanceof Error ? error.stack || error.message : String(error);
       } finally {
+        record.timings.totalMs = Date.now() - runStarted;
         cleanupEvaluationProcesses(instanceDir);
         const file = path.join(resultDir, `${safeName(runId)}.json`);
         fs.writeFileSync(file, JSON.stringify(record, null, 2));
@@ -482,6 +498,7 @@ async function main() {
       const errors = providerErrors(record);
       console.log(record.success ? 'PASS' : 'FAIL',
         record.metrics ? `steps=${record.metrics.steps} tools=${record.metrics.toolCalls} tokens=${record.metrics.totalTokens}` : '',
+        `agent=${minutes(record.timings.agentMs)}min run=${minutes(record.timings.totalMs)}min`,
         errors.length ? `| model request failed: ${errors[0]}` : '');
     }
   }
@@ -505,6 +522,11 @@ async function main() {
     medianTokensSuccessful: median(passed.map(r => r.metrics?.totalTokens || 0).filter(Boolean)),
     medianStepsSuccessful: median(passed.map(r => r.metrics?.steps || 0).filter(Boolean)),
     medianToolCallsSuccessful: median(passed.map(r => r.metrics?.toolCalls || 0).filter(Boolean)),
+    // Wall-clock time the runner measured: the agent's part of each run, and whole runs (setup, tests and verifier included)
+    medianAgentMinutes: Number(minutes(median(results.map(r => r.timings?.agentMs).filter(Number.isFinite)))) || 0,
+    totalRunMinutes: Number(minutes(results.reduce((sum, r) => sum + (r.timings?.totalMs || 0), 0))) || 0,
+    totalTokens: results.reduce((sum, r) => sum + (r.metrics?.totalTokens || 0), 0),
+    totalCostUsd: results.reduce((sum, r) => sum + (r.quality?.costUsd || 0), 0),
     accoAttempts: valid.reduce((n, r) => n + (r.metrics?.acco?.attempts || 0), 0),
     accoChanged: valid.reduce((n, r) => n + (r.metrics?.acco?.changed || 0), 0),
     accoFailOpen: valid.reduce((n, r) => n + (r.metrics?.acco?.failOpen || 0), 0),
@@ -516,9 +538,24 @@ async function main() {
   };
 
   fs.writeFileSync(path.join(resultDir, 'summary.json'), JSON.stringify(summary, null, 2));
-  const rows = results.map(r =>
-    `| ${r.taskId}${repetitions > 1 ? ` r${r.repetition}` : ''} | ${r.category} | ${r.invalidVerifier ? 'INVALID' : (r.metrics && r.withinTokenBudget === false ? 'OVER_BUDGET' : (r.success ? 'PASS' : 'FAIL'))} | ${r.metrics?.steps ?? '-'} | ${r.metrics?.toolCalls ?? '-'} | ${r.metrics?.totalTokens ?? '-'} | ${r.metrics?.projectedCharsOmitted ?? '-'} | ${r.metrics?.acco?.changed ?? '-'} / ${r.metrics?.acco?.attempts ?? '-'} | ${r.metrics?.acco?.charsSaved ?? '-'} | ${r.metrics?.acco?.failOpen ?? '-'} | ${r.changedFiles.length} |`
-  );
+  // An agent without a model (the oracle, noop, a replay) has no steps, tokens or cost: shown as '-', not 0
+  const modelless = !['codico', 'codico-cli', 'claude-code'].includes(agentName);
+  const modelFigure = value => modelless ? '-' : (value ?? '-');
+  // Columns of the context projection and ACCO only when a run used them
+  const projected = results.some(r => r.metrics?.projectedCharsOmitted);
+  const acco = results.some(r => r.metrics?.acco?.attempts);
+  const columns = [
+    ['Task', r => `${r.taskId}${repetitions > 1 ? ` r${r.repetition}` : ''}`], ['Category', r => r.category],
+    ['Result', r => r.invalidVerifier ? 'INVALID' : (r.metrics && r.withinTokenBudget === false ? 'OVER_BUDGET' : (r.success ? 'PASS' : 'FAIL'))],
+    ['Steps', r => modelFigure(r.metrics?.steps)], ['Tool calls', r => modelFigure(r.metrics?.toolCalls)], ['Tokens', r => modelFigure(r.metrics?.totalTokens)],
+    ['Cost', r => modelless ? '-' : (Number.isFinite(r.quality?.costUsd) ? `$${r.quality.costUsd.toFixed(3)}` : '-')],
+    ['Agent min', r => minutes(r.timings?.agentMs)], ['Tests min', r => minutes((r.timings?.testsBeforeMs ?? NaN) + (r.timings?.testsAfterMs ?? NaN) + (r.timings?.verifierMs ?? NaN))],
+    ['Run min', r => minutes(r.timings?.totalMs)],
+    ...(projected ? [['Context chars omitted', r => r.metrics?.projectedCharsOmitted ?? '-']] : []),
+    ...(acco ? [['ACCO changed/attempts', r => `${r.metrics?.acco?.changed ?? '-'} / ${r.metrics?.acco?.attempts ?? '-'}`], ['ACCO chars saved', r => r.metrics?.acco?.charsSaved ?? '-'], ['ACCO fail-open', r => r.metrics?.acco?.failOpen ?? '-']] : []),
+    ['Files changed', r => r.changedFiles.length],
+  ];
+  const rows = results.map(r => `| ${columns.map(([, value]) => value(r)).join(' | ')} |`);
   const markdown = [
     `# Codico coding holdout — ${suite.suiteVersion}`,
     '',
@@ -528,13 +565,15 @@ async function main() {
     ...(() => { const failed = valid.filter(r => providerErrors(r).length); return failed.length ? [`Runs with a failed model request: **${failed.length}** (first: ${providerErrors(failed[0])[0]})`] : []; })(),
     `Token ceiling: **${maxTotalTokens > 0 ? maxTotalTokens.toLocaleString() : 'none'}**`,
     `Over-budget valid tasks: **${overBudget.length}**`,
-    `Median successful tokens: **${summary.medianTokensSuccessful || 'n/a'}**`,
-    `ACCO changed requests: **${summary.accoChanged}/${summary.accoAttempts}**`,
-    `ACCO provider JSON chars saved: **${summary.accoCharsSaved.toLocaleString()}**`,
-    `ACCO fail-open requests: **${summary.accoFailOpen}**`,
+    ...(modelless ? [`No model: no steps, tokens or cost (${agentName})`] : [
+      `Median successful tokens: **${summary.medianTokensSuccessful || 'n/a'}**`,
+      `Tokens in all: **${summary.totalTokens.toLocaleString()}** · cost in all: **$${summary.totalCostUsd.toFixed(3)}**`,
+    ]),
+    `Median agent time: **${summary.medianAgentMinutes} min** · all runs: **${summary.totalRunMinutes} min** (setup, the project's tests before and after, and the hidden verifier included)`,
+    ...(acco ? [`ACCO changed requests: **${summary.accoChanged}/${summary.accoAttempts}**`, `ACCO provider JSON chars saved: **${summary.accoCharsSaved.toLocaleString()}**`, `ACCO fail-open requests: **${summary.accoFailOpen}**`] : []),
     '',
-    '| Task | Category | Result | Steps | Tool calls | Tokens | Context chars omitted | ACCO changed/attempts | ACCO chars saved | ACCO fail-open | Files changed |',
-    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    `| ${columns.map(([name]) => name).join(' | ')} |`,
+    `|${columns.map(([, ], i) => i < 2 ? '---' : '---:').join('|')}|`,
     ...rows,
     '',
     scorecardMarkdown(summary.quality),
