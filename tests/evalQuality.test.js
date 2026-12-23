@@ -4,7 +4,7 @@ const cp = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { claimedCompletion, parseTap, regressions, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown } = require('../scripts/eval/quality.js');
+const { claimedCompletion, parseTap, vitestTests, regressions, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown } = require('../scripts/eval/quality.js');
 const { claudeCodeEvidence, codicoCliEvidence, codicoCliCommand, recordedPatch, applyRecordedPatch } = require('../scripts/eval/agents.js');
 const { compare, signTest } = require('../scripts/eval/compare.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
@@ -31,6 +31,34 @@ test('a reply that presents the task as done is a claim; questions and admission
 
 // A child of a test reports to its parent runner, not as TAP, unless it is told it runs on its own
 const withoutTestContext = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => key !== 'NODE_TEST_CONTEXT'));
+
+test("another project's tests from vitest's JSON report: each test by its file and blocks, skipped ones left out; a regression found the same way", () => {
+  const root = path.join(os.tmpdir(), 'workspace');
+  const report = { testResults: [
+    { name: path.join(root, 'tests', 'unit', 'a.test.js'), assertionResults: [
+      { ancestorTitles: ['core', 'merge'], title: 'keeps symbols', status: 'passed' },
+      { ancestorTitles: [], title: 'top level', status: 'failed' },
+      { ancestorTitles: ['core'], title: 'later', status: 'skipped' },
+      { ancestorTitles: ['core'], title: 'planned', status: 'todo' },
+    ] },
+  ] };
+  const tests = vitestTests(report, root);
+  assert.deepEqual([...tests], [['tests/unit/a.test.js › core › merge › keeps symbols', true], ['tests/unit/a.test.js › top level', false]]);
+  assert.deepEqual([...vitestTests(undefined, root)], []);
+  const after = vitestTests({ testResults: [{ name: path.join(root, 'tests', 'unit', 'a.test.js'), assertionResults: [
+    { ancestorTitles: ['core', 'merge'], title: 'keeps symbols', status: 'failed' }] }] }, root);
+  // A test the historical fix rewrote is matched by its title, inside its blocks
+  assert.deepEqual(regressions(tests, after).regressions, ['tests/unit/a.test.js › core › merge › keeps symbols']);
+  assert.deepEqual(regressions(tests, after, ['keeps symbols']).regressions, []);
+});
+
+test('tests nested in describe blocks (it and test, any quote) are read by name, as top-level ones are', () => {
+  const { testSources, rewrittenTests } = require('../scripts/eval/quality.js');
+  const before = "describe('x', () => {\n  it('keeps', () => { a(); });\n  it(`changes`, () => { b(); });\n  test(\"goes\", () => {});\n});\n";
+  const after = "describe('x', () => {\n  it('keeps', () => { a(); });\n  it(`changes`, () => { c(); });\n});\n";
+  assert.deepEqual([...testSources(before).keys()], ['keeps', 'changes', 'goes']);
+  assert.deepEqual(rewrittenTests(before, after), ['changes', 'goes']);
+});
 
 test('TAP from node --test: every test by its full name, skipped ones left out', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codico-tap-'));

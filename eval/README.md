@@ -46,6 +46,80 @@ The first run's one failure led to the last correction (the body of tools-stream
 
 These are the model's misses, and they vary from run to run. In both, the independent reviewer disputed the work twice before the turn ended. It also disputes most runs that pass (17 and 21 of 30 runs had a dispute, 10 and 6 had two), so escalating to a stronger model on a dispute (`codico.escalationModel`) would hand a third or more of the tasks to it.
 
+## A second suite: axios issues
+
+`eval/tasks-axios.json` holds 30 tasks from [axios](https://github.com/axios/axios), the most used HTTP client for JavaScript. It tests whether Codico solves another project's real issues, in a codebase it has not seen. The holdout above comes from Codico's own history.
+
+Each task is an axios issue closed by a pull request merged between April and December 2026:
+
+- **The request** is written from the issue. It states everything the hidden tests check (an error code, a message, a format, the name of an option), but not how to fix it.
+- **The base** is the commit the fix was merged onto.
+- **The hidden verifier** is the fix's own test file, as the fix left it, filtered to the tests the fix added. It is run with vitest's `unit` project.
+- **Regressions** are checked by running axios's unit project (about 2,000 tests) before and after the agent.
+
+| Area | Tasks |
+|---|---|
+| Node http adapter (sockets, keep-alive, redirects, proxies, timeouts, credentials) | 13 |
+| Errors (`AxiosError`, stack decoration) | 4 |
+| Helpers (data URIs, progress events, `buildURL`, React Native FormData) | 4 |
+| Form data to JSON | 3 |
+| fetch adapter | 2 |
+| Merging configs and data (symbol keys) | 2 |
+| Headers | 1 |
+| Interceptors | 1 |
+
+### How it was built
+
+`scripts/eval/mine-issues.js` builds the suite in two steps:
+
+1. **mine** searched GitHub for axios pull requests merged since June 2025 that close an issue: 122. Of these, 33 change source code (at most 150 lines) and add named Node unit tests.
+2. **build** writes the suite from the candidates kept and their requests.
+
+Three candidates were dropped:
+
+- **env-proxy (#10942)** tests a new internal function with exact Node version cut-offs that no request could state without dictating the code.
+- **The keep-alive listener fix (#11442)** has 17 tests. Many of them check edge cases raised by automated review of the pull request, which the issue does not describe.
+- **The fetch fix for `utils.global` (#7260)** has a test that already passes before the fix, in Node.
+
+### Validation
+
+The runner validated every task locally (`--no-regression-check`), then on GitHub's runners (Node 20) with the regression check. Each verifier fails at its base (`--agent noop`) and passes with the fix applied (`--agent oracle`): 30 out of 30 both ways, in both places.
+
+Axios's own unit tests flake on GitHub's runners. vitest runs the test files in parallel, and some of them listen on the same fixed ports. In a no-op run, which changes nothing, up to 10 tests failed after "the agent" and passed when run again. Three tests failed both times when the whole suite ran again:
+
+- the HTTP/2 session test "should use different sessions for different authorities", after the form-data fix;
+- one with the download-progress fix;
+- one in a no-op run.
+
+So a test that passed before the agent and fails after is now run again with only its file. If it passes there, it counts as flaky, not as a regression.
+
+The runner times each phase of every run, whatever the agent. An oracle run takes about 3.5 minutes on this machine:
+
+| Phase | Time |
+|---|---|
+| Setup | 2 s |
+| Axios's unit tests, before | about 1 min |
+| The patch | under 1 s |
+| The unit tests, after | about 2 min |
+| The hidden tests | 2 s |
+
+### How the runner handles another project
+
+The runner works with a suite that names a `repository` (`url`, `install`, `installFallback`, `tests`):
+
+- **Clone:** it clones the project once, with its whole history (`--repo-cache` sets where), and makes each task's workspace from that clone.
+- **Install:** it installs with `npm ci --ignore-scripts`, so that no package's install script runs. Three commits' lockfiles miss a package their `package.json` lists, which `npm ci` refuses; for them it falls back to `npm install --no-save`, then restores the tracked files.
+- **Hidden tests:** each verifier sits next to the test file it came from, and runs with `vitest run --project unit <file> -t <pattern>`.
+- **Regressions:** they are read from vitest's JSON report.
+
+Agents only receive the workspace folder, so the extension, the CLI and the reference agents run on it unchanged:
+
+```sh
+node scripts/eval/run.js --agent codico --engine lean --suite eval/tasks-axios.json --model anthropic/claude-haiku-5.5
+```
+
+In the workflow, give `suite=eval/tasks-axios.json`.
+
 ## Suite v7: the 30 tasks
 
 The suite contains **30 tasks** from historical Codico bug fixes and features. Every one is proven valid:

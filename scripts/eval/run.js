@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { missingVerifierOutModules } = require('./verifierPreflight');
 const { evaluateHoldoutResult } = require('./resultPolicy');
-const { parseTap, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
+const { parseTap, vitestTests, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
 const { runClaudeCode, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
 
 const root = path.resolve(__dirname, '../..');
@@ -48,6 +48,11 @@ function providerErrors(record) {
   return (record.metrics?.trace || []).filter(event => event.tool === 'error').map(event => event.target);
 }
 
+/** Milliseconds as minutes, one decimal; '-' when not measured. */
+function minutes(ms) {
+  return Number.isFinite(ms) ? (ms / 60_000).toFixed(1) : '-';
+}
+
 function median(values) {
   if (!values.length) { return 0; }
   const xs = [...values].sort((a,b) => a-b);
@@ -55,12 +60,19 @@ function median(values) {
   return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
 }
 
-function loadVerifier(task) {
+function loadVerifier(task, external) {
   if (task.verifierPath) {
     return {
       source: fs.readFileSync(path.join(root, task.verifierPath), 'utf8'),
       label: task.verifierPath,
     };
+  }
+
+  // Another project's task: the test file as its fix left it
+  if (external) {
+    const shown = run('git', ['show', `${task.fixCommit}:${task.verifierFile}`], { cwd: external.dir });
+    if (shown.status !== 0) { throw new Error(`Cannot load the verifier of ${task.id}: ${shown.stderr}`); }
+    return { source: shown.stdout, label: `${external.url}@${task.fixCommit.slice(0, 12)}:${task.verifierFile}` };
   }
 
   if (!task.verifierCommit) {
@@ -93,6 +105,44 @@ function projectTests(workspace) {
   delete env.NODE_TEST_CONTEXT; // else node --test reports to a parent runner instead of as TAP
   const tests = run(npmCommand(), ['test', '--', '--test-reporter=tap'], { cwd: workspace, env, timeout: 10 * 60_000 });
   return parseTap(tests.stdout);
+}
+
+/**
+ * Another project's repository (a suite of its issues): cloned once, with its whole history since tasks start from
+ * old commits, and fetched again when a task's commit is missing. --repo-cache sets where the clones are kept.
+ */
+function externalRepository(config, tasks) {
+  const cache = path.resolve(arg('--repo-cache', path.join(os.tmpdir(), 'codico-eval-repos')));
+  const dir = path.join(cache, safeName(config.url.replace(/^https?:\/\//, '').replace(/\.git$/, '')));
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(cache, { recursive: true });
+    const clone = run('git', ['clone', '--quiet', '--no-checkout', config.url, dir], { timeout: 15 * 60_000 });
+    if (clone.status !== 0) { throw new Error(`git clone ${config.url} failed:\n${clone.stderr}`); }
+  }
+  const has = commit => run('git', ['cat-file', '-e', `${commit}^{commit}`], { cwd: dir }).status === 0;
+  if (tasks.some(task => !has(task.baseCommit) || !has(task.fixCommit))) {
+    const fetch = run('git', ['fetch', '--quiet', 'origin'], { cwd: dir, timeout: 15 * 60_000 });
+    if (fetch.status !== 0) { throw new Error(`git fetch in ${dir} failed:\n${fetch.stderr}`); }
+  }
+  return { ...config, dir };
+}
+
+/** The vitest command in a workspace: the project the suite names, then the arguments. */
+function vitest(external, args) {
+  return [npmCommand(), ['exec', '--', 'vitest', 'run', ...(external.tests && external.tests.project ? ['--project', external.tests.project] : []), ...args]];
+}
+
+/**
+ * Another project's tests in the task workspace, as vitest reports them (JSON): each test, named by its file and
+ * the blocks it is in, and whether it passed. Skipped tests are left out. `files`: only those test files.
+ */
+function externalTests(workspace, external, files = []) {
+  const out = path.join(os.tmpdir(), `codico-eval-vitest-${process.pid}-${Date.now()}.json`);
+  const [command, args] = vitest(external, ['--reporter=json', `--outputFile=${out}`, ...files]);
+  run(command, args, { cwd: workspace, timeout: 20 * 60_000 });
+  try { return vitestTests(JSON.parse(fs.readFileSync(out, 'utf8')), workspace); }
+  catch { return new Map(); } // no report: the suite did not run, which the comparison reads as a broken build
+  finally { fs.rmSync(out, { force: true }); }
 }
 
 /** The model's price per token on OpenRouter, or the prices given (dollars per million tokens). */
@@ -150,6 +200,9 @@ async function main() {
   );
   if (limit > 0) { tasks = tasks.slice(0, limit); }
   if (!tasks.length) { throw new Error(`No tasks match --filter ${filterRaw}`); }
+  // A suite of another project's issues: its repository, cloned once; the tasks' workspaces come from it
+  const external = suite.repository ? externalRepository(suite.repository, tasks) : null;
+  const repoRoot = external ? external.dir : root;
 
   // Build the current Codico extension before VS Code loads it from
   // extensionDevelopmentPath. Historical task worktrees are compiled separately
@@ -194,6 +247,10 @@ async function main() {
       console.log(`\n=== [${results.length + 1}/${tasks.length * repetitions}] ${runId} ===`);
       console.log(`base: ${task.baseCommit.slice(0, 12)}  category: ${task.category}`);
 
+      // How long each phase of the run took, whatever the agent (oracle and noop take no model time, but their setup and tests do)
+      const runStarted = Date.now();
+      let lapStarted = runStarted;
+      const lap = name => { const now = Date.now(); record.timings[name] = now - lapStarted; lapStarted = now; };
       let record = {
         suiteVersion: suite.suiteVersion,
         taskId: task.id,
@@ -214,26 +271,37 @@ async function main() {
         diffStat: '',
         verifier: {},
         invalidVerifier: false,
+        timings: {},
       };
 
       let instanceDir = '';
       let verifierSource = '';
 
       try {
-        const add = run('git', ['worktree', 'add', '--detach', workspace, task.baseCommit]);
+        const add = run('git', ['worktree', 'add', '--detach', workspace, task.baseCommit], { cwd: repoRoot });
         if (add.status !== 0) {
           throw new Error(`git worktree add failed. Ensure full history is present (git fetch --unshallow or fetch-depth: 0).\n${add.stderr}`);
         }
 
-        const install = run(npmCommand(), ['ci'], { cwd: workspace, timeout: 5 * 60_000 });
-        if (install.status !== 0) {
-          throw new Error(`npm ci failed in task workspace:\n${tail(install.stderr)}`);
+        // Another project installs its own way (its suite says how: without running its install scripts, say)
+        const installWith = ([command, ...args]) => run(command === 'npm' ? npmCommand() : command, args, { cwd: workspace, timeout: 5 * 60_000 });
+        const installCommand = external ? external.install : ['npm', 'ci'];
+        let install = installWith(installCommand);
+        // A commit whose lockfile does not match its package.json (npm ci refuses it): the suite's fallback, then the
+        // workspace's tracked files as the commit has them, so that the agent starts from a clean tree
+        if (install.status !== 0 && external && external.installFallback) {
+          install = installWith(external.installFallback);
+          run('git', ['checkout', '--', '.'], { cwd: workspace });
+          record.installFallback = true;
         }
-        const loadedVerifier = loadVerifier(task);
+        if (install.status !== 0) {
+          throw new Error(`${installCommand.join(' ')} failed in task workspace:\n${tail(install.stderr)}`);
+        }
+        const loadedVerifier = loadVerifier(task, external);
         verifierSource = loadedVerifier.source;
         record.verifierSource = loadedVerifier.label;
 
-        const missingModules = missingVerifierOutModules(verifierSource, workspace);
+        const missingModules = external ? [] : missingVerifierOutModules(verifierSource, workspace);
         if (missingModules.length > 0) {
           record.invalidVerifier = true;
           record.verifier = {
@@ -243,13 +311,16 @@ async function main() {
           throw new Error(record.verifier.stderr);
         }
 
+        lap('setupMs'); // the workspace, its install and the verifier
         record.setupOk = true;
         record.agent = agentName;
         const fixCommit = task.fixCommit || task.verifierCommit;
-        record.referenceFiles = fixCommit ? referenceFiles(root, task.baseCommit, fixCommit) : null;
-        record.expectedTestChanges = fixCommit ? expectedTestChanges(root, task.baseCommit, fixCommit, rewrittenTests) : [];
+        record.referenceFiles = fixCommit ? referenceFiles(repoRoot, task.baseCommit, fixCommit) : null;
+        record.expectedTestChanges = fixCommit ? expectedTestChanges(repoRoot, task.baseCommit, fixCommit, rewrittenTests) : [];
         // The project's own tests before the agent: what it must not break
-        const testsBefore = regressionCheck ? projectTests(workspace) : null;
+        const projectTestsIn = (dir, files) => external ? externalTests(dir, external, files) : projectTests(dir);
+        const testsBefore = regressionCheck ? projectTestsIn(workspace) : null;
+        lap('testsBeforeMs');
         let finalReply = '';
         let passport = null;
         let costUsd = null;
@@ -333,7 +404,7 @@ async function main() {
           finalReply = '';
           costUsd = 0;
         } else {
-          const result = applyOracle(root, workspace, task.baseCommit, fixCommit);
+          const result = applyOracle(repoRoot, workspace, task.baseCommit, fixCommit);
           record.agentOk = result.ok;
           record.metrics = { steps: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
           finalReply = result.finalReply;
@@ -341,6 +412,7 @@ async function main() {
           if (!result.ok) { record.agentError = result.finalReply; }
         }
 
+        lap('agentMs');
         // Capture the agent's edits BEFORE injecting the hidden verifier.
         const status = run('git', ['status', '--porcelain'], { cwd: workspace });
         record.changedFiles = status.stdout.split(/\r?\n/).filter(Boolean).map(line => line.slice(3));
@@ -361,20 +433,25 @@ async function main() {
         record.patchFile = patchName;
         record.patchTruncated = patch.stdout.length > patchLimit;
         // The project's own tests after the agent, before the hidden verifier joins them
-        let testsAfter = regressionCheck ? projectTests(workspace) : null;
+        let testsAfter = regressionCheck ? projectTestsIn(workspace) : null;
         // A test that passed before and fails now is run again: only a failure that repeats is a
         // regression; one that passes the second time is flaky, and recorded as such
         if (testsAfter && testsBefore) {
           const suspects = [...testsBefore.entries()].filter(([name, ok]) => ok && testsAfter.get(name) === false).map(([name]) => name);
           if (suspects.length) {
-            const again = projectTests(workspace);
+            // Another project's test files run in parallel (vitest), and some of them share fixed ports: a suspect's
+            // file runs again on its own, so a test that only fails beside another one counts as flaky
+            const again = projectTestsIn(workspace, external ? [...new Set(suspects.map(name => name.split(' › ')[0]))] : undefined);
             record.flakyTests = suspects.filter(name => again.get(name) === true);
             testsAfter = new Map([...testsAfter].map(([name, ok]) => [name, ok || again.get(name) === true]));
           }
         }
 
+        lap('testsAfterMs'); // the agent's patch, and the project's tests after it
         const verifierName = `__codico_eval_${safeName(task.id)}.test.js`;
-        const verifierDest = path.join(workspace, 'tests', verifierName);
+        // Another project's verifier sits where its test file was, so that its imports and the test runner find it
+        const verifierRelative = external ? path.posix.join(path.posix.dirname(task.verifierFile), verifierName) : `tests/${verifierName}`;
+        const verifierDest = path.join(workspace, verifierRelative);
         fs.mkdirSync(path.dirname(verifierDest), { recursive: true });
 
         // Inject only after the agent stops. The same verifier was preflighted
@@ -382,11 +459,11 @@ async function main() {
         fs.writeFileSync(verifierDest, verifierSource);
 
         // The hidden verifier executes only after the agent has stopped.
-        const verify = run(
-          npmCommand(),
-          ['test', '--', `--test-name-pattern=${task.testNamePattern}`, `tests/${verifierName}`],
-          { cwd: workspace, timeout: 5 * 60_000 }
-        );
+        const [verifyCommand, verifyArgs] = external
+          ? vitest(external, [verifierRelative, '-t', task.testNamePattern])
+          : [npmCommand(), ['test', '--', `--test-name-pattern=${task.testNamePattern}`, `tests/${verifierName}`]];
+        const verify = run(verifyCommand, verifyArgs, { cwd: workspace, timeout: 5 * 60_000 });
+        lap('verifierMs');
         record.verifierOk = verify.status === 0;
         record.verifier = {
           status: verify.status,
@@ -408,18 +485,20 @@ async function main() {
       } catch (error) {
         record.error = error instanceof Error ? error.stack || error.message : String(error);
       } finally {
+        record.timings.totalMs = Date.now() - runStarted;
         cleanupEvaluationProcesses(instanceDir);
         const file = path.join(resultDir, `${safeName(runId)}.json`);
         fs.writeFileSync(file, JSON.stringify(record, null, 2));
         results.push(record);
 
-        run('git', ['worktree', 'remove', '--force', workspace]);
+        run('git', ['worktree', 'remove', '--force', workspace], { cwd: repoRoot });
         fs.rmSync(worktreeParent, { recursive: true, force: true });
       }
 
       const errors = providerErrors(record);
       console.log(record.success ? 'PASS' : 'FAIL',
         record.metrics ? `steps=${record.metrics.steps} tools=${record.metrics.toolCalls} tokens=${record.metrics.totalTokens}` : '',
+        `agent=${minutes(record.timings.agentMs)}min run=${minutes(record.timings.totalMs)}min`,
         errors.length ? `| model request failed: ${errors[0]}` : '');
     }
   }
@@ -443,6 +522,11 @@ async function main() {
     medianTokensSuccessful: median(passed.map(r => r.metrics?.totalTokens || 0).filter(Boolean)),
     medianStepsSuccessful: median(passed.map(r => r.metrics?.steps || 0).filter(Boolean)),
     medianToolCallsSuccessful: median(passed.map(r => r.metrics?.toolCalls || 0).filter(Boolean)),
+    // Wall-clock time the runner measured: the agent's part of each run, and whole runs (setup, tests and verifier included)
+    medianAgentMinutes: Number(minutes(median(results.map(r => r.timings?.agentMs).filter(Number.isFinite)))) || 0,
+    totalRunMinutes: Number(minutes(results.reduce((sum, r) => sum + (r.timings?.totalMs || 0), 0))) || 0,
+    totalTokens: results.reduce((sum, r) => sum + (r.metrics?.totalTokens || 0), 0),
+    totalCostUsd: results.reduce((sum, r) => sum + (r.quality?.costUsd || 0), 0),
     accoAttempts: valid.reduce((n, r) => n + (r.metrics?.acco?.attempts || 0), 0),
     accoChanged: valid.reduce((n, r) => n + (r.metrics?.acco?.changed || 0), 0),
     accoFailOpen: valid.reduce((n, r) => n + (r.metrics?.acco?.failOpen || 0), 0),
@@ -454,9 +538,24 @@ async function main() {
   };
 
   fs.writeFileSync(path.join(resultDir, 'summary.json'), JSON.stringify(summary, null, 2));
-  const rows = results.map(r =>
-    `| ${r.taskId}${repetitions > 1 ? ` r${r.repetition}` : ''} | ${r.category} | ${r.invalidVerifier ? 'INVALID' : (r.metrics && r.withinTokenBudget === false ? 'OVER_BUDGET' : (r.success ? 'PASS' : 'FAIL'))} | ${r.metrics?.steps ?? '-'} | ${r.metrics?.toolCalls ?? '-'} | ${r.metrics?.totalTokens ?? '-'} | ${r.metrics?.projectedCharsOmitted ?? '-'} | ${r.metrics?.acco?.changed ?? '-'} / ${r.metrics?.acco?.attempts ?? '-'} | ${r.metrics?.acco?.charsSaved ?? '-'} | ${r.metrics?.acco?.failOpen ?? '-'} | ${r.changedFiles.length} |`
-  );
+  // An agent without a model (the oracle, noop, a replay) has no steps, tokens or cost: shown as '-', not 0
+  const modelless = !['codico', 'codico-cli', 'claude-code'].includes(agentName);
+  const modelFigure = value => modelless ? '-' : (value ?? '-');
+  // Columns of the context projection and ACCO only when a run used them
+  const projected = results.some(r => r.metrics?.projectedCharsOmitted);
+  const acco = results.some(r => r.metrics?.acco?.attempts);
+  const columns = [
+    ['Task', r => `${r.taskId}${repetitions > 1 ? ` r${r.repetition}` : ''}`], ['Category', r => r.category],
+    ['Result', r => r.invalidVerifier ? 'INVALID' : (r.metrics && r.withinTokenBudget === false ? 'OVER_BUDGET' : (r.success ? 'PASS' : 'FAIL'))],
+    ['Steps', r => modelFigure(r.metrics?.steps)], ['Tool calls', r => modelFigure(r.metrics?.toolCalls)], ['Tokens', r => modelFigure(r.metrics?.totalTokens)],
+    ['Cost', r => modelless ? '-' : (Number.isFinite(r.quality?.costUsd) ? `$${r.quality.costUsd.toFixed(3)}` : '-')],
+    ['Agent min', r => minutes(r.timings?.agentMs)], ['Tests min', r => minutes((r.timings?.testsBeforeMs ?? NaN) + (r.timings?.testsAfterMs ?? NaN) + (r.timings?.verifierMs ?? NaN))],
+    ['Run min', r => minutes(r.timings?.totalMs)],
+    ...(projected ? [['Context chars omitted', r => r.metrics?.projectedCharsOmitted ?? '-']] : []),
+    ...(acco ? [['ACCO changed/attempts', r => `${r.metrics?.acco?.changed ?? '-'} / ${r.metrics?.acco?.attempts ?? '-'}`], ['ACCO chars saved', r => r.metrics?.acco?.charsSaved ?? '-'], ['ACCO fail-open', r => r.metrics?.acco?.failOpen ?? '-']] : []),
+    ['Files changed', r => r.changedFiles.length],
+  ];
+  const rows = results.map(r => `| ${columns.map(([, value]) => value(r)).join(' | ')} |`);
   const markdown = [
     `# Codico coding holdout — ${suite.suiteVersion}`,
     '',
@@ -466,13 +565,15 @@ async function main() {
     ...(() => { const failed = valid.filter(r => providerErrors(r).length); return failed.length ? [`Runs with a failed model request: **${failed.length}** (first: ${providerErrors(failed[0])[0]})`] : []; })(),
     `Token ceiling: **${maxTotalTokens > 0 ? maxTotalTokens.toLocaleString() : 'none'}**`,
     `Over-budget valid tasks: **${overBudget.length}**`,
-    `Median successful tokens: **${summary.medianTokensSuccessful || 'n/a'}**`,
-    `ACCO changed requests: **${summary.accoChanged}/${summary.accoAttempts}**`,
-    `ACCO provider JSON chars saved: **${summary.accoCharsSaved.toLocaleString()}**`,
-    `ACCO fail-open requests: **${summary.accoFailOpen}**`,
+    ...(modelless ? [`No model: no steps, tokens or cost (${agentName})`] : [
+      `Median successful tokens: **${summary.medianTokensSuccessful || 'n/a'}**`,
+      `Tokens in all: **${summary.totalTokens.toLocaleString()}** · cost in all: **$${summary.totalCostUsd.toFixed(3)}**`,
+    ]),
+    `Median agent time: **${summary.medianAgentMinutes} min** · all runs: **${summary.totalRunMinutes} min** (setup, the project's tests before and after, and the hidden verifier included)`,
+    ...(acco ? [`ACCO changed requests: **${summary.accoChanged}/${summary.accoAttempts}**`, `ACCO provider JSON chars saved: **${summary.accoCharsSaved.toLocaleString()}**`, `ACCO fail-open requests: **${summary.accoFailOpen}**`] : []),
     '',
-    '| Task | Category | Result | Steps | Tool calls | Tokens | Context chars omitted | ACCO changed/attempts | ACCO chars saved | ACCO fail-open | Files changed |',
-    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    `| ${columns.map(([name]) => name).join(' | ')} |`,
+    `|${columns.map(([, ], i) => i < 2 ? '---' : '---:').join('|')}|`,
     ...rows,
     '',
     scorecardMarkdown(summary.quality),

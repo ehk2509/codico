@@ -4,6 +4,7 @@
  * agent, the files the historical fix changed, the commands the agent ran and their results —
  * and only the claim of completion is read from the agent's reply.
  */
+const path = require('node:path');
 
 // ── Claims ───────────────────────────────────────────────────────────────────
 
@@ -60,6 +61,23 @@ function parseTap(output) {
   return results;
 }
 
+/**
+ * A vitest JSON report (--reporter=json) as the regression check reads a test run: each test that ran, named by its
+ * file (relative to `root`) and the blocks it is in, joined with ' › ' as parseTap names nested tests, and whether it
+ * passed. Skipped and todo tests are left out.
+ */
+function vitestTests(report, root) {
+  const tests = new Map();
+  for (const file of (report && report.testResults) || []) {
+    const name = path.relative(root, file.name || '').split(path.sep).join('/');
+    for (const test of file.assertionResults || []) {
+      if (test.status !== 'passed' && test.status !== 'failed') { continue; }
+      tests.set([name, ...(test.ancestorTitles || []), test.title].join(' › '), test.status === 'passed');
+    }
+  }
+  return tests;
+}
+
 /** Only the innermost of names nested in one another: a file fails when one of its tests does. */
 function leaves(names) {
   return names.filter(name => !names.some(other => other !== name && other.startsWith(`${name} › `)));
@@ -83,7 +101,8 @@ function regressions(before, after, expected = []) {
 /** Top-level tests of a test file, by name, with their source: test('…', …) up to the next one. */
 function testSources(source) {
   const tests = new Map();
-  const starts = [...String(source || '').matchAll(/^test\(\s*(['"])((?:\\.|(?!\1).)*)\1/gm)];
+  // node:test's top-level test(), and the it() and test() of a describe block (vitest, jest, mocha)
+  const starts = [...String(source || '').matchAll(/^[ \t]*(?:test|it)\(\s*(['"`])((?:\\.|(?!\1).)*)\1/gm)];
   starts.forEach((match, i) => tests.set(match[2].replace(/\\(.)/g, '$1'), source.slice(match.index, i + 1 < starts.length ? starts[i + 1].index : undefined).trim()));
   return tests;
 }
@@ -259,5 +278,5 @@ function scorecardMarkdown(summary) {
 }
 
 module.exports = {
-  claimedCompletion, stoppedMidWork, parseTap, regressions, testSources, rewrittenTests, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown, TARGETS,
+  claimedCompletion, stoppedMidWork, parseTap, vitestTests, regressions, testSources, rewrittenTests, unrelatedFiles, tokenCost, scoreRun, summarizeQuality, scorecardMarkdown, TARGETS,
 };

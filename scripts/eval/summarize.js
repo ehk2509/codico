@@ -26,12 +26,15 @@ function rescore(record) {
     stoppedAtLimit: stoppedMidWork(record.finalReply) && !!maxSteps && (record.metrics?.steps || 0) >= maxSteps } };
 }
 
-/** Every run record under a folder (not summaries, not Codico's raw agent output). */
+/**
+ * Every run record under a folder: a JSON file with a taskId. Summaries and Codico's raw agent output have none; they
+ * are not told apart by name, since a task's id may itself end in -agent (its record is then <id>.json, <...>-agent.json).
+ */
 function findRecords(dir) {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) { return findRecords(full); }
-    if (!entry.name.endsWith('.json') || entry.name === 'summary.json' || entry.name.endsWith('-agent.json')) { return []; }
+    if (!entry.name.endsWith('.json') || entry.name === 'summary.json') { return []; }
     try {
       const record = JSON.parse(fs.readFileSync(full, 'utf8'));
       return record && record.taskId ? [record] : [];
