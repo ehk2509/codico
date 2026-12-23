@@ -21,6 +21,18 @@ function collect(paint, toolNames = new Set(['read_file'])) {
   return { stream, text: () => out };
 }
 
+test("streamed markdown hides the tool calls Claude writes in its own form, and the element around them", () => {
+  const { stream, text } = collect(m.painter(false), new Set(['read_file', 'list_directory']));
+  const answer = 'Looking first.\n<function_calls>\n<invoke name="list_directory">\n<parameter name="dirpath">.</parameter>\n</invoke>\n</function_calls>\n' +
+    '<x:invoke name="read_file">\n<x:parameter name="filepath">a.ts</x:parameter>\n</x:invoke>\nThen the plan.';
+  for (let i = 0; i < answer.length; i += 4) { stream.push(answer.slice(i, i + 4)); }
+  stream.end();
+  const rendered = text();
+  assert.doesNotMatch(rendered, /invoke|parameter|function_calls|dirpath|a\.ts/);
+  assert.match(rendered, /Looking first\./);
+  assert.match(rendered, /Then the plan\./);
+});
+
 test('streamed markdown renders line by line and hides text-format tool calls', () => {
   const { stream, text } = collect(m.painter(false));
   const answer = 'Checking.\n\n```read_file\nfilepath: a.ts\n```\n<tool_call>\n{"name":"x"}\n</tool_call>\n# Title\n- item **bold**\n```js\nconst a = 1;\n```\ndone';

@@ -209,6 +209,13 @@ export class MarkdownStream {
             if (this.hidden.close.test(line)) { this.hidden = undefined; }
             return;
         }
+        // Claude's form: an invoke element, to its closing tag, and the tags of the element around its calls
+        if (/^\s*<(?:[\w-]+:)?invoke\s+name=["'][\w.-]+["']\s*>/.test(line)) {
+            this.hidden = { close: /<\/(?:[\w-]+:)?invoke\s*>/ };
+            if (this.hidden.close.test(line)) { this.hidden = undefined; }
+            return;
+        }
+        if (/^\s*<\/?(?:[\w-]+:)?function_calls>\s*$/.test(line)) { return; }
         const width = this.width() - 2;
         const heading = /^(#{1,6})\s+(.*)$/.exec(line);
         if (heading) {

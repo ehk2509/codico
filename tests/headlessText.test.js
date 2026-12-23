@@ -49,3 +49,10 @@ test('a new reply starts clean', () => {
   cleaner.reset();
   assert.equal(cleaner.push('Second.'), 'Second.');
 });
+
+test("a call written in another model's form is removed from the reply too, an answer's code and JSON kept", () => {
+  const { cleanReply } = require('../out/headlessText.js');
+  const raw = 'Reading it.\n<invoke name="read_file">\n<parameter name="filepath">a.ts</parameter>\n</invoke>\n' +
+    '[TOOL_CALLS]list_directory[ARGS]{"dirpath": "."}\nThe config:\n```json\n{"port": 80}\n```\nDone.';
+  assert.equal(cleanReply(raw, true), 'Reading it.\n\nThe config:\n```json\n{"port": 80}\n```\nDone.');
+});

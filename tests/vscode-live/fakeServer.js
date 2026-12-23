@@ -19,7 +19,10 @@ const SCRIPTS = (port) => ({
   clarify: ['<clarify>\nquestion: Which database should I use?\ntype: single\noptions:\n- Postgres\n- SQLite\nfree_input: false\n</clarify>'],
   announce: ["I'll read the config file.", tool('read_file', 'filepath: fixtures/config.txt'), 'The config sets the port.'],
   // A call in an XML syntax Codico does not run (<invoke>): sent back once, then the fenced call runs
-  pseudo_call: ['<invoke name="read_file">\n<parameter name="filepath">fixtures/config.txt</parameter>\n</invoke>', tool('read_file', 'filepath: fixtures/config.txt'), 'The config sets the port.'],
+  // Claude's own syntax, as it writes calls without native tools (through the Claude Code provider): read and run
+  claude_xml_call: ['<invoke name="read_file">\n<parameter name="filepath">fixtures/config.txt</parameter>\n</invoke>', 'The config sets the port.'],
+  // A syntax Codico does not read (an older one): the model is told nothing ran, and writes the call again
+  pseudo_call: ['<tool_use>\n<tool_name>read_file</tool_name>\n<parameters>{"filepath": "fixtures/config.txt"}</parameters>\n</tool_use>', tool('read_file', 'filepath: fixtures/config.txt'), 'The config sets the port.'],
   // Qwen's own XML call: run as the call it stands for, with no correction
   qwen_xml_call: ['Reading it.\n\n<tool_call>\n<function=read_file>\n<parameter=filepath>\nfixtures/config.txt\n</parameter>\n</function>\n</tool_call>', 'The config sets the port.'],
   // Reads, then ends saying the answer comes next: asked once for it

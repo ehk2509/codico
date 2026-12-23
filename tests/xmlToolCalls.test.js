@@ -39,6 +39,52 @@ test('a call still streaming is unclosed; at the end of the stream it is taken a
   assert.deepEqual(scanXmlToolCalls(partial, 0, true).calls[0].call, { name: 'read_file', arguments: { filepath: 'src/a.ts' } });
 });
 
+// As Claude wrote it through the Claude Code provider, which runs it without native tools (2026-12-23, codico 0.19.0)
+const CLAUDE = "I'll look at the project first to understand what it is.\n\n<invoke name=\"list_directory\">\n<parameter name=\"dirpath\">.</parameter>\n</invoke>\n" +
+  '<invoke name="find_files">\n<parameter name="pattern">package.json</parameter>\n</invoke>\n<invoke name="list_directory">\n</invoke>\n';
+
+test("Claude's invoke elements are read as the calls they stand for, typed by the tool schema", () => {
+  const scan = scanXmlToolCalls(CLAUDE);
+  assert.equal(scan.unclosedStart, -1);
+  assert.deepEqual(scan.calls.map(c => c.call), [
+    { name: 'list_directory', arguments: { dirpath: '.' } },
+    { name: 'find_files', arguments: { pattern: 'package.json' } },
+    { name: 'list_directory', arguments: {} },
+  ]);
+  assert.equal(CLAUDE.slice(scan.calls[0].start, scan.calls[0].start + 7), '<invoke');
+  assert.equal(CLAUDE.slice(scan.calls[2].end - 9, scan.calls[2].end), '</invoke>');
+  const tool = nativeToolCallToToolCall(scan.calls[1].call);
+  assert.deepEqual([tool.type, tool.pattern], ['find_files', 'package.json']);
+  // Values typed by the schema, and a file's lines kept
+  const typed = scanXmlToolCalls('<invoke name="read_file">\n<parameter name="filepath">src/a.ts</parameter>\n<parameter name="start_line">10</parameter>\n</invoke>\n' +
+    '<invoke name="write_file">\n<parameter name="filepath">b.py</parameter>\n<parameter name="content">def f():\n    return 1\n</parameter>\n</invoke>');
+  assert.deepEqual(typed.calls.map(c => c.call), [
+    { name: 'read_file', arguments: { filepath: 'src/a.ts', start_line: 10 } },
+    { name: 'write_file', arguments: { filepath: 'b.py', content: 'def f():\n    return 1' } },
+  ]);
+});
+
+test("Claude's calls inside a function_calls element, tags with a namespace prefix: the element's tags belong to the calls", () => {
+  const text = 'Looking.\n<function_calls>\n<x:invoke name="read_file">\n<x:parameter name="filepath">a.txt</x:parameter>\n</x:invoke>\n' +
+    "<x:invoke name='search_files'>\n<x:parameter name='pattern'>TODO</x:parameter>\n</x:invoke>\n</function_calls>\nDone?";
+  const scan = scanXmlToolCalls(text);
+  assert.deepEqual(scan.calls.map(c => c.call), [
+    { name: 'read_file', arguments: { filepath: 'a.txt' } },
+    { name: 'search_files', arguments: { pattern: 'TODO' } },
+  ]);
+  const shown = scan.calls.reduceRight((rest, c) => rest.slice(0, c.start) + rest.slice(c.end), text);
+  assert.equal(shown.replace(/\s+/g, ' ').trim(), 'Looking. Done?');
+});
+
+test('a Claude call still streaming is unclosed; at the end of the stream it is taken as it is; one in a sentence is not a call', () => {
+  const partial = 'Reading.\n<invoke name="read_file">\n<parameter name="filepath">src/a.ts';
+  assert.deepEqual(scanXmlToolCalls(partial), { calls: [], unclosedStart: partial.indexOf('<invoke') });
+  assert.deepEqual(scanXmlToolCalls(partial, 0, true).calls[0].call, { name: 'read_file', arguments: { filepath: 'src/a.ts' } });
+  assert.deepEqual(scanXmlToolCalls('Claude writes <invoke name="read_file"> elements.'), { calls: [], unclosedStart: -1 });
+  assert.equal(partialXmlOpenerLength('text\n<inv'), 4);
+  assert.equal(partialXmlOpenerLength('text\n<function_c'), 11);
+});
+
 test('a tag mentioned in a sentence is not a call', () => {
   assert.deepEqual(scanXmlToolCalls('Qwen writes `<tool_call>` blocks, and <function=x> inline.'), { calls: [], unclosedStart: -1 });
 });

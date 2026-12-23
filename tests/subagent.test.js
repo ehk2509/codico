@@ -157,20 +157,31 @@ test('the delegate tool in both formats', () => {
   assert.deepEqual(rules, rules.map((_, i) => i + 1));
 });
 
-test('a tool call in a syntax Codico does not read is not taken for the report', async () => {
+test("a tool call in Claude's own syntax runs, without the results the model made up; one in a syntax Codico does not read is not taken for the report", async () => {
   const xml = '<invoke name="search_files">\n<parameter name="pattern">compact</parameter>\n</invoke>\n\nTool Results:\n[search_files] No matches found.';
   const m = model([
     [{ type: 'content', text: xml }],
-    [{ type: 'content', text: `${F}search_files\npattern: compact\n${F}\n` }],
     [{ type: 'content', text: 'Report: compaction is in src/historyCompaction.ts.' }],
   ]);
   const ran = [];
   const result = await runSubagent('Find compaction.', { request: m.request, nativeTools: false, signal: noAbort, runTool: async t => { ran.push(t.type); return 'real result'; } });
   assert.deepEqual(ran, ['search_files']);
   assert.equal(result.report, 'Report: compaction is in src/historyCompaction.ts.');
-  assert.match(m.seen[1].history[2].content, /That was not a tool call Codico can run, so nothing was executed and any results you wrote are not real/);
+  assert.match(JSON.stringify(m.seen[1].history), /real result/);
+  assert.doesNotMatch(JSON.stringify(m.seen[1].history), /No matches found/);
+  // An older syntax, which Codico does not read: said back, so the model writes the call again
+  const old = '<tool_use>\n<tool_name>search_files</tool_name>\n<parameters>{"pattern": "compact"}</parameters>\n</tool_use>\n\nTool Results: nothing found.';
+  const corrected = model([
+    [{ type: 'content', text: old }],
+    [{ type: 'content', text: `${F}search_files\npattern: compact\n${F}\n` }],
+    [{ type: 'content', text: 'Report: compaction is in src/historyCompaction.ts.' }],
+  ]);
+  const rerun = [];
+  await runSubagent('Find compaction.', { request: corrected.request, nativeTools: false, signal: noAbort, runTool: async t => { rerun.push(t.type); return 'real result'; } });
+  assert.deepEqual(rerun, ['search_files']);
+  assert.match(corrected.seen[1].history[2].content, /That was not a tool call Codico can run, so nothing was executed and any results you wrote are not real/);
   // It is corrected twice at most; after that what it wrote is returned as it is
-  const stubborn = model([[{ type: 'content', text: xml }], [{ type: 'content', text: xml }], [{ type: 'content', text: xml }]]);
+  const stubborn = model([[{ type: 'content', text: old }], [{ type: 'content', text: old }], [{ type: 'content', text: old }]]);
   const gaveUp = await runSubagent('x', { request: stubborn.request, nativeTools: false, signal: noAbort, runTool: async () => 'r' });
   assert.equal(gaveUp.requests, 3);
   assert.equal(gaveUp.outcome, 'done');

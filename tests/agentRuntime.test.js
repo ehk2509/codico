@@ -500,6 +500,47 @@ test("tools only the host has (its browser, debugger, web search) are offered an
   assert.equal(hosted.length, 4, 'a tool the tier does not allow is not run');
 });
 
+test("calls written in Claude's own form run, and what the reply wrote after its last call is neither shown nor kept", async t => {
+  const cwd = fixture(t);
+  put(cwd, 'notes.md', 'HELLO-FROM-NOTES\n');
+  // Through the Claude Code provider the model has no native tools: it writes its calls, then goes on as if it had their results
+  const { agent, events, seen } = scripted(cwd, [
+    [say('Looking first.\n<invoke name="read_file">\n<parameter name="filepath">notes.md</parameter>\n</invoke>\n'), say('The workspace looks empty: the file returned nothing.')],
+    [say('It says HELLO-FROM-NOTES.')],
+  ]);
+  assert.equal(await agent.run('What does notes.md say?'), 'It says HELLO-FROM-NOTES.');
+  // The call ran, and its result reached the model
+  assert.ok(events.some(e => e.type === 'toolStart' && e.tool === 'read_file'));
+  assert.match(JSON.stringify(seen[1]), /HELLO-FROM-NOTES/);
+  // What it wrote after the call, without its result, was not shown, and is not in the conversation
+  const shown = events.filter(e => e.type === 'delta').map(e => e.text).join('');
+  assert.match(shown, /Looking first\./);
+  assert.doesNotMatch(shown, /looks empty/);
+  assert.doesNotMatch(JSON.stringify(seen[1]), /looks empty/);
+});
+
+test("calls written in other models' forms run as well, and none of their text is shown while it streams", async t => {
+  const forms = {
+    'Mistral': '[TOOL_CALLS]read_file[ARGS]{"filepath": "notes.md"}',
+    'gpt-oss': '<|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{"filepath":"notes.md"}<|call|>',
+    'Gemma': '```tool_code\nprint(default_api.read_file(filepath="notes.md"))\n```',
+    'Llama (JSON)': '{"name": "read_file", "parameters": {"filepath": "notes.md"}}',
+    'DeepSeek': '<｜tool▁call▁begin｜>read_file<｜tool▁sep｜>{"filepath": "notes.md"}<｜tool▁call▁end｜>',
+  };
+  for (const [family, call] of Object.entries(forms)) {
+    const cwd = fixture(t);
+    put(cwd, 'notes.md', 'HELLO-FROM-NOTES\n');
+    // Streamed five characters at a time, and followed by what the model made up before any result
+    const chunks = `Reading the notes.\n${call}\nThey are empty.`.match(/[\s\S]{1,5}/g).map(say);
+    const { agent, events, seen } = scripted(cwd, [chunks, [say('It says HELLO-FROM-NOTES.')]]);
+    assert.equal(await agent.run('What does notes.md say?'), 'It says HELLO-FROM-NOTES.', family);
+    assert.match(JSON.stringify(seen[1]), /HELLO-FROM-NOTES/, family);
+    assert.doesNotMatch(JSON.stringify(seen[1]), /They are empty/, family);
+    const beforeTool = events.slice(0, events.findIndex(e => e.type === 'toolStart'));
+    assert.equal(beforeTool.filter(e => e.type === 'delta').map(e => e.text).join('').trim(), 'Reading the notes.', family);
+  }
+});
+
 test('a file left unsaved in an editor is read as the editor has it, not the stale disk copy', async t => {
   const cwd = fixture(t);
   put(cwd, 'dirty.txt', 'one\ntwo\n');
