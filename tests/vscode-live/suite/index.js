@@ -9,9 +9,11 @@ async function run() {
   await vscode.extensions.getExtension('codico.codico').activate();
   const cfg = vscode.workspace.getConfiguration('codico');
   const set = (k, v) => cfg.update(k, v, vscode.ConfigurationTarget.Global);
+  // The scenarios test the classic loop's own behaviour (its acceptance criteria, reviewer and reminders); those that
+  // hold for both engines run again on the lean engine, the default, with "(lean)" after their name
   for (const [k, v] of Object.entries({ model: 'ollama/fake-model', ollamaBaseUrl: `http://127.0.0.1:${PORT}`,
     maxIterations: 12, followUpSuggestionsEnabled: false, completionNotificationsEnabled: false, responseSummaryEnabled: false,
-    autoIndex: false, terminalTimeoutSeconds: 10 })) { await set(k, v); }
+    autoIndex: false, terminalTimeoutSeconds: 10, agentEngine: 'classic' })) { await set(k, v); }
   await vscode.commands.executeCommand('codico.openChat');
   await new Promise(r => setTimeout(r, 1500));
   const all = (reqs) => reqs.map(r => r.lastUser).join('\n=====\n');

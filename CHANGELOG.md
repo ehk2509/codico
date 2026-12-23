@@ -8,9 +8,9 @@ All notable changes to Codico will be documented in this file.
 
 - Standalone CLI: a tool call whose arguments are not valid JSON no longer ends the request. The model is told what it sent and sends the call again (twice a request); before, the whole task stopped with "returned malformed native tool arguments".
 
-### Added
+### Changed
 
-- VS Code: **a lean agent engine** (`codico.agentEngine: lean`). A request in the chat panel runs on the CLI's agent loop, with its review of each change, instead of the extension's own; the panel, the approval cards and the change report stay the same. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it solved 56 of 60 tasks against 57 with the classic loop, in 1.7 minutes per task instead of 2.4, with 618k tokens and $0.024 per solved task instead of 908k and $0.036. It is not the default yet: its edits are not in the extension's undo, and do not see changes left unsaved in an editor. Plan, Ask, edit-proposal and team modes keep the classic loop.
+- VS Code: **requests run on a lean agent engine by default** (`codico.agentEngine: lean`): the CLI's agent loop, with its review of each change against the request, instead of the extension's own. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it solved 56 of 60 tasks against 57 with the classic loop, in 1.7 minutes per task instead of 2.4, with 618k tokens and $0.024 per solved task instead of 908k and $0.036. It works with the extension's own tools, as the classic loop does: approval cards (the user's own version of a change included), undo, files as the editor has them, unsaved changes included, the terminal and its remembered approvals, project hooks, the command sandbox, the app and the browser that checks it, the debugger, web search and MCP servers. `codico.agentEngine: classic` brings the extension's own loop back, with its acceptance criteria and independent review; Plan, Ask, edit-proposal and team modes keep it. On lean, `codico.maxIterations` caps a request at 100 steps at most, and `codico.taskTokenBudget` does not pause it.
 
 ## 0.18.0 - 2026-12-22
 

@@ -384,9 +384,9 @@
           "enum": ["classic", "lean"],
           "enumDescriptions": [
             "The extension's own agent loop: acceptance criteria, a request check and an independent review before the reply ends.",
-            "The CLI's agent loop with its review of each change: on Codico's coding eval it solved as many tasks with about two thirds of the tokens and time. Plan, Ask, edit-proposal and team modes keep the classic loop."
+            "The CLI's agent loop with its review of each change, running the extension's own tools for file changes, commands, the browser, the debugger, web search and MCP: on Codico's coding eval it solved as many tasks with about a third less time, tokens and cost. Plan, Ask, edit-proposal and team modes keep the classic loop."
           ],
-          "default": "classic",
+          "default": "lean",
           "description": "Which agent loop runs a request in the chat panel."
         },
         "codico.maxIterations": {
