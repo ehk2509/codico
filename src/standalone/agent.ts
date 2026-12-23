@@ -9,7 +9,8 @@ import { streamLocalOpenAICompat } from '../directProviderClient';
 import { getNativeToolDefinitions, NativeToolDefinition, NativeToolCall, nativeToolCallToToolCall } from '../nativeTools';
 import { appendAssistantIteration } from '../agentHistory';
 import { ToolCall, UpdateTodoTool } from '../toolParser';
-import { writtenToolCalls } from '../xmlToolCalls';
+import { openWrittenCallStart, partialCallOpenerLength, writtenToolCalls } from '../xmlToolCalls';
+import { scanToolFences } from '../toolParser';
 import { NodeWorkspace, CliApproval, CliPermission, CliReview } from './nodeWorkspace';
 import { ProjectContext } from './projectContext';
 import { StdioMcp } from './mcp';
@@ -137,6 +138,20 @@ const lspDefinition = (languages: string[]): NativeToolDefinition => ({
         additionalProperties: false,
     },
 });
+
+/**
+ * How far a reply written so far may be shown: up to the first tool call written in it, in any form, complete or
+ * still open, or a last line still being written that may become one; `call`: a complete call was written. A call is
+ * never shown, nor what follows it (written before its result). Read from the line `from` is on: nothing before it
+ * was a call.
+ */
+function shownBefore(text: string, from: number, final: boolean): { limit: number; call: boolean } {
+    const line = text.lastIndexOf('\n', from - 1) + 1;
+    const calls = writtenToolCalls(text, line, final);
+    const open = final ? [] : [scanToolFences(text, line, false).unclosedStart, openWrittenCallStart(text, line)].filter(at => at !== -1);
+    const first = Math.min(calls.length ? calls[0].start : text.length, ...open);
+    return { limit: Math.max(from, Math.min(first, final ? text.length : text.length - partialCallOpenerLength(text))), call: calls.length > 0 };
+}
 
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
@@ -720,6 +735,10 @@ export class StandaloneAgent {
             if (signal.aborted) { throw new Error('Agent stopped'); }
             this.lastSteps = step + 1;
             let response = '';
+            // What of the reply was shown, and whether a call written in its text is complete: what the model writes
+            // after one in the same reply cannot rest on its result (it has none yet), so it is not shown
+            let shownUpTo = 0;
+            let callWritten = false;
             let malformed = '';
             let reasoning = '';
             const nativeCalls: NativeToolCall[] = [];
@@ -742,7 +761,14 @@ export class StandaloneAgent {
             try {
                 for await (const chunk of transport) {
                     if (signal.aborted) { throw new Error('Agent stopped'); }
-                    if (chunk.type === 'content') { response += chunk.text; if (chunk.text && !hold) { this.emit({ type: 'delta', text: chunk.text }); } }
+                    if (chunk.type === 'content') {
+                        response += chunk.text;
+                        if (chunk.text && !hold && !callWritten) {
+                            const shown = shownBefore(response, shownUpTo, false);
+                            if (shown.limit > shownUpTo) { this.emit({ type: 'delta', text: response.slice(shownUpTo, shown.limit) }); shownUpTo = shown.limit; }
+                            callWritten = shown.call;
+                        }
+                    }
                     else if (chunk.type === 'reasoning') { reasoning += chunk.text; }
                     else if (chunk.type === 'native_tool') { nativeCalls.push(chunk.call); }
                     else if (chunk.type === 'usage') {
@@ -823,7 +849,15 @@ export class StandaloneAgent {
                 nativeCalls.length = 0;
                 if (!hold) { this.emit({ type: 'delta', text: piece }); }
             }
+            // The end of the reply: what was held back while it might have become a call
+            if (!hold && !callWritten) {
+                const shown = shownBefore(response, shownUpTo, true);
+                if (shown.limit > shownUpTo) { this.emit({ type: 'delta', text: response.slice(shownUpTo, shown.limit) }); shownUpTo = shown.limit; }
+            }
             const written = writtenToolCalls(response, 0, true);
+            // A reply that writes its calls in the text: what it wrote after the last one is dropped, written without its result
+            const lastCall = written.length && !nativeCalls.length ? written[written.length - 1].end : response.length;
+            if (response.slice(lastCall).trim()) { response = response.slice(0, lastCall); }
             const visible = written.reduceRight((value, item) => value.slice(0, item.start) + value.slice(item.end), response).trim();
             const calls = nativeCalls.map(call => ({ ...call, id: call.id || randomUUID() }));
             const requests = calls.length ? calls.map(call => {

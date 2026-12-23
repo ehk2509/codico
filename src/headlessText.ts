@@ -1,4 +1,5 @@
 import { getNativeToolDefinitions } from './nativeTools';
+import { writtenToolCalls } from './xmlToolCalls';
 
 /**
  * The reply of a headless run as a person or a script should read it. While the model works, its
@@ -23,6 +24,8 @@ const PARTIAL_TAIL = /`+[a-z_]*$/;
 /** The text with tool markup removed; `final` also drops what could still have become a fence. */
 export function cleanReply(raw: string, final: boolean): string {
     let text = raw.replace(COMPLETE_BLOCK, '').replace(BARE_HEADER, '');
+    // A call in another form models write (XML, JSON, a model's tokens, Python) goes as well
+    for (const call of writtenToolCalls(text, 0, true).reverse()) { text = text.slice(0, call.start) + text.slice(call.end); }
     if (!final) { text = text.replace(PARTIAL_TAIL, ''); }
     return text.replace(/\n{3,}/g, '\n\n');
 }

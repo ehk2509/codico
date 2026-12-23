@@ -2,6 +2,20 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- **Tool calls written by a model without native tools run, whatever the model.** Such a model writes its calls in the form it was trained on: Claude through Codico's Claude Code provider, or a local model without tool support. Codico read only its own fences and Qwen's XML, so other calls were shown as text and never ran, and the model went on as if they had returned nothing ("the workspace looks empty"). Codico now also reads:
+  - Claude's `<invoke name="…"><parameter name="…">` elements, with or without `<function_calls>`;
+  - JSON calls (`{"name": …, "arguments": …}`, OpenAI's function objects, lists of calls), alone on their line, in a fence, or after Llama's `<|python_tag|>`, Mistral's `[TOOL_CALLS]` or `<functioncall>`;
+  - DeepSeek's call tokens, Mistral's `[TOOL_CALLS]name[ARGS]`, gpt-oss's `to=functions.name … <|message|>`, and ReAct's `Action:` / `Action Input:`;
+  - GLM's `<arg_key>`/`<arg_value>` and Llama's `<function=name>{…}`;
+  - calls written as Python (`read_file(filepath="a.ts")`, in a `tool_code` fence or on a line of their own), as Gemma and xLAM write them.
+
+  A call is read only where a call can stand and only when it names one of Codico's tools, so JSON, code or an example in an answer is never run. This holds in the CLI, the extension and subagents.
+- **The CLI shows a reply only up to its first written tool call.** It shows none of the call, in any form, nor what the model wrote after its last call in the same reply, which it wrote before seeing any result. That text is also left out of the conversation, in the CLI and in subagents.
+
 ## 0.19.0 - 2026-12-23
 
 ### Fixed

@@ -129,9 +129,12 @@ export async function runSubagent(task: string, deps: SubagentDeps, role?: { nam
                 continue;
             }
 
-            // Fenced tool calls in the text: the results go back together in one user message
-            // (and calls in Qwen's XML syntax, in the order written; one that does not fit is said back as its error)
-            const fenced = writtenToolCalls(content, 0, true).map(written => written.tool);
+            // Tool calls written in the text (Codico's fences, or the form a model was trained on: XML, JSON, tokens,
+            // Python), in the order written; one that does not fit is said back as its error. The results go back together
+            // in one user message; what the model wrote after its last call, before any result, is dropped.
+            const written = writtenToolCalls(content, 0, true);
+            const fenced = written.map(call => call.tool);
+            if (written.length) { content = content.slice(0, written[written.length - 1].end); }
             if (fenced.length === 0) {
                 // A tool call written in a syntax Codico does not read (seen with models used to XML calls),
                 // often followed by results the model made up: not a report. Say so and let it try again.
