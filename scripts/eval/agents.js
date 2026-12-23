@@ -206,7 +206,7 @@ function referenceFiles(root, baseCommit, fixCommit) {
 function expectedTestChanges(root, baseCommit, fixCommit, rewrittenTests) {
   const files = referenceFiles(root, baseCommit, fixCommit) || [];
   const show = (commit, file) => { const r = cp.spawnSync('git', ['show', `${commit}:${file}`], { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }); return r.status === 0 ? r.stdout : ''; };
-  return files.filter(file => /^tests\/[^/]+\.test\.js$/.test(file)).flatMap(file => rewrittenTests(show(baseCommit, file), show(fixCommit, file)));
+  return files.filter(file => /^tests\/(?:[^/]+\/)*[^/]+\.test\.js$/.test(file)).flatMap(file => rewrittenTests(show(baseCommit, file), show(fixCommit, file)));
 }
 
 /** The oracle: the historical fix's source changes, applied to the workspace (its tests are left out: they are the verifier's). */

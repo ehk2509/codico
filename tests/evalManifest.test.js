@@ -150,3 +150,22 @@ test('no task can only be passed by guessing a name: what a verifier imports exi
     assert.deepEqual(names, [], id);
   }
 });
+
+test("the suite of axios issues: each task an issue with its request, its base and fix commits, and its hidden tests in axios's unit tests", () => {
+  const suite = JSON.parse(fs.readFileSync(path.join(root, 'eval', 'tasks-axios.json'), 'utf8'));
+  assert.equal(suite.repository.url, 'https://github.com/axios/axios.git');
+  assert.deepEqual(suite.repository.tests, { runner: 'vitest', project: 'unit' });
+  // Its install runs no script of the project's packages
+  assert.ok(suite.repository.install.includes('--ignore-scripts') && suite.repository.installFallback.includes('--ignore-scripts'));
+  assert.equal(suite.tasks.length, 30);
+  assert.equal(new Set(suite.tasks.map(task => task.id)).size, 30);
+  assert.equal(new Set(suite.tasks.map(task => task.pullRequest)).size, 30);
+  for (const task of suite.tasks) {
+    assert.match(task.id, /^axios-[a-z0-9-]+$/, task.id);
+    assert.match(task.baseCommit, /^[0-9a-f]{40}$/, task.id);
+    assert.match(task.fixCommit, /^[0-9a-f]{40}$/, task.id);
+    assert.match(task.verifierFile, /^tests\/unit\/.+\.test\.js$/, task.id);
+    assert.ok(task.testNamePattern && task.prompt.length > 150 && !/TODO/.test(task.prompt), task.id);
+    assert.ok(Number.isInteger(task.issue) && Number.isInteger(task.pullRequest), task.id);
+  }
+});

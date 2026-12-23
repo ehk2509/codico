@@ -4,7 +4,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { missingVerifierOutModules } = require('./verifierPreflight');
 const { evaluateHoldoutResult } = require('./resultPolicy');
-const { parseTap, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
+const { parseTap, vitestTests, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewrittenTests } = require('./quality');
 const { runClaudeCode, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
 
 const root = path.resolve(__dirname, '../..');
@@ -55,12 +55,19 @@ function median(values) {
   return xs.length % 2 ? xs[mid] : (xs[mid - 1] + xs[mid]) / 2;
 }
 
-function loadVerifier(task) {
+function loadVerifier(task, external) {
   if (task.verifierPath) {
     return {
       source: fs.readFileSync(path.join(root, task.verifierPath), 'utf8'),
       label: task.verifierPath,
     };
+  }
+
+  // Another project's task: the test file as its fix left it
+  if (external) {
+    const shown = run('git', ['show', `${task.fixCommit}:${task.verifierFile}`], { cwd: external.dir });
+    if (shown.status !== 0) { throw new Error(`Cannot load the verifier of ${task.id}: ${shown.stderr}`); }
+    return { source: shown.stdout, label: `${external.url}@${task.fixCommit.slice(0, 12)}:${task.verifierFile}` };
   }
 
   if (!task.verifierCommit) {
@@ -93,6 +100,44 @@ function projectTests(workspace) {
   delete env.NODE_TEST_CONTEXT; // else node --test reports to a parent runner instead of as TAP
   const tests = run(npmCommand(), ['test', '--', '--test-reporter=tap'], { cwd: workspace, env, timeout: 10 * 60_000 });
   return parseTap(tests.stdout);
+}
+
+/**
+ * Another project's repository (a suite of its issues): cloned once, with its whole history since tasks start from
+ * old commits, and fetched again when a task's commit is missing. --repo-cache sets where the clones are kept.
+ */
+function externalRepository(config, tasks) {
+  const cache = path.resolve(arg('--repo-cache', path.join(os.tmpdir(), 'codico-eval-repos')));
+  const dir = path.join(cache, safeName(config.url.replace(/^https?:\/\//, '').replace(/\.git$/, '')));
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(cache, { recursive: true });
+    const clone = run('git', ['clone', '--quiet', '--no-checkout', config.url, dir], { timeout: 15 * 60_000 });
+    if (clone.status !== 0) { throw new Error(`git clone ${config.url} failed:\n${clone.stderr}`); }
+  }
+  const has = commit => run('git', ['cat-file', '-e', `${commit}^{commit}`], { cwd: dir }).status === 0;
+  if (tasks.some(task => !has(task.baseCommit) || !has(task.fixCommit))) {
+    const fetch = run('git', ['fetch', '--quiet', 'origin'], { cwd: dir, timeout: 15 * 60_000 });
+    if (fetch.status !== 0) { throw new Error(`git fetch in ${dir} failed:\n${fetch.stderr}`); }
+  }
+  return { ...config, dir };
+}
+
+/** The vitest command in a workspace: the project the suite names, then the arguments. */
+function vitest(external, args) {
+  return [npmCommand(), ['exec', '--', 'vitest', 'run', ...(external.tests && external.tests.project ? ['--project', external.tests.project] : []), ...args]];
+}
+
+/**
+ * Another project's tests in the task workspace, as vitest reports them (JSON): each test, named by its file and
+ * the blocks it is in, and whether it passed. Skipped tests are left out.
+ */
+function externalTests(workspace, external) {
+  const out = path.join(os.tmpdir(), `codico-eval-vitest-${process.pid}-${Date.now()}.json`);
+  const [command, args] = vitest(external, ['--reporter=json', `--outputFile=${out}`]);
+  run(command, args, { cwd: workspace, timeout: 20 * 60_000 });
+  try { return vitestTests(JSON.parse(fs.readFileSync(out, 'utf8')), workspace); }
+  catch { return new Map(); } // no report: the suite did not run, which the comparison reads as a broken build
+  finally { fs.rmSync(out, { force: true }); }
 }
 
 /** The model's price per token on OpenRouter, or the prices given (dollars per million tokens). */
@@ -150,6 +195,9 @@ async function main() {
   );
   if (limit > 0) { tasks = tasks.slice(0, limit); }
   if (!tasks.length) { throw new Error(`No tasks match --filter ${filterRaw}`); }
+  // A suite of another project's issues: its repository, cloned once; the tasks' workspaces come from it
+  const external = suite.repository ? externalRepository(suite.repository, tasks) : null;
+  const repoRoot = external ? external.dir : root;
 
   // Build the current Codico extension before VS Code loads it from
   // extensionDevelopmentPath. Historical task worktrees are compiled separately
@@ -220,20 +268,30 @@ async function main() {
       let verifierSource = '';
 
       try {
-        const add = run('git', ['worktree', 'add', '--detach', workspace, task.baseCommit]);
+        const add = run('git', ['worktree', 'add', '--detach', workspace, task.baseCommit], { cwd: repoRoot });
         if (add.status !== 0) {
           throw new Error(`git worktree add failed. Ensure full history is present (git fetch --unshallow or fetch-depth: 0).\n${add.stderr}`);
         }
 
-        const install = run(npmCommand(), ['ci'], { cwd: workspace, timeout: 5 * 60_000 });
-        if (install.status !== 0) {
-          throw new Error(`npm ci failed in task workspace:\n${tail(install.stderr)}`);
+        // Another project installs its own way (its suite says how: without running its install scripts, say)
+        const installWith = ([command, ...args]) => run(command === 'npm' ? npmCommand() : command, args, { cwd: workspace, timeout: 5 * 60_000 });
+        const installCommand = external ? external.install : ['npm', 'ci'];
+        let install = installWith(installCommand);
+        // A commit whose lockfile does not match its package.json (npm ci refuses it): the suite's fallback, then the
+        // workspace's tracked files as the commit has them, so that the agent starts from a clean tree
+        if (install.status !== 0 && external && external.installFallback) {
+          install = installWith(external.installFallback);
+          run('git', ['checkout', '--', '.'], { cwd: workspace });
+          record.installFallback = true;
         }
-        const loadedVerifier = loadVerifier(task);
+        if (install.status !== 0) {
+          throw new Error(`${installCommand.join(' ')} failed in task workspace:\n${tail(install.stderr)}`);
+        }
+        const loadedVerifier = loadVerifier(task, external);
         verifierSource = loadedVerifier.source;
         record.verifierSource = loadedVerifier.label;
 
-        const missingModules = missingVerifierOutModules(verifierSource, workspace);
+        const missingModules = external ? [] : missingVerifierOutModules(verifierSource, workspace);
         if (missingModules.length > 0) {
           record.invalidVerifier = true;
           record.verifier = {
@@ -246,10 +304,11 @@ async function main() {
         record.setupOk = true;
         record.agent = agentName;
         const fixCommit = task.fixCommit || task.verifierCommit;
-        record.referenceFiles = fixCommit ? referenceFiles(root, task.baseCommit, fixCommit) : null;
-        record.expectedTestChanges = fixCommit ? expectedTestChanges(root, task.baseCommit, fixCommit, rewrittenTests) : [];
+        record.referenceFiles = fixCommit ? referenceFiles(repoRoot, task.baseCommit, fixCommit) : null;
+        record.expectedTestChanges = fixCommit ? expectedTestChanges(repoRoot, task.baseCommit, fixCommit, rewrittenTests) : [];
         // The project's own tests before the agent: what it must not break
-        const testsBefore = regressionCheck ? projectTests(workspace) : null;
+        const projectTestsIn = dir => external ? externalTests(dir, external) : projectTests(dir);
+        const testsBefore = regressionCheck ? projectTestsIn(workspace) : null;
         let finalReply = '';
         let passport = null;
         let costUsd = null;
@@ -333,7 +392,7 @@ async function main() {
           finalReply = '';
           costUsd = 0;
         } else {
-          const result = applyOracle(root, workspace, task.baseCommit, fixCommit);
+          const result = applyOracle(repoRoot, workspace, task.baseCommit, fixCommit);
           record.agentOk = result.ok;
           record.metrics = { steps: 0, toolCalls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0 };
           finalReply = result.finalReply;
@@ -361,20 +420,22 @@ async function main() {
         record.patchFile = patchName;
         record.patchTruncated = patch.stdout.length > patchLimit;
         // The project's own tests after the agent, before the hidden verifier joins them
-        let testsAfter = regressionCheck ? projectTests(workspace) : null;
+        let testsAfter = regressionCheck ? projectTestsIn(workspace) : null;
         // A test that passed before and fails now is run again: only a failure that repeats is a
         // regression; one that passes the second time is flaky, and recorded as such
         if (testsAfter && testsBefore) {
           const suspects = [...testsBefore.entries()].filter(([name, ok]) => ok && testsAfter.get(name) === false).map(([name]) => name);
           if (suspects.length) {
-            const again = projectTests(workspace);
+            const again = projectTestsIn(workspace);
             record.flakyTests = suspects.filter(name => again.get(name) === true);
             testsAfter = new Map([...testsAfter].map(([name, ok]) => [name, ok || again.get(name) === true]));
           }
         }
 
         const verifierName = `__codico_eval_${safeName(task.id)}.test.js`;
-        const verifierDest = path.join(workspace, 'tests', verifierName);
+        // Another project's verifier sits where its test file was, so that its imports and the test runner find it
+        const verifierRelative = external ? path.posix.join(path.posix.dirname(task.verifierFile), verifierName) : `tests/${verifierName}`;
+        const verifierDest = path.join(workspace, verifierRelative);
         fs.mkdirSync(path.dirname(verifierDest), { recursive: true });
 
         // Inject only after the agent stops. The same verifier was preflighted
@@ -382,11 +443,10 @@ async function main() {
         fs.writeFileSync(verifierDest, verifierSource);
 
         // The hidden verifier executes only after the agent has stopped.
-        const verify = run(
-          npmCommand(),
-          ['test', '--', `--test-name-pattern=${task.testNamePattern}`, `tests/${verifierName}`],
-          { cwd: workspace, timeout: 5 * 60_000 }
-        );
+        const [verifyCommand, verifyArgs] = external
+          ? vitest(external, [verifierRelative, '-t', task.testNamePattern])
+          : [npmCommand(), ['test', '--', `--test-name-pattern=${task.testNamePattern}`, `tests/${verifierName}`]];
+        const verify = run(verifyCommand, verifyArgs, { cwd: workspace, timeout: 5 * 60_000 });
         record.verifierOk = verify.status === 0;
         record.verifier = {
           status: verify.status,
@@ -413,7 +473,7 @@ async function main() {
         fs.writeFileSync(file, JSON.stringify(record, null, 2));
         results.push(record);
 
-        run('git', ['worktree', 'remove', '--force', workspace]);
+        run('git', ['worktree', 'remove', '--force', workspace], { cwd: repoRoot });
         fs.rmSync(worktreeParent, { recursive: true, force: true });
       }
 
