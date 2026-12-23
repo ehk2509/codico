@@ -1,6 +1,6 @@
 {
   "name": "codico_cli",
-  "version": "0.19.0",
+  "version": "0.19.1",
   "description": "AI coding agent for your terminal. Use local models with Ollama, your own API keys, or your Claude Code or Codex login. Asks before it changes anything, with undo.",
   "license": "MIT",
   "keywords": [
