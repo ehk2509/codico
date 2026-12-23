@@ -18,7 +18,8 @@ async function main() {
   fs.mkdirSync(extensionsDir, { recursive: true });
 
   await runTests({
-    version: '1.120.0',
+    // The version the runner downloaded before the tasks (scripts/eval/run.js)
+    version: process.env.CODICO_EVAL_VSCODE_VERSION || '1.120.0',
     extensionDevelopmentPath: root,
     extensionTestsPath: path.resolve(__dirname, 'suite'),
     launchArgs: [

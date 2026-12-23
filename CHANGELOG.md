@@ -4,6 +4,10 @@ All notable changes to Codico will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Standalone CLI: a tool call whose arguments are not valid JSON no longer ends the request. The model is told what it sent and sends the call again (twice a request); before, the whole task stopped with "returned malformed native tool arguments".
+
 ### Added
 
 - VS Code: **a lean agent engine** (`codico.agentEngine: lean`). A request in the chat panel runs on the CLI's agent loop, with its review of each change, instead of the extension's own; the panel, the approval cards and the change report stay the same. Plan, Ask, edit-proposal and team modes keep the classic loop.

@@ -426,3 +426,22 @@ test('a declined request says so, with its category', async t => {
   const { agent } = scripted(cwd, [[{ type: 'finish', reason: 'refusal', detail: 'cyber' }]]);
   await assert.rejects(agent.run('do something', signal), /The model declined this request \(cyber\)\. Rephrase it, or choose another model with \/model\./);
 });
+
+test('a tool call whose arguments are not valid JSON is sent back to the model to send again, not the request stopped', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'notes.md', 'hello\n');
+  const malformed = { type: 'stream_error', message: 'OpenRouter returned malformed native tool arguments for: read_file (received: "{\\"filepath\\": \\"notes.md\\", end_line\\">8}")' };
+  const { agent, seen } = scripted(cwd, [
+    [malformed],
+    [read('notes.md', 'r1')],
+    [say('It says hello.')],
+  ]);
+  assert.equal(await agent.run('What does notes.md say?'), 'It says hello.');
+  // The model was told what was wrong, with what it sent
+  assert.match(JSON.stringify(seen[1]), /did not run: its arguments were not valid JSON/);
+  assert.match(JSON.stringify(seen[1]), /end_line/);
+
+  // Twice in one request is told; a third time stops it, as before
+  const { agent: again } = scripted(cwd, [[malformed], [malformed], [malformed]]);
+  await assert.rejects(again.run('What does notes.md say?'), /malformed native tool arguments/);
+});

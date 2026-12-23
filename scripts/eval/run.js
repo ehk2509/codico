@@ -8,6 +8,8 @@ const { parseTap, scoreRun, summarizeQuality, scorecardMarkdown, tokenCost, rewr
 const { runClaudeCode, runCodicoCli, CLI_MAX_STEPS, referenceFiles, expectedTestChanges, applyOracle, recordedPatch, applyRecordedPatch } = require('./agents');
 
 const root = path.resolve(__dirname, '../..');
+/** The VS Code the extension is evaluated in (eval/vscode/runTask.js is given it). */
+const VSCODE_VERSION = '1.120.0';
 
 function arg(name, fallback = undefined) {
   const i = process.argv.indexOf(name);
@@ -163,6 +165,15 @@ async function main() {
   if (agentName === 'codico') {
     const harness = run(npmCommand(), ['install', '--no-save', '@vscode/test-electron@2.5.2'], { inherit: true });
     if (harness.status !== 0) { throw new Error('Failed to install @vscode/test-electron benchmark harness.'); }
+    // VS Code is downloaded once, before the tasks, which then find it cached. A download that breaks off ends its
+    // process with an uncaught error (it cost 3 of 28 runs on 2026-12-23), so it runs apart and is tried again.
+    let downloaded = false;
+    for (let attempt = 1; attempt <= 4 && !downloaded; attempt++) {
+      const download = run(process.execPath, ['-e', `require('@vscode/test-electron').downloadAndUnzipVSCode(${JSON.stringify(VSCODE_VERSION)}).then(() => process.exit(0), () => process.exit(1))`], { inherit: true, timeout: 10 * 60_000 });
+      downloaded = download.status === 0;
+      if (!downloaded) { console.log(`VS Code ${VSCODE_VERSION} did not download (attempt ${attempt} of 4)`); }
+    }
+    if (!downloaded) { throw new Error(`Could not download VS Code ${VSCODE_VERSION} for the evaluation host.`); }
   }
   // Claude Code's evidence is read with the same recorder as Codico's change report
   const { PassportRecorder } = require(path.join(root, 'out', 'patchPassport.js'));
@@ -257,6 +268,7 @@ async function main() {
           CODICO_EVAL_EFFORT: arg('--effort', ''),
           // The extension's agent loop: classic (its own) or lean (the CLI's, with its review)
           CODICO_EVAL_ENGINE: arg('--engine', ''),
+          CODICO_EVAL_VSCODE_VERSION: VSCODE_VERSION,
           CODICO_EVAL_OUTPUT: rawAgentOutput,
           CODICO_EVAL_INSTANCE_DIR: instanceDir,
         };

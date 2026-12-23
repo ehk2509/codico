@@ -43,6 +43,11 @@ const OLLAMA_DEFAULT_CONTEXT = 8192;
 const SUMMARIZER_SYSTEM = 'You summarise coding-assistant conversations accurately and concisely. You never call tools.';
 /** Replies cut off at the output limit, in a row, after which the turn stops instead of continuing. */
 const MAX_CUT_OFFS = 2;
+/** A tool call whose arguments were not valid JSON: the model is told and sends it again, this many times a request. */
+const MAX_MALFORMED_CALLS = 2;
+const MALFORMED_CALL = /returned malformed native tool arguments/i;
+const MALFORMED_CALL_NOTE = (error: string): string =>
+    `[Your last tool call did not run: its arguments were not valid JSON. ${error.replace(/\s+/g, ' ').slice(0, 400)}] Send the call again, with its arguments as valid JSON.`;
 /** Sent after a reply the output limit cut off. Its tool calls did not run: one of them may be unfinished. */
 const CUT_OFF_NOTE = '[Your last reply was cut off at the output limit, so none of its tool calls ran.] Continue from where it stopped. ' +
     'Keep each reply smaller: write a large file in parts (create it with the first part, then add the rest with edit_file).';
@@ -687,11 +692,13 @@ export class StandaloneAgent {
         let system = this.systemPrompt();
         let overflowRetried = false;
         let cutOffs = 0;
+        let malformedCalls = 0;
         let toldOfAgents = false;
         for (let step = 0; step < maxSteps; step++) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
             this.lastSteps = step + 1;
             let response = '';
+            let malformed = '';
             let reasoning = '';
             const nativeCalls: NativeToolCall[] = [];
             let finish: string | undefined;
@@ -722,7 +729,11 @@ export class StandaloneAgent {
                         this.spent.costUsd += chunk.costUsd ?? 0;
                         this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens, costUsd: chunk.costUsd });
                     }
-                    else if (chunk.type === 'stream_error') { throw new Error(chunk.message); }
+                    else if (chunk.type === 'stream_error') {
+                        // A tool call with arguments that are not valid JSON: told to the model below, not the task stopped
+                        if (MALFORMED_CALL.test(chunk.message) && malformedCalls < MAX_MALFORMED_CALLS) { malformed = chunk.message; continue; }
+                        throw new Error(chunk.message);
+                    }
                     else if (chunk.type === 'finish') { finish = normalizeFinishReason(chunk.reason); finishDetail = chunk.detail; }
                     else if (chunk.type === 'thinking') { this.emit({ type: 'thinking', text: chunk.text }); }
                 }
@@ -770,6 +781,15 @@ export class StandaloneAgent {
                 continue;
             }
             cutOffs = 0;
+            // The call whose arguments were not valid JSON did not run: when it was the reply's only one, the model sends it again
+            if (malformed) {
+                malformedCalls++;
+                if (!nativeCalls.length) {
+                    this.history.push({ role: 'assistant', content: response.trim() || '[A tool call whose arguments were not valid JSON]' }, { role: 'user', content: MALFORMED_CALL_NOTE(malformed) });
+                    this.emit({ type: 'thinking', text: 'Continuing' });
+                    continue;
+                }
+            }
             // A request that has used its budget stops before its next step (its tool calls do not run).
             const over = this.overBudget();
             if (over) { throw new Error(over); }
