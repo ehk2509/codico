@@ -331,23 +331,34 @@ The CLI (`--agent codico-cli`) ran the 30 tasks twice with Claude Haiku 5.5 at i
 
 ### The extension on the lean engine (2026-12-23): the CLI's figures, a third less than the classic loop
 
-With `codico.agentEngine: lean` (`--agent codico-lean` in the workflow, `--engine lean` for the runner) the extension runs a request on the CLI's agent loop with its review of each change (src/leanEngine.ts). 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort:
+With `codico.agentEngine: lean`, the default since this measurement (`--agent codico-lean` in the workflow, `--engine lean` for the runner; `--agent codico` stays the classic loop), the extension runs a request on the CLI's agent loop with its review of each change (src/leanEngine.ts). Three versions were measured, each with 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort. They differ only in which tools are the extension's:
 
-| | Extension, classic (60 runs) | Extension, lean (60 runs) | CLI with autoReview (60 runs) |
-|---|---|---|---|
-| Solved | 57/60 | 56/60 | 58/60 |
-| False completion | 1 of 34 claims | 3 of 38 claims | 1 of 40 claims |
-| Regression-free | 57/57 | 56/56 | 58/58 |
-| Steps per task (median) | 20.5 | 18 | 17.5 |
-| Tool calls per task (median) | 32.5 | 26 | 24.5 |
-| Minutes per task (median) | 2.4 | 1.7 | 1.6 |
-| Output tokens per task (median) | 19.5k | 17.8k | 15.6k |
-| Tokens per solved task | 908k | 618k | 597k |
-| Cost per solved task | $0.036 | $0.024 | $0.023 |
+1. **The CLI's tools:** the agent wrote files and ran commands itself.
+2. **The extension's file tools** (c2fa606): file changes went through the extension, with its approval cards, undo and unsaved editors.
+3. **The extension's tools** (c9d434c, the default from 397d143): file changes, commands, memory notes, the app and the browser, the debugger, web search and MCP. The agent keeps its own reading, searching and task list.
 
-- The lean engine matches the CLI with its review, as it should (it is the same loop), and takes about a third less time, tokens and cost than the classic loop for as many tasks solved (56 against 57 is within the runs' variation).
-- Its four failures are tasks every agent misses in some run: tools-write-nested-fences, projection-current-reads, checkpoint-credentials, docs-no-verification-gate. 43 of its 60 answers mention the review of the change. (The extension's evaluation snapshot does not count reviews yet.)
-- A first attempt was cut after 28 runs: three never started (downloading VS Code broke off; the runner now downloads it once, before the tasks, and tries again), and one ended when the CLI agent stopped on a tool call whose arguments were not valid JSON (it now asks the model to send the call again).
+| | Classic | Lean, the CLI's tools | Lean, the extension's file tools | **Lean, the extension's tools (default)** | CLI with autoReview |
+|---|---|---|---|---|---|
+| Solved | 57/60 | 56/60 | 55/60 | **58/60** | 58/60 |
+| False completion | 1 of 34 claims | 3 of 38 claims | 3 of 47 claims | **1 of 46 claims** | 1 of 40 claims |
+| Regression-free | 57/57 | 56/56 | 54/55 | **58/58** | 58/58 |
+| Steps per task (median) | 20.5 | 18 | 17 | **16** | 17.5 |
+| Tool calls per task (median) | 32.5 | 26 | 26 | **25** | 24.5 |
+| Minutes per task (median) | 2.4 | 1.7 | 1.7 | **1.7** | 1.6 |
+| Output tokens per task (median) | 19.5k | 17.8k | 16.6k | **16.1k** | 15.6k |
+| Tokens per solved task | 908k | 618k | 561k | **636k** | 597k |
+| Cost per solved task | $0.036 | $0.024 | $0.025 | **$0.025** | $0.023 |
+
+- **The default matches the CLI with its review**, as it should (it is the same loop). Against the classic loop it solves as many tasks in about a third less time, with a third fewer tokens, at a third less cost. The three lean versions differ within the runs' variation.
+- **The extension's tools cost tokens, not money.** Their definitions add about 1,400 tokens to each request, and they are mostly served from the prompt cache.
+- **The default's two failures:** projection-current-reads, which every agent misses in some run, and checkpoint-credentials, where its answer said the task was not done.
+- **The file-tools version's five failures:** tools-write-nested-fences, projection-current-reads (twice), agent-unfulfilled-action and stream-resume-overlap.
+  - Its one broken test, "Stop cancels a running call and tells the server", is a flake of the runner, not the agent's change. The test sits in a file the change did not touch, and it depends on a 100 ms timer.
+- **The first version's four failures:** tools-write-nested-fences, projection-current-reads, checkpoint-credentials and docs-no-verification-gate. 43 of its 60 answers mention the review of the change.
+  - The extension's evaluation snapshot counts reviews from de9c249 on (`reviews`), so these runs show none.
+- **A first attempt was cut after 28 runs.**
+  - Three runs never started, because downloading VS Code broke off. The runner now downloads it once, before the tasks, and tries again.
+  - One run ended when the CLI agent stopped on a tool call whose arguments were not valid JSON. The agent now asks the model to send the call again.
 
 
 The CLI's own review (`--cli-config '{"autoReview":"on"}'`: after a request that changed code, the reviewer, the same model, reads the whole change, and Codico fixes what it finds) was turned on for 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort, against the CLI's two runs with its defaults:
