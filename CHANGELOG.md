@@ -6,6 +6,7 @@ All notable changes to Codico will be documented in this file.
 
 ### Fixed
 
+- Standalone CLI, `/team`: an agent's work kept as a patch when the team closed could come out empty. The agent's files were being counted at the same moment, and the two took each other's lock on the copy; a copy's git work now runs one piece at a time.
 - Standalone CLI: a tool call whose arguments are not valid JSON no longer ends the request. The model is told what it sent and sends the call again (twice a request); before, the whole task stopped with "returned malformed native tool arguments".
 
 ### Changed

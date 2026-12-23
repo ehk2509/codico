@@ -67,6 +67,17 @@ export class ProjectCopy {
         return copy;
     }
 
+    /**
+     * The copy's git work, one piece at a time. Two at once would each stage the copy: one finds the index locked,
+     * and what it then compares misses the files (a count of the agent's files while its work is kept or comes in).
+     */
+    private queue: Promise<unknown> = Promise.resolve();
+    private inTurn<T>(work: () => Promise<T>): Promise<T> {
+        const next = this.queue.then(work, work);
+        this.queue = next.catch(() => undefined);
+        return next;
+    }
+
     private get own(): string[] { return [...OWN, '-c', `core.hooksPath=${path.join(this.store, 'no-hooks')}`]; }
     private inStore(args: string[]): Promise<GitResult> { return git(path.dirname(this.store), [`--git-dir=${this.store}`, ...this.own, ...args], 300_000); }
     private inCopy(args: string[]): Promise<GitResult> { return git(this.folder, [...this.own, ...args], 120_000); }
@@ -110,7 +121,8 @@ export class ProjectCopy {
     }
 
     /** What the agent changed since it started: git's diff, and the lines per file. */
-    async changes(): Promise<{ patch: string; files: FileStat[] }> {
+    changes(): Promise<{ patch: string; files: FileStat[] }> { return this.inTurn(() => this.changesNow()); }
+    private async changesNow(): Promise<{ patch: string; files: FileStat[] }> {
         await this.stage();
         const patch = await this.inCopy(['diff', '--cached', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', this.base]);
         const numbers = await this.inCopy(['diff', '--cached', '--numstat', '--no-renames', '-z', this.base]);
@@ -161,7 +173,8 @@ export class ProjectCopy {
      * Bring the agent's changes into the project: all of them, or none when some cannot be merged with what
      * changed there meanwhile. `allowed` throws for a file that must not be written.
      */
-    async bringIn(allowed: (file: string) => unknown): Promise<{ files: string[]; refused: string[] } | { conflicts: string[] }> {
+    bringIn(allowed: (file: string) => unknown): Promise<{ files: string[]; refused: string[] } | { conflicts: string[] }> { return this.inTurn(() => this.bringInNow(allowed)); }
+    private async bringInNow(allowed: (file: string) => unknown): Promise<{ files: string[]; refused: string[] } | { conflicts: string[] }> {
         const ready: { file: string; merged: Exclude<Merged, string> }[] = [];
         const conflicts: string[] = [];
         const files: string[] = [];
@@ -184,7 +197,8 @@ export class ProjectCopy {
      * Give the copy what changed in the project since it started, merged with the agent's work. Files where
      * both changed the same lines get conflict marks, for the agent to resolve; they are returned.
      */
-    async catchUp(): Promise<string[]> {
+    catchUp(): Promise<string[]> { return this.inTurn(() => this.catchUpNow()); }
+    private async catchUpNow(): Promise<string[]> {
         const now = await this.checkpoints.now();
         if (!now) { return []; }
         const list = await this.inStore(['diff', '--name-only', '--no-renames', '-z', this.base, now]);
@@ -209,7 +223,8 @@ export class ProjectCopy {
         return head.ok ? head.stdout.trim() : undefined;
     }
 
-    async remove(): Promise<void> {
+    remove(): Promise<void> { return this.inTurn(() => this.removeNow()); }
+    private async removeNow(): Promise<void> {
         // The links go first: git must not follow them into the project's packages.
         const drop = (relative: string, depth: number): void => {
             let entries: fs.Dirent[];
