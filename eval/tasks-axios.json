@@ -304,7 +304,7 @@
       "maxIterations": 0
     },
     {
-      "id": "axios-fetch-user-agent",
+      "id": "axios-fetch-user-agent-header",
       "category": "fetch-adapter",
       "issue": 7494,
       "pullRequest": 10772,

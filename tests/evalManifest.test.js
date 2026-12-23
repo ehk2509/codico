@@ -162,6 +162,8 @@ test("the suite of axios issues: each task an issue with its request, its base a
   assert.equal(new Set(suite.tasks.map(task => task.pullRequest)).size, 30);
   for (const task of suite.tasks) {
     assert.match(task.id, /^axios-[a-z0-9-]+$/, task.id);
+    // A run's raw agent output is <id>-agent.json: an id ending in -agent would make its record look like one
+    assert.doesNotMatch(task.id, /-agent$/, task.id);
     assert.match(task.baseCommit, /^[0-9a-f]{40}$/, task.id);
     assert.match(task.fixCommit, /^[0-9a-f]{40}$/, task.id);
     assert.match(task.verifierFile, /^tests\/unit\/.+\.test\.js$/, task.id);
