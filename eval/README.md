@@ -83,7 +83,25 @@ Three candidates were dropped:
 
 ### Validation
 
-The runner itself validated every task (`--no-regression-check`). Each verifier fails at its base (`--agent noop`) and passes with the fix applied (`--agent oracle`).
+The runner validated every task locally (`--no-regression-check`), then on GitHub's runners (Node 20) with the regression check. Each verifier fails at its base (`--agent noop`) and passes with the fix applied (`--agent oracle`): 30 out of 30 both ways, in both places.
+
+Axios's own unit tests flake on GitHub's runners. vitest runs the test files in parallel, and some of them listen on the same fixed ports. In a no-op run, which changes nothing, up to 10 tests failed after "the agent" and passed when run again. Three tests failed both times when the whole suite ran again:
+
+- the HTTP/2 session test "should use different sessions for different authorities", after the form-data fix;
+- one with the download-progress fix;
+- one in a no-op run.
+
+So a test that passed before the agent and fails after is now run again with only its file. If it passes there, it counts as flaky, not as a regression.
+
+The runner times each phase of every run, whatever the agent. An oracle run takes about 3.5 minutes on this machine:
+
+| Phase | Time |
+|---|---|
+| Setup | 2 s |
+| Axios's unit tests, before | about 1 min |
+| The patch | under 1 s |
+| The unit tests, after | about 2 min |
+| The hidden tests | 2 s |
 
 ### How the runner handles another project
 
