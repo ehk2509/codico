@@ -10,7 +10,7 @@ All notable changes to Codico will be documented in this file.
 
 ### Added
 
-- VS Code: **a lean agent engine, now the default** (`codico.agentEngine: lean`). A request in the chat panel runs on the CLI's agent loop, with its review of each change, instead of the extension's own; the panel, the approval cards and the change report stay the same. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it solved 56 of 60 tasks against 57 with the classic loop, in 1.7 minutes per task instead of 2.4, with 618k tokens and $0.024 per solved task instead of 908k and $0.036. `codico.agentEngine: classic` brings the extension's own loop back. Plan, Ask, edit-proposal and team modes keep the classic loop.
+- VS Code: **a lean agent engine** (`codico.agentEngine: lean`). A request in the chat panel runs on the CLI's agent loop, with its review of each change, instead of the extension's own; the panel, the approval cards and the change report stay the same. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it solved 56 of 60 tasks against 57 with the classic loop, in 1.7 minutes per task instead of 2.4, with 618k tokens and $0.024 per solved task instead of 908k and $0.036. It is not the default yet: its edits are not in the extension's undo, and do not see changes left unsaved in an editor. Plan, Ask, edit-proposal and team modes keep the classic loop.
 
 ## 0.18.0 - 2026-12-22
 
