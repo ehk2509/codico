@@ -18,6 +18,8 @@ export interface EvaluationRunMetrics {
     projectedCharsOmitted: number;
     acco: AccoProviderTelemetry;
     trace: EvaluationToolTraceEvent[];
+    /** Reviews of the change (the lean engine's): its trace's `review` events. */
+    reviews: number;
     /** The cost the provider reported for the task (cache discounts and every model included), when it reports one. */
     costUsd?: number;
     /** Prompt tokens served from the provider's cache. */
@@ -56,6 +58,7 @@ export function buildEvaluationRunMetrics(
         projectedCharsOmitted: input.projectedCharsOmitted,
         acco: getAccoProviderTelemetry(),
         trace: [...input.trace],
+        reviews: input.trace.filter(event => event.tool === 'review').length,
         ...(input.costUsd !== undefined ? { costUsd: input.costUsd } : {}),
         cachedTokens: input.cachedTokens ?? 0,
     };

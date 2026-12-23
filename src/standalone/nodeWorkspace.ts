@@ -187,6 +187,8 @@ export class NodeWorkspace {
     }, name => this.resolve(name));
 
     private readonly review: CliReview;
+    /** The text of a file left unsaved in the host's editor (by its absolute path), read instead of the disk copy. */
+    unsaved?: (absolutePath: string) => string | undefined;
 
     /** `review`: approvals that can also take a reason or the person's own version (default: `approve`). */
     constructor(cwd: string, permissions: CliPermission = 'read', approve: CliApproval = async () => false, review?: CliReview) {
@@ -382,7 +384,7 @@ export class NodeWorkspace {
                 const stat = await fs.promises.stat(absolute);
                 if (!stat.isFile()) { return 'Not a file'; }
                 if (stat.size > FILE_LIMIT) { return 'File too large to read (2 MB limit)'; }
-                const content = await fs.promises.readFile(absolute, { encoding: 'utf8', signal });
+                const content = this.unsaved?.(absolute) ?? await fs.promises.readFile(absolute, { encoding: 'utf8', signal });
                 if (content.includes('\0')) { return 'Binary file: use a text file'; }
                 const large = tool.startLine == null && tool.endLine == null && content.split('\n', 301).length > 300;
                 const view = sliceFileByLines(content.replace(/\r\n/g, '\n'), tool.startLine, tool.endLine, large ? 60 : 160);

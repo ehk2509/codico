@@ -2,6 +2,17 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- Standalone CLI, `/team`: an agent's work kept as a patch when the team closed could come out empty. The agent's files were being counted at the same moment, and the two took each other's lock on the copy; a copy's git work now runs one piece at a time.
+- Standalone CLI: a tool call whose arguments are not valid JSON no longer ends the request. The model is told what it sent and sends the call again (twice a request); before, the whole task stopped with "returned malformed native tool arguments".
+
+### Changed
+
+- VS Code: **requests run on a lean agent engine by default** (`codico.agentEngine: lean`): the CLI's agent loop, with its review of each change against the request, instead of the extension's own. On Codico's coding eval (Claude Haiku 5.5, 60 runs each) it solved 58 of 60 tasks against 57 with the classic loop, in 1.7 minutes per task instead of 2.4, with 636k tokens and $0.025 per solved task instead of 908k and $0.036. It works with the extension's own tools, as the classic loop does: approval cards (the user's own version of a change included), undo, files as the editor has them, unsaved changes included, the terminal and its remembered approvals, project hooks, the command sandbox, the app and the browser that checks it, the debugger, web search and MCP servers. A message typed while it works joins the task at its next step, and `codico.taskTokenBudget` pauses it as it does the classic loop. A thread is taken up as it is: after a rewind, an edited or regenerated message, or a turn on the classic loop, the agent starts again from the thread's requests and replies. `codico.agentEngine: classic` brings the extension's own loop back, with its acceptance criteria and independent review; Plan, Ask, edit-proposal and team modes keep it. On lean, `codico.maxIterations` caps a request at 100 steps at most.
+
 ## 0.18.0 - 2026-12-22
 
 ### Added

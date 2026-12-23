@@ -105,7 +105,8 @@ provider JSON input/output characters, characters saved, and optimization latenc
 ### Agentic Loop
 After each response the agent executes any tool calls, feeds the results back to the model, and keeps working until the task is complete — without requiring follow-up from you.
 
-- **No step limit by default** (`codico.maxIterations`, `0` = unlimited). The status bar shows the current step.
+- **Two engines** (`codico.agentEngine`). **lean**, the default, runs a request on the CLI's agent loop, with a review of each change against the request: on Codico's coding eval it solved as many tasks as the extension's own loop with about a third less time, tokens and cost. It works with the extension's own tools: approval cards, undo, files as the editor has them, the terminal, project hooks, the browser, the debugger, web search and MCP servers. **classic** is the extension's own loop, with acceptance criteria and an independent review of the evidence (see End-to-end Verification). Plan, Ask, edit-proposal and team modes always use the classic loop.
+- **No step limit by default** (`codico.maxIterations`, `0` = unlimited; the lean engine stops after 100 steps). The status bar shows the current step.
 - **Token and cost tracking** — the status bar shows the last request's tokens (and the share served from the provider's prompt cache) plus the running total for the current task. With OpenRouter it also shows the task's actual cost as reported by OpenRouter; other providers report tokens only. Each thread keeps its total tokens and cost.
 - **Progress header** — a task that runs more than a moment shows what it is doing ("Editing… src/app.ts"), the elapsed time, the plan step and the task's tokens and cost.
 - **Token budget** — set `codico.taskTokenBudget` (default `0` = off) to pause with **▶ Continue** / **Stop here** each time a task uses that many more tokens.
@@ -887,7 +888,7 @@ Adjust the **thinking effort** (High / Medium / Low) for reasoning models via th
 ---
 
 ### End-to-end Verification
-For a feature or a bug fix, Codico checks that the request is met, not only that the code builds:
+For a feature or a bug fix, Codico checks that the request is met, not only that the code builds. On the lean engine (the default), the agent runs the app and checks it in the browser (3 and 4 below), and a review ends the task: the same model, in a request of its own, reads the whole change against the request, and the agent fixes what it finds. The classic engine (`codico.agentEngine: classic`) follows every step:
 
 1. **Acceptance criteria first.** The agent states what the user will be able to see or do (AC1, AC2…); they are shown in the change report.
 2. **Reproduce, then fix.** For a bug, it shows the failure before changing the code; the report marks the criterion *reproduced*.
@@ -960,7 +961,8 @@ Or click the Codico icon in the Activity Bar.
 | `codico.ollamaNativeTools` | `boolean` | `false` | Offer tools to local models natively (the OpenAI-compatible `tools` field) instead of as text formats |
 | `codico.systemPrompt` | `string` | `""` | Optional prefix prepended to the system prompt |
 | `codico.autoInjectContext` | `boolean` | `true` | Auto-include active file path as context |
-| `codico.maxIterations` | `number` | `0` | Max agentic loop iterations per message (`0` = no limit) |
+| `codico.agentEngine` | `string` | `"lean"` | Which agent loop runs a request: `lean` (the CLI's, with its review of each change: on Codico's coding eval as many tasks solved as with `classic`, with about a third less time, tokens and cost) or `classic` (the extension's own, with acceptance criteria and an independent review). Both use the extension's tools: approval cards, undo, unsaved editors, the terminal, project hooks, the browser, the debugger, web search and MCP servers. Plan, Ask, edit-proposal and team modes keep the classic loop. |
+| `codico.maxIterations` | `number` | `0` | Max agentic loop iterations per message (`0` = no limit; the lean engine stops after 100) |
 | `codico.taskTokenBudget` | `number` | `0` | Pause and ask whether to continue each time a task uses this many more tokens (`0` = no budget) |
 | `codico.terminalTimeoutSeconds` | `number` | `300` | Kill a terminal command and its child processes after this many seconds |
 | `codico.streamStallTimeoutSeconds` | `number` | `300` | Treat a response that sends nothing for this long as a dropped connection and reconnect |

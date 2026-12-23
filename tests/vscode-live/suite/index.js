@@ -9,13 +9,15 @@ async function run() {
   await vscode.extensions.getExtension('codico.codico').activate();
   const cfg = vscode.workspace.getConfiguration('codico');
   const set = (k, v) => cfg.update(k, v, vscode.ConfigurationTarget.Global);
+  // The scenarios test the classic loop's own behaviour (its acceptance criteria, reviewer and reminders); those that
+  // hold for both engines run again on the lean engine, the default, with "(lean)" after their name
   for (const [k, v] of Object.entries({ model: 'ollama/fake-model', ollamaBaseUrl: `http://127.0.0.1:${PORT}`,
     maxIterations: 12, followUpSuggestionsEnabled: false, completionNotificationsEnabled: false, responseSummaryEnabled: false,
-    autoIndex: false, terminalTimeoutSeconds: 10 })) { await set(k, v); }
+    autoIndex: false, terminalTimeoutSeconds: 10, agentEngine: 'classic' })) { await set(k, v); }
   await vscode.commands.executeCommand('codico.openChat');
   await new Promise(r => setTimeout(r, 1500));
   const all = (reqs) => reqs.map(r => r.lastUser).join('\n=====\n');
-  const scenario = async (name, check, limitMs = 60000, command = 'codico.__evalRunTask') => {
+  const scenario = async (name, check, limitMs = 60000, command = 'codico.__evalRunTask', label = name) => {
     const before = (await getLog()).length; const t0 = Date.now(); let error = null;
     try {
       await Promise.race([
@@ -28,7 +30,7 @@ async function run() {
     let verdict;
     try { verdict = check({ ms, reqs, read, text: all(reqs), error }); } catch (e) { verdict = { ok: false, why: 'check threw: ' + e.message }; }
     if (error && verdict.ok && !verdict.allowError) { verdict = { ok: false, why: 'task error: ' + error + ' | ' + verdict.why }; }
-    results.push({ name, ms, requests: reqs.length, ok: verdict.ok, why: verdict.why });
+    results.push({ name: label, ms, requests: reqs.length, ok: verdict.ok, why: verdict.why });
     fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
   };
   const has = (t, re) => re.test(t);
@@ -51,10 +53,11 @@ async function run() {
   // A one-step budget, spent on running the tests: the step after it runs anyway, so their result is read
   fs.writeFileSync(path.join(ws, 'live/check-read.test.js'), "require('node:test')('reads', () => {});\n");
   await set('maxIterations', 1);
-  await scenario('check_read', ({ reqs }) => {
+  const checkRead = ({ reqs }) => {
     const read = reqs.length === 2 && /# pass 1/.test(reqs[1].lastUser + (reqs[1].toolResults || []).join('\n'));
     return { ok: read, why: `${reqs.length} requests (1 = stopped before the result was read); the test result reached the model: ${read}` };
-  });
+  };
+  await scenario('check_read', checkRead);
   await set('maxIterations', 12);
   await scenario('review_dispute', ({ reqs, error }) => {
     const told = reqs.filter(r => /\[System Acceptance\] An independent reviewer, who saw only the user's request, the evidence and your tests, does not agree that these are shown/.test(r.lastUser)).length;
@@ -207,59 +210,73 @@ async function run() {
     const reqs = (await getLog()).slice(before).filter(e => e.scenario === name && e.stream);
     return { ms: Date.now() - t0, permId, reqs, text: all(reqs), file: read(file) };
   };
+  // The file-safety scenarios, on the classic loop and then on the lean engine (codico.agentEngine: lean), whose file
+  // changes go through the extension's own file tools: the user's change on an approval card, an unsaved buffer, undo
+  const fileSafety = async engine => {
+    const label = name => engine === 'classic' ? name : `${name} (${engine})`;
+    {
+      const r = await approveAfterUserEdit('approve_edit', 'fixtures/approve-edit.txt', 'alpha=USER\nbeta=2\n');
+      results.push({ name: label('approve_edit'), ms: r.ms, requests: r.reqs.length, ok: !!r.permId && r.file === 'alpha=USER\nbeta=3\n',
+        why: `approval shown: ${!!r.permId}; file: ${JSON.stringify(r.file)} (must keep the user's change and apply the edit)` });
+    }
+    {
+      const r = await approveAfterUserEdit('approve_write', 'fixtures/approve-write.txt', 'user\n');
+      const told = /Not written: the file changed/.test(r.text);
+      results.push({ name: label('approve_write'), ms: r.ms, requests: r.reqs.length, ok: !!r.permId && r.file === 'user\n' && told,
+        why: `approval shown: ${!!r.permId}; file: ${JSON.stringify(r.file)}; model told it was not written: ${told}` });
+    }
+    {
+      // Unsaved editor changes: the agent must see and edit the buffer, not the stale disk copy
+      const uri = vscode.Uri.file(path.join(ws, 'fixtures/dirty.txt'));
+      const doc = await vscode.workspace.openTextDocument(uri);
+      await vscode.window.showTextDocument(doc);
+      const we = new vscode.WorkspaceEdit();
+      we.replace(uri, new vscode.Range(1, 0, 1, 3), 'TWO-UNSAVED');
+      await vscode.workspace.applyEdit(we);
+      const dirtyBefore = doc.isDirty;
+      await scenario('dirty_edit', ({ read }) => {
+        const disk = read('fixtures/dirty.txt');
+        return { ok: dirtyBefore && disk === 'one\ntwo-final\n' && !doc.isDirty && doc.getText() === disk,
+          why: `buffer was unsaved: ${dirtyBefore}; disk: ${JSON.stringify(disk)}; editor saved and in sync: ${!doc.isDirty && doc.getText() === disk}` };
+      });
+      results[results.length - 1].name = label('dirty_edit');
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    }
+    {
+      // Undo/Redo work normally, but never overwrite a file changed since
+      const t0 = Date.now();
+      const msg = (m) => vscode.commands.executeCommand('codico.__evalWebviewMessage', m);
+      await vscode.commands.executeCommand('codico.__evalRunTask', '[SCENARIO:undo_write] please do the task');
+      const written = read('fixtures/undo.txt');
+      await msg({ type: 'undo' }); const undone = read('fixtures/undo.txt');
+      await msg({ type: 'redo' }); const redone = read('fixtures/undo.txt');
+      fs.writeFileSync(path.join(ws, 'fixtures/undo.txt'), 'user\n');
+      await msg({ type: 'undo' }); const kept = read('fixtures/undo.txt');
+      const ok = /^v2/.test(written || '') && undone === 'v1\n' && /^v2/.test(redone || '') && kept === 'user\n';
+      results.push({ name: label('undo_changed'), ms: Date.now() - t0, requests: 0, ok,
+        why: `write ${JSON.stringify(written)} → undo ${JSON.stringify(undone)} → redo ${JSON.stringify(redone)} → user edit, undo keeps it: ${JSON.stringify(kept)}` });
+      fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
+    }
+    {
+      // Undo after a write addressed by absolute path must restore that file, not a nested copy
+      const t0 = Date.now();
+      await vscode.commands.executeCommand('codico.__evalRunTask', '[SCENARIO:abs_undo] please do the task');
+      const written = read('fixtures/abs.txt');
+      await vscode.commands.executeCommand('codico.__evalWebviewMessage', { type: 'undo' });
+      const undone = read('fixtures/abs.txt');
+      const stray = fs.existsSync(path.join(ws, ws.replace(/^\/+/, '')));
+      results.push({ name: label('abs_undo'), ms: Date.now() - t0, requests: 0, ok: /^v2/.test(written || '') && undone === 'v1\n' && !stray,
+        why: `write ${JSON.stringify(written)} → undo ${JSON.stringify(undone)}; stray nested copy created: ${stray}` });
+      fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
+    }
+  };
+  await fileSafety('classic');
   {
-    const r = await approveAfterUserEdit('approve_edit', 'fixtures/approve-edit.txt', 'alpha=USER\nbeta=2\n');
-    results.push({ name: 'approve_edit', ms: r.ms, requests: r.reqs.length, ok: !!r.permId && r.file === 'alpha=USER\nbeta=3\n',
-      why: `approval shown: ${!!r.permId}; file: ${JSON.stringify(r.file)} (must keep the user's change and apply the edit)` });
-  }
-  {
-    const r = await approveAfterUserEdit('approve_write', 'fixtures/approve-write.txt', 'user\n');
-    const told = /Not written: the file changed/.test(r.text);
-    results.push({ name: 'approve_write', ms: r.ms, requests: r.reqs.length, ok: !!r.permId && r.file === 'user\n' && told,
-      why: `approval shown: ${!!r.permId}; file: ${JSON.stringify(r.file)}; model told it was not written: ${told}` });
-  }
-  {
-    // Unsaved editor changes: the agent must see and edit the buffer, not the stale disk copy
-    const uri = vscode.Uri.file(path.join(ws, 'fixtures/dirty.txt'));
-    const doc = await vscode.workspace.openTextDocument(uri);
-    await vscode.window.showTextDocument(doc);
-    const we = new vscode.WorkspaceEdit();
-    we.replace(uri, new vscode.Range(1, 0, 1, 3), 'TWO-UNSAVED');
-    await vscode.workspace.applyEdit(we);
-    const dirtyBefore = doc.isDirty;
-    await scenario('dirty_edit', ({ read }) => {
-      const disk = read('fixtures/dirty.txt');
-      return { ok: dirtyBefore && disk === 'one\ntwo-final\n' && !doc.isDirty && doc.getText() === disk,
-        why: `buffer was unsaved: ${dirtyBefore}; disk: ${JSON.stringify(disk)}; editor saved and in sync: ${!doc.isDirty && doc.getText() === disk}` };
-    });
-    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
-  }
-  {
-    // Undo/Redo work normally, but never overwrite a file changed since
-    const t0 = Date.now();
-    const msg = (m) => vscode.commands.executeCommand('codico.__evalWebviewMessage', m);
-    await vscode.commands.executeCommand('codico.__evalRunTask', '[SCENARIO:undo_write] please do the task');
-    const written = read('fixtures/undo.txt');
-    await msg({ type: 'undo' }); const undone = read('fixtures/undo.txt');
-    await msg({ type: 'redo' }); const redone = read('fixtures/undo.txt');
-    fs.writeFileSync(path.join(ws, 'fixtures/undo.txt'), 'user\n');
-    await msg({ type: 'undo' }); const kept = read('fixtures/undo.txt');
-    const ok = /^v2/.test(written || '') && undone === 'v1\n' && /^v2/.test(redone || '') && kept === 'user\n';
-    results.push({ name: 'undo_changed', ms: Date.now() - t0, requests: 0, ok,
-      why: `write ${JSON.stringify(written)} → undo ${JSON.stringify(undone)} → redo ${JSON.stringify(redone)} → user edit, undo keeps it: ${JSON.stringify(kept)}` });
-    fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
-  }
-  {
-    // Undo after a write addressed by absolute path must restore that file, not a nested copy
-    const t0 = Date.now();
-    await vscode.commands.executeCommand('codico.__evalRunTask', '[SCENARIO:abs_undo] please do the task');
-    const written = read('fixtures/abs.txt');
-    await vscode.commands.executeCommand('codico.__evalWebviewMessage', { type: 'undo' });
-    const undone = read('fixtures/abs.txt');
-    const stray = fs.existsSync(path.join(ws, ws.replace(/^\/+/, '')));
-    results.push({ name: 'abs_undo', ms: Date.now() - t0, requests: 0, ok: /^v2/.test(written || '') && undone === 'v1\n' && !stray,
-      why: `write ${JSON.stringify(written)} → undo ${JSON.stringify(undone)}; stray nested copy created: ${stray}` });
-    fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
+    // The fixtures as they were before the classic run changed them
+    for (const [file, content] of Object.entries({ 'fixtures/approve-edit.txt': 'alpha=1\nbeta=2\n', 'fixtures/approve-write.txt': 'original\n',
+      'fixtures/dirty.txt': 'one\ntwo\n', 'fixtures/undo.txt': 'v1\n', 'fixtures/abs.txt': 'v1\n' })) { fs.writeFileSync(path.join(ws, file), content); }
+    await set('agentEngine', 'lean');
+    try { await fileSafety('lean'); } finally { await set('agentEngine', 'classic'); }
   }
   await scenario('symlink', ({ text }) => {
     const work = path.dirname(ws);
@@ -770,22 +787,32 @@ async function run() {
   }
 
   // ── Project hooks from .codico/hooks.json ──
-  await scenario('hook_refuse', ({ read, reqs, text }) => {
-    const told = /\[edit_file\] Refused by the project's beforeEdit hook "locked files": it exited with code 1, so hooked\/locked\.txt was not changed\.\nThe hook said:\nHOOK-SAYS this file is locked/.test(text);
-    const unchanged = read('hooked/locked.txt') === 'locked=1\n';
-    return { ok: told && unchanged && reqs.length === 2, why: `${reqs.length} requests; the model was told why: ${told}; the file is unchanged: ${unchanged}` };
-  });
-  await scenario('hook_after', ({ read, text }) => {
-    // The hook ran after the edit was on disk, with the file name and the call as its input
-    const reported = /Edit applied successfully[\s\S]*\[Project afterEdit hook "config check" failed \(exit 1\)\]\nHOOK-AFTER hooked\/app\.cfg now mode=b via edit_file/.test(text);
-    const applied = read('hooked/app.cfg') === 'mode=b\n';
-    return { ok: reported && applied, why: `the edit was applied: ${applied}; the hook's output follows the edit result: ${reported}` };
-  });
-  await scenario('hook_command', ({ read, text }) => {
-    const told = /\[run_terminal\] Refused by the project's beforeCommand hook "node -e [^\n]*": it exited with code 2, so the command was not run\./.test(text);
-    const notRun = read('live/hook-ran.txt') === null;
-    return { ok: told && notRun, why: `the model was told: ${told}; the command did not run: ${notRun}` };
-  });
+  const hookChecks = {
+    hook_refuse: ({ read, reqs, text }) => {
+      const told = /\[edit_file\] Refused by the project's beforeEdit hook "locked files": it exited with code 1, so hooked\/locked\.txt was not changed\.\nThe hook said:\nHOOK-SAYS this file is locked/.test(text);
+      const unchanged = read('hooked/locked.txt') === 'locked=1\n';
+      return { ok: told && unchanged && reqs.length === 2, why: `${reqs.length} requests; the model was told why: ${told}; the file is unchanged: ${unchanged}` };
+    },
+    hook_after: ({ read, text }) => {
+      // The hook ran after the edit was on disk, with the file name and the call as its input
+      const reported = /Edit applied successfully[\s\S]*\[Project afterEdit hook "config check" failed \(exit 1\)\]\nHOOK-AFTER hooked\/app\.cfg now mode=b via edit_file/.test(text);
+      const applied = read('hooked/app.cfg') === 'mode=b\n';
+      return { ok: reported && applied, why: `the edit was applied: ${applied}; the hook's output follows the edit result: ${reported}` };
+    },
+    hook_command: ({ read, text }) => {
+      const told = /\[run_terminal\] Refused by the project's beforeCommand hook "node -e [^\n]*": it exited with code 2, so the command was not run\./.test(text);
+      const notRun = read('live/hook-ran.txt') === null;
+      return { ok: told && notRun, why: `the model was told: ${told}; the command did not run: ${notRun}` };
+    },
+  };
+  for (const [name, check] of Object.entries(hookChecks)) { await scenario(name, check); }
+  // On the lean engine, file changes and commands go through the extension's own tools: its project hooks refuse
+  // them alike, and a command's output reaches the model (in the agent's own wording)
+  fs.writeFileSync(path.join(ws, 'hooked/app.cfg'), 'mode=a\n');
+  await set('agentEngine', 'lean');
+  try {
+    for (const [name, check] of Object.entries({ ...hookChecks, check_read: checkRead })) { await scenario(name, check, 60000, undefined, `${name} (lean)`); }
+  } finally { await set('agentEngine', 'classic'); }
 
   // ── Subagents: the delegate tool runs a second agent with its own conversation ──
   for (const [main, child, model, marker, sawFile] of [['sub_main', 'sub_child', 'deepseek/deepseek-v4-flash', 'SUBAGENT-FOUND', 'sawNotesFile'], ['subf_main', 'subf_child', 'ollama/fake-model', 'FENCED-SUB', 'sawConfigFile']]) {

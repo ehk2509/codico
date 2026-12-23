@@ -242,6 +242,19 @@ test('work that never came in is kept as a patch, also from a Codico that ended 
   assert.equal(fs.existsSync(copy.folder), false);
 });
 
+test("a copy's git work runs one at a time: counting its files at the same moment does not leave its patch empty", needsGit, async t => {
+  const p = project(t);
+  const copy = await p.copy('raced');
+  later(t, () => copy.remove());
+  // Enough new files for staging them to take a moment
+  for (let i = 0; i < 300; i++) { fs.writeFileSync(path.join(copy.folder, `raced-${i}.txt`), `raced ${i}\n`); }
+  // Counts of the agent's files and its work kept as a patch, all at once
+  for (const { patch, files } of await Promise.all(Array.from({ length: 6 }, () => copy.changes()))) {
+    assert.equal(files.length, 300);
+    assert.match(patch, /\+\+\+ b\/raced-299\.txt\n@@ -0,0 \+1 @@\n\+raced 299/);
+  }
+});
+
 test('the team tool: roles of the CLI are kept, and its results read well in the transcript', () => {
   const parsed = m.toolArgument ? m.toolArgument({ type: 'team', action: 'start', roleName: 'explorer', text: 'look\nmore' }) : '';
   assert.equal(parsed, 'start explorer: look');

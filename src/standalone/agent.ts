@@ -30,7 +30,7 @@ import { SandboxChoice, commandBox } from './sandbox';
 import { LanguageServer, LanguageServers } from './lsp';
 import { AppRunner } from '../appRunner';
 import type { DesktopTool, LspTool } from '../toolParser';
-import { nativeClarifyBlock } from '../nativeTools';
+import { isReadOnlyTool, nativeClarifyBlock } from '../nativeTools';
 import { isDocumentationFile } from '../agentEfficiency';
 import { teamLabel, type TeamTool } from '../teamTools';
 
@@ -43,6 +43,11 @@ const OLLAMA_DEFAULT_CONTEXT = 8192;
 const SUMMARIZER_SYSTEM = 'You summarise coding-assistant conversations accurately and concisely. You never call tools.';
 /** Replies cut off at the output limit, in a row, after which the turn stops instead of continuing. */
 const MAX_CUT_OFFS = 2;
+/** A tool call whose arguments were not valid JSON: the model is told and sends it again, this many times a request. */
+const MAX_MALFORMED_CALLS = 2;
+const MALFORMED_CALL = /returned malformed native tool arguments/i;
+const MALFORMED_CALL_NOTE = (error: string): string =>
+    `[Your last tool call did not run: its arguments were not valid JSON. ${error.replace(/\s+/g, ' ').slice(0, 400)}] Send the call again, with its arguments as valid JSON.`;
 /** Sent after a reply the output limit cut off. Its tool calls did not run: one of them may be unfinished. */
 const CUT_OFF_NOTE = '[Your last reply was cut off at the output limit, so none of its tool calls ran.] Continue from where it stopped. ' +
     'Keep each reply smaller: write a large file in parts (create it with the first part, then add the rest with edit_file).';
@@ -136,6 +141,8 @@ const lspDefinition = (languages: string[]): NativeToolDefinition => ({
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
 const BROWSER_TOOLS = ['browser_navigate','browser_click','browser_type','browser_get_text','browser_screenshot','browser_close','browser_expect'];
+/** A host's tools that change files only: allowed with edits, without commands. */
+const HOST_EDIT_TOOLS = new Set(['write_file', 'edit_file', 'remember']);
 export const KEY_FOR_PROVIDER: Record<string, string> = {
     anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', google: 'GOOGLE_API_KEY',
     groq: 'GROQ_API_KEY', deepseek: 'DEEPSEEK_API_KEY', mistral: 'MISTRAL_API_KEY',
@@ -347,6 +354,26 @@ export interface StandaloneConfig {
     compaction?: 'auto' | 'off';
     /** Project hooks run around edits and commands (.codico/hooks.json). */
     hooks?: { before(tool: ToolCall, signal: AbortSignal): Promise<string>; after(tool: ToolCall, result: string, signal: AbortSignal): Promise<string> };
+    /**
+     * API keys by the name of the environment variable that would hold them (OPENROUTER_API_KEY, ANTHROPIC_API_KEY…),
+     * given by a host that keeps them elsewhere (VS Code's secret storage); the environment is read for the others.
+     */
+    keys?: Record<string, string | undefined>;
+    /**
+     * Tools the host runs itself instead of this agent's workspace, by name: an editor with its own approval cards,
+     * undo, open documents, terminal, hooks and sandbox, and tools only it has (its browser, debugger, MCP servers,
+     * web search). They are offered as the permission tier allows, and the host asks about them on its own cards.
+     * `run` gives the result as the model reads it, in this agent's wording: a file change that did not happen starts
+     * with "Tool error:", a command's result with "Exit code: N", a refusal with "Denied:". Not used by its helpers.
+     */
+    hostTools?: { names: readonly string[]; run(tool: ToolCall, signal: AbortSignal): Promise<string> };
+    /** The text of a file left unsaved in the host's editor (by its absolute path): what read_file shows of it. */
+    unsaved?: (absolutePath: string) => string | undefined;
+    /**
+     * Asked after each step's tool results, before the next model request: false ends the request there, with a note
+     * (an editor's token budget, as the user answers its card). Not used by helpers.
+     */
+    pause?: (signal: AbortSignal) => Promise<boolean>;
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
     stream?: (history: ChatMessage[], tools: NativeToolDefinition[], signal: AbortSignal) => AsyncIterable<StreamChunk>;
 }
@@ -409,6 +436,7 @@ export class StandaloneAgent {
     constructor(config: StandaloneConfig) {
         this.config = config;
         this.workspace = new NodeWorkspace(config.cwd, config.permissions ?? 'read', config.approve, config.review);
+        this.workspace.unsaved = config.unsaved;
         if (config.commandTimeoutSeconds) { this.workspace.commandTimeoutMs = config.commandTimeoutSeconds * 1000; }
         this.budget = config.budget;
         this.autoReview = config.autoReview;
@@ -481,6 +509,10 @@ export class StandaloneAgent {
         if (this.config.mcp?.tools.length) { tools.add('mcp_call'); }
         if (this.config.browser) { for (const name of BROWSER_TOOLS) { tools.add(name); } }
         if (this.config.desktop) { tools.add('desktop'); }
+        // The host's own tools, those this tier may use: any that only looks, a file change once edits are allowed, the rest with commands
+        for (const name of this.config.hostTools?.names ?? []) {
+            if (permission === 'all' || isReadOnlyTool(name) || (permission === 'edits' && HOST_EDIT_TOOLS.has(name))) { tools.add(name); }
+        }
         return tools;
     }
 
@@ -532,12 +564,12 @@ export class StandaloneAgent {
         if (direct) {
             const keyName = KEY_FOR_PROVIDER[direct.providerId];
             if (!keyName) { throw new Error(`Unsupported provider: ${direct.providerId}`); }
-            const key = process.env[keyName];
+            const key = this.config.keys?.[keyName] ?? process.env[keyName];
             if (!key) { throw new Error(`${keyName} is required for model ${model}`); }
             return streamDirect(key, history, direct.providerId, direct.modelId, undefined, signal, effort, system, tools);
         }
         if (model.startsWith('direct:')) { throw new Error(`Invalid direct model: ${model}`); }
-        const apiKey = process.env.OPENROUTER_API_KEY;
+        const apiKey = this.config.keys?.OPENROUTER_API_KEY ?? process.env.OPENROUTER_API_KEY;
         if (!apiKey) { throw new Error('OPENROUTER_API_KEY is required. Alternatively select --model direct:provider/model or ollama/model.'); }
         return streamOpenRouter(apiKey, history, model, undefined, signal, effort, system, tools);
     }
@@ -682,11 +714,13 @@ export class StandaloneAgent {
         let system = this.systemPrompt();
         let overflowRetried = false;
         let cutOffs = 0;
+        let malformedCalls = 0;
         let toldOfAgents = false;
         for (let step = 0; step < maxSteps; step++) {
             if (signal.aborted) { throw new Error('Agent stopped'); }
             this.lastSteps = step + 1;
             let response = '';
+            let malformed = '';
             let reasoning = '';
             const nativeCalls: NativeToolCall[] = [];
             let finish: string | undefined;
@@ -717,7 +751,11 @@ export class StandaloneAgent {
                         this.spent.costUsd += chunk.costUsd ?? 0;
                         this.emit({ type: 'usage', promptTokens: chunk.promptTokens, completionTokens: chunk.completionTokens, costUsd: chunk.costUsd });
                     }
-                    else if (chunk.type === 'stream_error') { throw new Error(chunk.message); }
+                    else if (chunk.type === 'stream_error') {
+                        // A tool call with arguments that are not valid JSON: told to the model below, not the task stopped
+                        if (MALFORMED_CALL.test(chunk.message) && malformedCalls < MAX_MALFORMED_CALLS) { malformed = chunk.message; continue; }
+                        throw new Error(chunk.message);
+                    }
                     else if (chunk.type === 'finish') { finish = normalizeFinishReason(chunk.reason); finishDetail = chunk.detail; }
                     else if (chunk.type === 'thinking') { this.emit({ type: 'thinking', text: chunk.text }); }
                 }
@@ -765,6 +803,15 @@ export class StandaloneAgent {
                 continue;
             }
             cutOffs = 0;
+            // The call whose arguments were not valid JSON did not run: when it was the reply's only one, the model sends it again
+            if (malformed) {
+                malformedCalls++;
+                if (!nativeCalls.length) {
+                    this.history.push({ role: 'assistant', content: response.trim() || '[A tool call whose arguments were not valid JSON]' }, { role: 'user', content: MALFORMED_CALL_NOTE(malformed) });
+                    this.emit({ type: 'thinking', text: 'Continuing' });
+                    continue;
+                }
+            }
             // A request that has used its budget stops before its next step (its tool calls do not run).
             const over = this.overBudget();
             if (over) { throw new Error(over); }
@@ -836,6 +883,13 @@ export class StandaloneAgent {
             if ((this.conditionalRules && this.touched.size > touchedBefore) ||
                 requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal', 'team'].includes(tool.type))) {
                 system = this.systemPrompt();
+            }
+            // The host may end the request here, before the next model request (its token budget, as the user answers)
+            if (this.config.pause && !await this.config.pause(signal)) {
+                const stopped = 'Stopped here, as you asked. The task may be incomplete.';
+                this.history.push({ role: 'assistant', content: stopped });
+                this.emit({ type: 'text', text: stopped });
+                return stopped;
             }
         }
         const note = `Stopped after ${maxSteps} model requests. The task may be incomplete.`;
@@ -1019,6 +1073,15 @@ export class StandaloneAgent {
         this.emit({ type: 'toolStart', callId, tool: tool.type, text: argument });
         let result: string;
         let before: { text: string; existed: boolean } | undefined;
+        // A tool the host runs itself (an editor's own: its cards, undo, terminal, browser), when this agent may use it
+        const hosted = this.config.hostTools?.names.includes(tool.type) && this.available().has(tool.type) ? this.config.hostTools : undefined;
+        // A project hook may refuse the edit or command before it runs, and report on it after.
+        const guarded = async (run: () => Promise<string>): Promise<string> => {
+            const refused = await this.config.hooks?.before(tool, signal);
+            if (refused) { before = undefined; return refused; }
+            const output = await run();
+            return output + (await this.config.hooks?.after(tool, output, signal) ?? '');
+        };
         try {
             if (tool.type === 'update_todo') {
                 const items = tool.items.slice(0, 20).map(item => ({ status: item.status, text: item.text.slice(0, 200) }));
@@ -1027,6 +1090,9 @@ export class StandaloneAgent {
                 this.activePlan = result;
                 this.emit({ type: 'toolResult', callId, argument, items, tool: tool.type, text: result, ok: true });
                 return result;
+            } else if (hosted) {
+                before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
+                result = await guarded(() => hosted.run(tool, signal));
             } else if (tool.type === 'mcp_call' && this.config.mcp) {
                 result = await this.config.mcp.call(tool.server, tool.tool, tool.args, signal);
             } else if (this.config.web && (tool.type === 'fetch_url' || tool.type === 'web_search')) {
@@ -1041,7 +1107,7 @@ export class StandaloneAgent {
                     : await rememberInWorkspace(this.workspace.cwd, tool, this.config.approve ?? (async () => false));
             } else if (tool.type === 'delegate' && this.config.allowDelegation !== false) {
                 const watch = this.config.onHelper?.(tool.task);
-                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined,
+                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, hostTools: undefined, pause: undefined,
                     allowDelegation: false, team: undefined, onHelper: undefined, mcp: undefined, browser: undefined, web: undefined, onEvent: watch?.event, canAsk: false,
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
                 try {
@@ -1054,15 +1120,7 @@ export class StandaloneAgent {
                 result = await this.askServer(tool, signal);
             } else {
                 before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
-                // A project hook may refuse the edit or command before it runs, and report on it after.
-                const refused = await this.config.hooks?.before(tool, signal);
-                if (refused) {
-                    result = refused;
-                    before = undefined;
-                } else {
-                    result = await this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text }));
-                    result += await this.config.hooks?.after(tool, result, signal) ?? '';
-                }
+                result = await guarded(() => this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text })));
             }
         } catch (error) { result = `Tool error: ${error instanceof Error ? error.message : String(error)}`; }
         const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|\[team \w+\] ERROR|Stopped(?:$|\s)|\[\w+\] Refused by the project's)/.test(result);

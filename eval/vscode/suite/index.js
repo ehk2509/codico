@@ -36,6 +36,7 @@ async function run() {
       maxTotalTokens,
       escalationModel: process.env.CODICO_EVAL_ESCALATION_MODEL || '',
       ...(process.env.CODICO_EVAL_EFFORT ? { thinkingEffort: process.env.CODICO_EVAL_EFFORT } : {}),
+      ...(process.env.CODICO_EVAL_ENGINE ? { agentEngine: process.env.CODICO_EVAL_ENGINE } : {}),
       accoEnabled,
       accoBaseUrl,
     });

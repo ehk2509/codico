@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       agent:
-        description: Agent to run (codico is the VS Code extension, codico-cli the standalone CLI; claude-code and oracle are references to compare Codico with)
+        description: Agent to run (codico is the VS Code extension on its classic loop, codico-lean the extension on its lean engine, its default; codico-cli the standalone CLI; claude-code and oracle are references to compare Codico with)
         required: true
         default: codico
         type: choice
-        options: [codico, codico-cli, claude-code, oracle, noop]
+        options: [codico, codico-lean, codico-cli, claude-code, oracle, noop]
       model:
         description: Model ID (OpenRouter for codico and codico-cli; Claude model or empty for claude-code; ignored for oracle)
         required: false
@@ -109,6 +109,8 @@ jobs:
           LIMIT: ${{ inputs.limit }}
           REPETITIONS: ${{ inputs.repetitions }}
         run: |
+          # codico-lean: the extension with codico.agentEngine lean (the CLI's agent loop, with its review)
+          ENGINE=; if [ "$AGENT" = codico-lean ]; then AGENT=codico; ENGINE=lean; fi
           if [ "$AGENT" = codico ] || [ "$AGENT" = codico-cli ]; then test -n "$OPENROUTER_API_KEY" || (echo "OPENROUTER_API_KEY secret is required" && exit 1); fi
           if [ "$AGENT" = claude-code ]; then test -n "$ANTHROPIC_API_KEY" || (echo "ANTHROPIC_API_KEY secret is required" && exit 1); fi
           if [ "$AGENT" = oracle ] || [ "$AGENT" = noop ]; then MODEL=; fi
@@ -119,6 +121,7 @@ jobs:
             ${ESCALATION:+--escalation-model "$ESCALATION"} \
             ${EFFORT:+--effort "$EFFORT"} \
             ${CLI_CONFIG:+--cli-config "$CLI_CONFIG"} \
+            ${ENGINE:+--engine "$ENGINE"} \
             --filter "$FILTER" \
             --limit "$LIMIT" \
             --repetitions "$REPETITIONS"
