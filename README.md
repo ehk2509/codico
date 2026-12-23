@@ -960,7 +960,7 @@ Or click the Codico icon in the Activity Bar.
 | `codico.ollamaNativeTools` | `boolean` | `false` | Offer tools to local models natively (the OpenAI-compatible `tools` field) instead of as text formats |
 | `codico.systemPrompt` | `string` | `""` | Optional prefix prepended to the system prompt |
 | `codico.autoInjectContext` | `boolean` | `true` | Auto-include active file path as context |
-| `codico.agentEngine` | `string` | `"classic"` | Which agent loop runs a request: `classic` (the extension's own, with acceptance criteria and an independent review) or `lean` (the CLI's, with its review of each change). Plan, Ask, edit-proposal and team modes keep the classic loop. |
+| `codico.agentEngine` | `string` | `"lean"` | Which agent loop runs a request: `lean` (the CLI's, with its review of each change: on Codico's coding eval as many tasks solved as `classic` with about a third less time, tokens and cost) or `classic` (the extension's own, with acceptance criteria and an independent review). Plan, Ask, edit-proposal and team modes keep the classic loop. |
 | `codico.maxIterations` | `number` | `0` | Max agentic loop iterations per message (`0` = no limit) |
 | `codico.taskTokenBudget` | `number` | `0` | Pause and ask whether to continue each time a task uses this many more tokens (`0` = no budget) |
 | `codico.terminalTimeoutSeconds` | `number` | `300` | Kill a terminal command and its child processes after this many seconds |

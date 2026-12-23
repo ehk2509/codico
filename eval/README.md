@@ -329,7 +329,26 @@ The CLI (`--agent codico-cli`) ran the 30 tasks twice with Claude Haiku 5.5 at i
 - The extension and the CLI ran on the same GitHub runners, so their times compare; Claude Code ran on a workstation.
 - Correctness is a tie (56 and 57 of 60); the CLI's claims of completion are wrong more often (4 of 50 against 1 of 34).
 
-### The CLI with its reviewer on (2026-12-22): 58/60, false completions down to the extension's level
+### The extension on the lean engine (2026-12-23): the CLI's figures, a third less than the classic loop
+
+With `codico.agentEngine: lean` (`--agent codico-lean` in the workflow, `--engine lean` for the runner) the extension runs a request on the CLI's agent loop with its review of each change (src/leanEngine.ts). 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort:
+
+| | Extension, classic (60 runs) | Extension, lean (60 runs) | CLI with autoReview (60 runs) |
+|---|---|---|---|
+| Solved | 57/60 | 56/60 | 58/60 |
+| False completion | 1 of 34 claims | 3 of 38 claims | 1 of 40 claims |
+| Regression-free | 57/57 | 56/56 | 58/58 |
+| Steps per task (median) | 20.5 | 18 | 17.5 |
+| Tool calls per task (median) | 32.5 | 26 | 24.5 |
+| Minutes per task (median) | 2.4 | 1.7 | 1.6 |
+| Output tokens per task (median) | 19.5k | 17.8k | 15.6k |
+| Tokens per solved task | 908k | 618k | 597k |
+| Cost per solved task | $0.036 | $0.024 | $0.023 |
+
+- The lean engine matches the CLI with its review, as it should (it is the same loop), and takes about a third less time, tokens and cost than the classic loop for as many tasks solved (56 against 57 is within the runs' variation).
+- Its four failures are tasks every agent misses in some run: tools-write-nested-fences, projection-current-reads, checkpoint-credentials, docs-no-verification-gate. 43 of its 60 answers mention the review of the change. (The extension's evaluation snapshot does not count reviews yet.)
+- A first attempt was cut after 28 runs: three never started (downloading VS Code broke off; the runner now downloads it once, before the tasks, and tries again), and one ended when the CLI agent stopped on a tool call whose arguments were not valid JSON (it now asks the model to send the call again).
+
 
 The CLI's own review (`--cli-config '{"autoReview":"on"}'`: after a request that changed code, the reviewer, the same model, reads the whole change, and Codico fixes what it finds) was turned on for 60 runs (the 30 tasks twice), Claude Haiku 5.5 at medium effort, against the CLI's two runs with its defaults:
 
