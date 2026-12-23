@@ -59,6 +59,8 @@ export function activate(context: vscode.ExtensionContext): void {
                 thinkingEffort?: 'low' | 'medium' | 'high';
                 /** Keys for direct providers, by provider id (e.g. { deepseek: '…' }). */
                 directApiKeys?: Record<string, string>;
+                /** Which agent loop runs the task (codico.agentEngine). */
+                agentEngine?: 'classic' | 'lean';
             }) => {
                 if (!options?.openRouterApiKey?.trim() && !options?.directApiKeys) {
                     throw new Error('Evaluation requires an OpenRouter API key.');
@@ -71,6 +73,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 await cfg.update('model', options.model, vscode.ConfigurationTarget.Global);
                 await cfg.update('maxIterations', options.maxIterations ?? 16, vscode.ConfigurationTarget.Global);
                 await cfg.update('escalationModel', options.escalationModel ?? '', vscode.ConfigurationTarget.Global);
+                await cfg.update('agentEngine', options.agentEngine ?? 'classic', vscode.ConfigurationTarget.Global);
                 await cfg.update('verificationGraceIterations', 4, vscode.ConfigurationTarget.Global);
                 await cfg.update('mutationGraceIterations', 3, vscode.ConfigurationTarget.Global);
                 await cfg.update('accoEnabled', options.accoEnabled === true, vscode.ConfigurationTarget.Global);

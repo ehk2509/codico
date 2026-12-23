@@ -2,6 +2,12 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- VS Code: **a lean agent engine** (`codico.agentEngine: lean`). A request in the chat panel runs on the CLI's agent loop, with its review of each change, instead of the extension's own; the panel, the approval cards and the change report stay the same. Plan, Ask, edit-proposal and team modes keep the classic loop.
+
 ## 0.18.0 - 2026-12-22
 
 ### Added

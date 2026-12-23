@@ -347,6 +347,11 @@ export interface StandaloneConfig {
     compaction?: 'auto' | 'off';
     /** Project hooks run around edits and commands (.codico/hooks.json). */
     hooks?: { before(tool: ToolCall, signal: AbortSignal): Promise<string>; after(tool: ToolCall, result: string, signal: AbortSignal): Promise<string> };
+    /**
+     * API keys by the name of the environment variable that would hold them (OPENROUTER_API_KEY, ANTHROPIC_API_KEY…),
+     * given by a host that keeps them elsewhere (VS Code's secret storage); the environment is read for the others.
+     */
+    keys?: Record<string, string | undefined>;
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
     stream?: (history: ChatMessage[], tools: NativeToolDefinition[], signal: AbortSignal) => AsyncIterable<StreamChunk>;
 }
@@ -532,12 +537,12 @@ export class StandaloneAgent {
         if (direct) {
             const keyName = KEY_FOR_PROVIDER[direct.providerId];
             if (!keyName) { throw new Error(`Unsupported provider: ${direct.providerId}`); }
-            const key = process.env[keyName];
+            const key = this.config.keys?.[keyName] ?? process.env[keyName];
             if (!key) { throw new Error(`${keyName} is required for model ${model}`); }
             return streamDirect(key, history, direct.providerId, direct.modelId, undefined, signal, effort, system, tools);
         }
         if (model.startsWith('direct:')) { throw new Error(`Invalid direct model: ${model}`); }
-        const apiKey = process.env.OPENROUTER_API_KEY;
+        const apiKey = this.config.keys?.OPENROUTER_API_KEY ?? process.env.OPENROUTER_API_KEY;
         if (!apiKey) { throw new Error('OPENROUTER_API_KEY is required. Alternatively select --model direct:provider/model or ollama/model.'); }
         return streamOpenRouter(apiKey, history, model, undefined, signal, effort, system, tools);
     }

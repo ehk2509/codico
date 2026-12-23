@@ -255,6 +255,8 @@ async function main() {
           CODICO_EVAL_MAX_TOTAL_TOKENS: String(maxTotalTokens),
           CODICO_EVAL_ESCALATION_MODEL: arg('--escalation-model', ''),
           CODICO_EVAL_EFFORT: arg('--effort', ''),
+          // The extension's agent loop: classic (its own) or lean (the CLI's, with its review)
+          CODICO_EVAL_ENGINE: arg('--engine', ''),
           CODICO_EVAL_OUTPUT: rawAgentOutput,
           CODICO_EVAL_INSTANCE_DIR: instanceDir,
         };

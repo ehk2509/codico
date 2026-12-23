@@ -379,6 +379,16 @@
           "default": true,
           "description": "Automatically include the active file path and selection as context in each message"
         },
+        "codico.agentEngine": {
+          "type": "string",
+          "enum": ["classic", "lean"],
+          "enumDescriptions": [
+            "The extension's own agent loop: acceptance criteria, a request check and an independent review before the reply ends.",
+            "The CLI's agent loop with its review of each change: on Codico's coding eval it solved as many tasks with about two thirds of the tokens and time. Plan, Ask, edit-proposal and team modes keep the classic loop."
+          ],
+          "default": "classic",
+          "description": "Which agent loop runs a request in the chat panel."
+        },
         "codico.maxIterations": {
           "type": "number",
           "default": 0,

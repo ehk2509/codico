@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { LeanEngine, runLeanTurn } from './leanEngine';
+import { interruptedTaskSummary, isSessionInterrupted } from './sessionResume';
 import * as path from 'path';
 import * as nodeCrypto from 'crypto';
 import { ChatMessage, MessageContentPart } from './openRouterClient';
@@ -168,6 +170,8 @@ export class AgentProvider implements vscode.WebviewViewProvider {
     /** Pending inline terminal-permission requests: permId → resolve fn */
     /** Questions the agent waits on: file changes, commands, the token budget. */
     private readonly _approvals = new Approvals(message => this._post(message));
+    /** The lean engine's agents, one per thread, and its last request's conversation, tool calls included (null after the classic loop). */
+    private readonly _lean = new LeanEngine(); private _leanHistory: ChatMessage[] | null = null;
     /** What the panel's own commands (context, review, tests, commit) need from this conversation. */
     private readonly _panel: PanelHost = {
         post: message => this._post(message), send: text => this._handleUserMessage(text), sendShown: text => this.sendMessage(text),
@@ -351,8 +355,8 @@ export class AgentProvider implements vscode.WebviewViewProvider {
                 this._post({ type: 'threadLoaded', id: this._activeThreadId, name: active?.name ?? '', displayMessages: this._displayMessages });
             }
             // Offer to resume an interrupted agentic session from the previous run
-            if (this._isSessionInterrupted()) {
-                const summary = this._getInterruptedTaskSummary();
+            if (isSessionInterrupted(this._history)) {
+                const summary = interruptedTaskSummary(this._history);
                 this._post({ type: 'resumeOffer', summary });
             }
             // Sync initial selection state so the badge is correct on first load
@@ -779,7 +783,7 @@ export class AgentProvider implements vscode.WebviewViewProvider {
     }
 
     /** Automated tests only: the change report of the last turn. */
-    public evaluationPassport(): PatchPassport | undefined { return this._evaluationMode ? this._passport.build() : undefined; } public evaluationHistory(): ChatMessage[] { return this._evaluationMode ? this._history : []; }
+    public evaluationPassport(): PatchPassport | undefined { return this._evaluationMode ? this._passport.build() : undefined; } public evaluationHistory(): ChatMessage[] { return this._evaluationMode ? this._leanHistory ?? this._history : []; }
 
     public lastReplyUsage(): DisplayMessage['usage'] { return this._displayMessages.filter(m => m.role === 'assistant').at(-1)?.usage; }
     /** The text of the agent's last reply in full, without its tool calls: what a team's worker reports. */
@@ -841,34 +845,9 @@ export class AgentProvider implements vscode.WebviewViewProvider {
 
     // ── Session resume detection ──────────────────────────────────────────────
 
-    private _isSessionInterrupted(): boolean {
-        if (this._history.length < 2) { return false; }
-        const last = this._history[this._history.length - 1];
-        if (last.role !== 'user') { return false; }
-        // Extract text whether content is a plain string or a MessageContentPart array,
-        // so a tool-result message stored as parts is not silently missed.
-        const content = typeof last.content === 'string'
-            ? last.content
-            : (last.content as MessageContentPart[])
-                .filter(p => p.type === 'text')
-                .map(p => (p as { type: 'text'; text: string }).text)
-                .join('');
-        return content.startsWith('[Tool Results]');
-    }
-
-    private _getInterruptedTaskSummary(): string {
-        // The interrupted task is the latest request the user wrote (its own words, without [Context])
-        for (let i = this._history.length - 1; i >= 0; i--) {
-            if (isUserRequest(this._history[i])) {
-                return userRequestText(this._history[i], 400).replace(/\s+/g, ' ').trim().slice(0, 80) || 'previous task';
-            }
-        }
-        return 'previous task';
-    }
-
     private async _resumeInterruptedSession(): Promise<void> {
-        if (this._busy || !this._view || !this._isSessionInterrupted()) { return; }
-        await this._handleUserMessage(this._getInterruptedTaskSummary(), undefined, false, true);
+        if (this._busy || !this._view || !isSessionInterrupted(this._history)) { return; }
+        await this._handleUserMessage(interruptedTaskSummary(this._history), undefined, false, true);
     }
 
     /** @param shownAs what the panel shows for this message when it is not rawText (an approved plan) */
@@ -1048,13 +1027,19 @@ export class AgentProvider implements vscode.WebviewViewProvider {
         this._followUpAbortController = null;
 
         // The agent loop: requests, tools, recovery and stop rules, until the reply is complete
-        await new AgentTurn(AgentProvider._turnHost(this)).run({ accoOptimizer, apiKey, config, directApiKey, directParsed, displayRollbackLen, effectivePrefix, historyRollbackLen, isCli, isDirect, isOllama, maxIterations, model, msgId, mutationGraceIterations, nativeToolCalling, ollamaBaseUrl, ollamaModel, rawText, taskUsage, verificationGraceIterations, signal });
+        // codico.agentEngine 'lean': an ordinary agent request runs on the CLI's agent loop with its review (leanEngine.ts)
+        const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath; const lean = !!cwd && config.get<string>('agentEngine', 'classic') === 'lean' && !this._readOnly && !this._teamMode && !this._editsMode && !agent && !userAgent;
+        this._leanHistory = !lean ? null : await runLeanTurn(this._lean, AgentProvider._turnHost(this), { cwd: cwd!, thread: this._activeThreadId, userContent, contentParts, turnId, msgId, model, apiKey, directApiKey, ollamaBaseUrl, customPrefix, taskUsage, passport: this._passport, fileWritten: () => { this._filesWrittenThisTurn++; }, commandTimeoutSeconds: config.get<number>('terminalTimeoutSeconds', 300), signal });
+        if (!lean) {
+            await new AgentTurn(AgentProvider._turnHost(this)).run({ accoOptimizer, apiKey, config, directApiKey, directParsed, displayRollbackLen, effectivePrefix, historyRollbackLen, isCli, isDirect, isOllama, maxIterations, model, msgId, mutationGraceIterations, nativeToolCalling, ollamaBaseUrl, ollamaModel, rawText, taskUsage, verificationGraceIterations, signal });
+        }
 
         // The change report: what this turn changed, what was checked afterwards, and whether the request is met
-        await this._verify.endTurn(this._subagentHost, config.get<boolean>('acceptanceReview', true), signal);
+        // The lean engine reviewed the change itself (its autoReview); the acceptance review is the extension's own loop's
+        if (!lean) { await this._verify.endTurn(this._subagentHost, config.get<boolean>('acceptanceReview', true), signal); }
         const passport = config.get<boolean>('changeReport', true) ? this._passport.build() : undefined;
         if (passport) { const markdown = passportMarkdown(passport); this._post({ type: 'patchPassport', id: msgId, passport, markdown }); this._verify.finish(markdown); }
-        const note = verdictNote(passport?.acceptance, this._verify.changedCode() && vscode.workspace.getConfiguration('codico').get<boolean>('acceptanceChecks', true)); const reply = [...this._history].reverse().find(m => m.role === 'assistant'); if (note) { this._post({ type: 'appendContent', id: msgId, text: note }); if (reply && typeof reply.content === 'string') { reply.content += note; } }
+        const note = verdictNote(passport?.acceptance, !lean && this._verify.changedCode() && vscode.workspace.getConfiguration('codico').get<boolean>('acceptanceChecks', true)); const reply = [...this._history].reverse().find(m => m.role === 'assistant'); if (note) { this._post({ type: 'appendContent', id: msgId, text: note }); if (reply && typeof reply.content === 'string') { reply.content += note; } }
         if (this._teamSteer && this._steer) { this._pendingUserMessages.push({ text: this._steer }); }
         this._steer = ''; this._teamSteer = false;
         this._post({ type: 'endMessage', id: msgId });
