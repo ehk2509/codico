@@ -129,11 +129,11 @@ function vitest(external, args) {
 
 /**
  * Another project's tests in the task workspace, as vitest reports them (JSON): each test, named by its file and
- * the blocks it is in, and whether it passed. Skipped tests are left out.
+ * the blocks it is in, and whether it passed. Skipped tests are left out. `files`: only those test files.
  */
-function externalTests(workspace, external) {
+function externalTests(workspace, external, files = []) {
   const out = path.join(os.tmpdir(), `codico-eval-vitest-${process.pid}-${Date.now()}.json`);
-  const [command, args] = vitest(external, ['--reporter=json', `--outputFile=${out}`]);
+  const [command, args] = vitest(external, ['--reporter=json', `--outputFile=${out}`, ...files]);
   run(command, args, { cwd: workspace, timeout: 20 * 60_000 });
   try { return vitestTests(JSON.parse(fs.readFileSync(out, 'utf8')), workspace); }
   catch { return new Map(); } // no report: the suite did not run, which the comparison reads as a broken build
@@ -307,7 +307,7 @@ async function main() {
         record.referenceFiles = fixCommit ? referenceFiles(repoRoot, task.baseCommit, fixCommit) : null;
         record.expectedTestChanges = fixCommit ? expectedTestChanges(repoRoot, task.baseCommit, fixCommit, rewrittenTests) : [];
         // The project's own tests before the agent: what it must not break
-        const projectTestsIn = dir => external ? externalTests(dir, external) : projectTests(dir);
+        const projectTestsIn = (dir, files) => external ? externalTests(dir, external, files) : projectTests(dir);
         const testsBefore = regressionCheck ? projectTestsIn(workspace) : null;
         let finalReply = '';
         let passport = null;
@@ -426,7 +426,9 @@ async function main() {
         if (testsAfter && testsBefore) {
           const suspects = [...testsBefore.entries()].filter(([name, ok]) => ok && testsAfter.get(name) === false).map(([name]) => name);
           if (suspects.length) {
-            const again = projectTestsIn(workspace);
+            // Another project's test files run in parallel (vitest), and some of them share fixed ports: a suspect's
+            // file runs again on its own, so a test that only fails beside another one counts as flaky
+            const again = projectTestsIn(workspace, external ? [...new Set(suspects.map(name => name.split(' › ')[0]))] : undefined);
             record.flakyTests = suspects.filter(name => again.get(name) === true);
             testsAfter = new Map([...testsAfter].map(([name, ok]) => [name, ok || again.get(name) === true]));
           }
