@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const cp = require('node:child_process');
 const http = require('node:http');
 const { tempDir } = require('./helpers/terminalSession.js');
-const { LeanEngine, leanKeys, unsavedText } = require('../out/leanEngine.js');
+const { LeanEngine, cliCommandResult, hostedTools, leanKeys, unsavedText } = require('../out/leanEngine.js');
 const { Approvals } = require('../out/approvals.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 const { TaskUsage } = require('../out/taskUsage.js');
@@ -111,38 +111,70 @@ test('the lean engine gives the agent the keys of the extension: OpenRouter, and
   assert.deepEqual(leanKeys({ model: 'ollama/qwen3:14b', apiKey: '', directApiKey: '' }), {});
 });
 
-test("the lean engine's file changes go through the extension's own file tools: their card, undo and report; one that did not happen is a failure", async t => {
+test("the lean engine's file changes and commands go through the extension's own tools: their cards, undo, terminal and report; a change that did not happen is a failure", async t => {
   process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
   const { url } = await fakeModel(t, ({ said, steps }) => {
     if (said.startsWith("[The user's request]")) { return { text: 'VERDICT: ok' }; }
     return [
       { tool: ['write_file', { filepath: 'notes.md', content: 'hello\n' }] },
       { tool: ['edit_file', { filepath: 'notes.md', old_str: 'missing', new_str: 'x' }] },
+      { tool: ['update_todo', { items: [{ status: 'done', text: 'Write notes.md' }, { status: 'active', text: 'Test it' }] }] },
+      { tool: ['run_terminal', { command: 'node --test' }] },
     ][steps] ?? { text: 'Done.' };
   });
   const cwd = tempDir(t, 'codico-lean-files-');
   const posted = [];
   const post = message => posted.push(message);
   const passport = new PassportRecorder();
-  // The extension's tools: they write, and report in words of their own; this edit finds nothing to change
+  // The extension's tools: they write, and report in words of their own; this edit finds nothing to change; the terminal says Exit
   const hosted = [];
-  const fileTool = async tool => {
+  const run = async tool => {
     hosted.push(tool.type);
     if (tool.type === 'write_file') { require('node:fs').writeFileSync(require('node:path').join(cwd, tool.filepath), tool.content); return `[write_file: ${tool.filepath}] Written`; }
+    if (tool.type === 'run_terminal') { return `[run_terminal: ${tool.command}]\nExit: 0\nok 1 - notes\n`; }
     return `[edit_file: ${tool.filepath}] old_str not found`;
   };
   const engine = new LeanEngine();
-  const result = await engine.run({ post, approvals: new Approvals(post), passport: () => passport, usage: new TaskUsage(0), fileTool }, {
+  const tools = { names: hostedTools({ webSearch: false, mcp: false }), run };
+  const result = await engine.run({ post, approvals: new Approvals(post), passport: () => passport, usage: new TaskUsage(0), tools }, {
     conversation: 't', earlier: [], text: 'Write notes.md.', cwd, model: 'ollama/test-model', ollamaUrl: url, effort: 'medium', msgId: 'm',
     signal: new AbortController().signal, canAsk: false, commandTimeoutSeconds: 300 });
   assert.equal(result.answer, 'Done.');
-  assert.deepEqual(hosted, ['write_file', 'edit_file']);
-  // Their own card, tool cards and change report: none from the engine for these
-  assert.deepEqual(posted.filter(m => ['writePermissionRequest', 'toolStart', 'toolResult'].includes(m.type)), []);
+  assert.deepEqual(hosted, ['write_file', 'edit_file', 'run_terminal']);
+  // Their own cards and change report: none from the engine for these; the task list is the panel's
+  assert.deepEqual(posted.filter(m => ['writePermissionRequest', 'terminalPermissionRequest', 'toolStart', 'toolResult'].includes(m.type)), []);
+  assert.deepEqual(posted.filter(m => m.type === 'todoUpdate').map(m => m.items), [[{ status: 'done', text: 'Write notes.md' }, { status: 'active', text: 'Test it' }]]);
   assert.equal(passport.build(), undefined);
-  // The edit changed nothing: the agent was told it failed, with the tool's own words
+  // The edit changed nothing: the agent was told it failed, with the tool's own words; the command reads as the agent's own
   const told = JSON.stringify(result.history);
   assert.match(told, /Tool error: the file was not changed\. \[edit_file: notes\.md\] old_str not found/);
+  assert.match(told, /Exit code: 0\\nok 1 - notes/);
+});
+
+test("the extension's command results read as the CLI agent's own: the exit code first, or why the command did not run or finish", () => {
+  const command = 'npm test -- --grep "a b"';
+  const head = `[run_terminal: ${command}]`;
+  // The wording of workspaceTools.ts runTerminal
+  assert.equal(cliCommandResult(command, `${head}\nExit: 0\n1 passing\n(background processes started by this command are still running)`), 'Exit code: 0\n1 passing\n(background processes started by this command are still running)');
+  assert.equal(cliCommandResult(command, `${head}\nExit: 2\n`), 'Exit code: 2\n');
+  assert.equal(cliCommandResult(command, `${head}\nExit: null`), 'Exit code: null\n');
+  assert.equal(cliCommandResult(command, `${head}\n(timed out after 300s — the command and its child processes were killed.)\npartial`), 'Exit code: null (timed out)\n(timed out after 300s — the command and its child processes were killed.)\npartial');
+  assert.equal(cliCommandResult(command, `${head} Stopped by user.\npartial`), 'Exit code: null (stopped)\npartial');
+  assert.equal(cliCommandResult(command, `${head} ERROR: spawn ENOENT`), 'Tool error: spawn ENOENT');
+  assert.equal(cliCommandResult(command, `[run_terminal] Denied by user:\n${command}`), 'Denied: user did not approve command');
+  assert.equal(cliCommandResult(command, `${head} The command sandbox is required, and none is available here.`), 'Denied: The command sandbox is required, and none is available here.');
+  // A command of several lines; a project hook's refusal, worded alike in both
+  assert.equal(cliCommandResult('npm ci\nnpm test', '[run_terminal: npm ci\nnpm test]\nExit: 1\nfailed'), 'Exit code: 1\nfailed');
+  assert.equal(cliCommandResult(command, "[run_terminal] Refused by the project's hook: no tests on Fridays"), "[run_terminal] Refused by the project's hook: no tests on Fridays");
+});
+
+test('the extension runs the tools it has and the agent lacks, web search and MCP when there are any', () => {
+  const tools = hostedTools({ webSearch: false, mcp: false });
+  for (const name of ['write_file', 'edit_file', 'run_terminal', 'remember', 'fetch_url', 'app', 'browser_navigate', 'browser_expect', 'debug']) { assert.ok(tools.includes(name), name); }
+  // The agent's own: what its loop was measured with
+  for (const name of ['read_file', 'search_files', 'search_code', 'update_todo', 'delegate', 'web_search', 'mcp_call']) { assert.ok(!tools.includes(name), name); }
+  assert.ok(hostedTools({ webSearch: true, mcp: true }).includes('web_search'));
+  assert.ok(hostedTools({ webSearch: true, mcp: true }).includes('mcp_call'));
 });
 
 test('an unsaved editor document is found by its real path, a folder reached through a link included', t => {

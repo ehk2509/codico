@@ -28,18 +28,19 @@ const check = command => call('run_terminal', { command });
 const say = text => ({ type: 'content', text });
 
 function scripted(cwd, steps, config = {}) {
-  const events = [], seen = [];
+  const events = [], seen = [], offered = [];
   const agent = new StandaloneAgent({
     cwd, model: 'offline', permissions: 'all', approve: async () => true,
     onEvent: e => events.push(e),
-    stream: async function* (history) {
+    stream: async function* (history, definitions) {
       const row = steps[seen.length];
       seen.push([...history]);
+      offered.push((definitions || []).map(definition => definition.name));
       assert.ok(row, 'unexpected extra model request');
       yield* row;
     }, ...config,
   });
-  return { agent, events, seen };
+  return { agent, events, seen, offered };
 }
 
 test('ranked CLI search uses all terms, follows imports, respects scope, and observes same-size edits and removals', async t => {
@@ -450,15 +451,15 @@ test('file changes can be made by the host (an editor with its own undo): the ag
   const cwd = fixture(t);
   const hosted = [];
   // The host writes the file its own way (here in capitals, to tell it from the workspace's write)
-  const fileTools = async tool => {
+  const hostTools = { names: ['write_file', 'edit_file'], run: async tool => {
     hosted.push(tool.type);
     fs.writeFileSync(path.join(cwd, tool.filepath), tool.content.toUpperCase());
     return `[write_file: ${tool.filepath}] Written by the editor`;
-  };
+  } };
   const { agent, events } = scripted(cwd, [
     [call('write_file', { filepath: 'notes.md', content: 'hello\n' }, 'w1')],
     [say('Written.')],
-  ], { fileTools });
+  ], { hostTools });
   assert.equal(await agent.run('Write notes.md.'), 'Written.');
   assert.deepEqual(hosted, ['write_file']);
   assert.equal(fs.readFileSync(path.join(cwd, 'notes.md'), 'utf8'), 'HELLO\n');
@@ -468,10 +469,35 @@ test('file changes can be made by the host (an editor with its own undo): the ag
   assert.equal(result.diff.added, 1, 'the agent sees the change the host made (so its review of the change runs)');
 
   // A read-only agent: its workspace refuses, the host is not asked
-  const reader = scripted(cwd, [[call('write_file', { filepath: 'other.md', content: 'x\n' }, 'w2')], [say('Refused.')]], { fileTools, permissions: 'read' });
+  const reader = scripted(cwd, [[call('write_file', { filepath: 'other.md', content: 'x\n' }, 'w2')], [say('Refused.')]], { hostTools, permissions: 'read' });
   await reader.agent.run('Write other.md.');
   assert.deepEqual(hosted, ['write_file']);
   assert.equal(fs.existsSync(path.join(cwd, 'other.md')), false);
+});
+
+test("tools only the host has (its browser, debugger, web search) are offered and run by it, as the agent's tier allows; its commands are the agent's checks", async t => {
+  const cwd = fixture(t);
+  const hosted = [];
+  const names = ['run_terminal', 'web_search', 'browser_navigate', 'debug'];
+  const run = async tool => { hosted.push(tool.type); return tool.type === 'run_terminal' ? (tool.command === 'npm test' ? 'Exit code: 0\n1 passing' : 'Exit code: 1\n1 failing') : `[${tool.type}] from the editor`; };
+  const { agent, events, offered } = scripted(cwd, [
+    [call('web_search', { query: 'node test runner' }, 's1'), call('browser_navigate', { url: 'http://localhost:3000' }, 'b1')],
+    [check('npm test'), check('npm run lint')],
+    [say('Looked.')],
+  ], { hostTools: { names, run } });
+  assert.equal(await agent.run('Look it up.'), 'Looked.');
+  for (const name of names) { assert.ok(offered[0].includes(name), `${name} is offered`); }
+  assert.deepEqual(hosted, ['web_search', 'browser_navigate', 'run_terminal', 'run_terminal']);
+  assert.match(events.find(e => e.type === 'toolResult' && e.tool === 'web_search').text, /from the editor/);
+  // A command the host ran passes or fails by the exit code it reports, as the agent's own would
+  assert.deepEqual(events.filter(e => e.type === 'toolResult' && e.tool === 'run_terminal').map(e => e.ok), [true, false]);
+
+  // A read-only agent: the host's tools that only look, not its commands, its browser's clicks or its debugger
+  const reader = scripted(cwd, [[call('debug', { action: 'start' }, 'd1')], [say('Ok.')]], { hostTools: { names, run }, permissions: 'read' });
+  await reader.agent.run('Debug it.');
+  assert.ok(reader.offered[0].includes('web_search'));
+  assert.deepEqual(names.filter(name => reader.offered[0].includes(name)), ['web_search']);
+  assert.equal(hosted.length, 4, 'a tool the tier does not allow is not run');
 });
 
 test('a file left unsaved in an editor is read as the editor has it, not the stale disk copy', async t => {

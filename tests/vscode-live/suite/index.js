@@ -15,7 +15,7 @@ async function run() {
   await vscode.commands.executeCommand('codico.openChat');
   await new Promise(r => setTimeout(r, 1500));
   const all = (reqs) => reqs.map(r => r.lastUser).join('\n=====\n');
-  const scenario = async (name, check, limitMs = 60000, command = 'codico.__evalRunTask') => {
+  const scenario = async (name, check, limitMs = 60000, command = 'codico.__evalRunTask', label = name) => {
     const before = (await getLog()).length; const t0 = Date.now(); let error = null;
     try {
       await Promise.race([
@@ -28,7 +28,7 @@ async function run() {
     let verdict;
     try { verdict = check({ ms, reqs, read, text: all(reqs), error }); } catch (e) { verdict = { ok: false, why: 'check threw: ' + e.message }; }
     if (error && verdict.ok && !verdict.allowError) { verdict = { ok: false, why: 'task error: ' + error + ' | ' + verdict.why }; }
-    results.push({ name, ms, requests: reqs.length, ok: verdict.ok, why: verdict.why });
+    results.push({ name: label, ms, requests: reqs.length, ok: verdict.ok, why: verdict.why });
     fs.writeFileSync(OUT, JSON.stringify(results, null, 2));
   };
   const has = (t, re) => re.test(t);
@@ -51,10 +51,11 @@ async function run() {
   // A one-step budget, spent on running the tests: the step after it runs anyway, so their result is read
   fs.writeFileSync(path.join(ws, 'live/check-read.test.js'), "require('node:test')('reads', () => {});\n");
   await set('maxIterations', 1);
-  await scenario('check_read', ({ reqs }) => {
+  const checkRead = ({ reqs }) => {
     const read = reqs.length === 2 && /# pass 1/.test(reqs[1].lastUser + (reqs[1].toolResults || []).join('\n'));
     return { ok: read, why: `${reqs.length} requests (1 = stopped before the result was read); the test result reached the model: ${read}` };
-  });
+  };
+  await scenario('check_read', checkRead);
   await set('maxIterations', 12);
   await scenario('review_dispute', ({ reqs, error }) => {
     const told = reqs.filter(r => /\[System Acceptance\] An independent reviewer, who saw only the user's request, the evidence and your tests, does not agree that these are shown/.test(r.lastUser)).length;
@@ -784,22 +785,32 @@ async function run() {
   }
 
   // ── Project hooks from .codico/hooks.json ──
-  await scenario('hook_refuse', ({ read, reqs, text }) => {
-    const told = /\[edit_file\] Refused by the project's beforeEdit hook "locked files": it exited with code 1, so hooked\/locked\.txt was not changed\.\nThe hook said:\nHOOK-SAYS this file is locked/.test(text);
-    const unchanged = read('hooked/locked.txt') === 'locked=1\n';
-    return { ok: told && unchanged && reqs.length === 2, why: `${reqs.length} requests; the model was told why: ${told}; the file is unchanged: ${unchanged}` };
-  });
-  await scenario('hook_after', ({ read, text }) => {
-    // The hook ran after the edit was on disk, with the file name and the call as its input
-    const reported = /Edit applied successfully[\s\S]*\[Project afterEdit hook "config check" failed \(exit 1\)\]\nHOOK-AFTER hooked\/app\.cfg now mode=b via edit_file/.test(text);
-    const applied = read('hooked/app.cfg') === 'mode=b\n';
-    return { ok: reported && applied, why: `the edit was applied: ${applied}; the hook's output follows the edit result: ${reported}` };
-  });
-  await scenario('hook_command', ({ read, text }) => {
-    const told = /\[run_terminal\] Refused by the project's beforeCommand hook "node -e [^\n]*": it exited with code 2, so the command was not run\./.test(text);
-    const notRun = read('live/hook-ran.txt') === null;
-    return { ok: told && notRun, why: `the model was told: ${told}; the command did not run: ${notRun}` };
-  });
+  const hookChecks = {
+    hook_refuse: ({ read, reqs, text }) => {
+      const told = /\[edit_file\] Refused by the project's beforeEdit hook "locked files": it exited with code 1, so hooked\/locked\.txt was not changed\.\nThe hook said:\nHOOK-SAYS this file is locked/.test(text);
+      const unchanged = read('hooked/locked.txt') === 'locked=1\n';
+      return { ok: told && unchanged && reqs.length === 2, why: `${reqs.length} requests; the model was told why: ${told}; the file is unchanged: ${unchanged}` };
+    },
+    hook_after: ({ read, text }) => {
+      // The hook ran after the edit was on disk, with the file name and the call as its input
+      const reported = /Edit applied successfully[\s\S]*\[Project afterEdit hook "config check" failed \(exit 1\)\]\nHOOK-AFTER hooked\/app\.cfg now mode=b via edit_file/.test(text);
+      const applied = read('hooked/app.cfg') === 'mode=b\n';
+      return { ok: reported && applied, why: `the edit was applied: ${applied}; the hook's output follows the edit result: ${reported}` };
+    },
+    hook_command: ({ read, text }) => {
+      const told = /\[run_terminal\] Refused by the project's beforeCommand hook "node -e [^\n]*": it exited with code 2, so the command was not run\./.test(text);
+      const notRun = read('live/hook-ran.txt') === null;
+      return { ok: told && notRun, why: `the model was told: ${told}; the command did not run: ${notRun}` };
+    },
+  };
+  for (const [name, check] of Object.entries(hookChecks)) { await scenario(name, check); }
+  // On the lean engine, file changes and commands go through the extension's own tools: its project hooks refuse
+  // them alike, and a command's output reaches the model (in the agent's own wording)
+  fs.writeFileSync(path.join(ws, 'hooked/app.cfg'), 'mode=a\n');
+  await set('agentEngine', 'lean');
+  try {
+    for (const [name, check] of Object.entries({ ...hookChecks, check_read: checkRead })) { await scenario(name, check, 60000, undefined, `${name} (lean)`); }
+  } finally { await set('agentEngine', 'classic'); }
 
   // ── Subagents: the delegate tool runs a second agent with its own conversation ──
   for (const [main, child, model, marker, sawFile] of [['sub_main', 'sub_child', 'deepseek/deepseek-v4-flash', 'SUBAGENT-FOUND', 'sawNotesFile'], ['subf_main', 'subf_child', 'ollama/fake-model', 'FENCED-SUB', 'sawConfigFile']]) {

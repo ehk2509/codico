@@ -30,7 +30,7 @@ import { SandboxChoice, commandBox } from './sandbox';
 import { LanguageServer, LanguageServers } from './lsp';
 import { AppRunner } from '../appRunner';
 import type { DesktopTool, LspTool } from '../toolParser';
-import { nativeClarifyBlock } from '../nativeTools';
+import { isReadOnlyTool, nativeClarifyBlock } from '../nativeTools';
 import { isDocumentationFile } from '../agentEfficiency';
 import { teamLabel, type TeamTool } from '../teamTools';
 
@@ -141,6 +141,8 @@ const lspDefinition = (languages: string[]): NativeToolDefinition => ({
 const CORE_TOOLS = ['read_file', 'list_directory', 'find_files', 'search_files', 'write_file', 'edit_file',
     'run_terminal', 'search_code', 'get_diagnostics', 'lsp_symbol', 'remember', 'delegate', 'update_todo'];
 const BROWSER_TOOLS = ['browser_navigate','browser_click','browser_type','browser_get_text','browser_screenshot','browser_close','browser_expect'];
+/** A host's tools that change files only: allowed with edits, without commands. */
+const HOST_EDIT_TOOLS = new Set(['write_file', 'edit_file', 'remember']);
 export const KEY_FOR_PROVIDER: Record<string, string> = {
     anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', google: 'GOOGLE_API_KEY',
     groq: 'GROQ_API_KEY', deepseek: 'DEEPSEEK_API_KEY', mistral: 'MISTRAL_API_KEY',
@@ -358,11 +360,13 @@ export interface StandaloneConfig {
      */
     keys?: Record<string, string | undefined>;
     /**
-     * File changes (write_file, edit_file) made by the host instead of this agent's workspace: an editor with its own
-     * undo, open documents and approval cards (the VS Code extension). Gives the result as the model reads it; one
-     * that starts with "Tool error:" is a change that did not happen. Not used for a read-only agent or its helpers.
+     * Tools the host runs itself instead of this agent's workspace, by name: an editor with its own approval cards,
+     * undo, open documents, terminal, hooks and sandbox, and tools only it has (its browser, debugger, MCP servers,
+     * web search). They are offered as the permission tier allows, and the host asks about them on its own cards.
+     * `run` gives the result as the model reads it, in this agent's wording: a file change that did not happen starts
+     * with "Tool error:", a command's result with "Exit code: N", a refusal with "Denied:". Not used by its helpers.
      */
-    fileTools?: (tool: ToolCall, signal: AbortSignal) => Promise<string>;
+    hostTools?: { names: readonly string[]; run(tool: ToolCall, signal: AbortSignal): Promise<string> };
     /** The text of a file left unsaved in the host's editor (by its absolute path): what read_file shows of it. */
     unsaved?: (absolutePath: string) => string | undefined;
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
@@ -500,6 +504,10 @@ export class StandaloneAgent {
         if (this.config.mcp?.tools.length) { tools.add('mcp_call'); }
         if (this.config.browser) { for (const name of BROWSER_TOOLS) { tools.add(name); } }
         if (this.config.desktop) { tools.add('desktop'); }
+        // The host's own tools, those this tier may use: any that only looks, a file change once edits are allowed, the rest with commands
+        for (const name of this.config.hostTools?.names ?? []) {
+            if (permission === 'all' || isReadOnlyTool(name) || (permission === 'edits' && HOST_EDIT_TOOLS.has(name))) { tools.add(name); }
+        }
         return tools;
     }
 
@@ -1053,6 +1061,15 @@ export class StandaloneAgent {
         this.emit({ type: 'toolStart', callId, tool: tool.type, text: argument });
         let result: string;
         let before: { text: string; existed: boolean } | undefined;
+        // A tool the host runs itself (an editor's own: its cards, undo, terminal, browser), when this agent may use it
+        const hosted = this.config.hostTools?.names.includes(tool.type) && this.available().has(tool.type) ? this.config.hostTools : undefined;
+        // A project hook may refuse the edit or command before it runs, and report on it after.
+        const guarded = async (run: () => Promise<string>): Promise<string> => {
+            const refused = await this.config.hooks?.before(tool, signal);
+            if (refused) { before = undefined; return refused; }
+            const output = await run();
+            return output + (await this.config.hooks?.after(tool, output, signal) ?? '');
+        };
         try {
             if (tool.type === 'update_todo') {
                 const items = tool.items.slice(0, 20).map(item => ({ status: item.status, text: item.text.slice(0, 200) }));
@@ -1061,6 +1078,9 @@ export class StandaloneAgent {
                 this.activePlan = result;
                 this.emit({ type: 'toolResult', callId, argument, items, tool: tool.type, text: result, ok: true });
                 return result;
+            } else if (hosted) {
+                before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
+                result = await guarded(() => hosted.run(tool, signal));
             } else if (tool.type === 'mcp_call' && this.config.mcp) {
                 result = await this.config.mcp.call(tool.server, tool.tool, tool.args, signal);
             } else if (this.config.web && (tool.type === 'fetch_url' || tool.type === 'web_search')) {
@@ -1075,7 +1095,7 @@ export class StandaloneAgent {
                     : await rememberInWorkspace(this.workspace.cwd, tool, this.config.approve ?? (async () => false));
             } else if (tool.type === 'delegate' && this.config.allowDelegation !== false) {
                 const watch = this.config.onHelper?.(tool.task);
-                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, fileTools: undefined,
+                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, hostTools: undefined,
                     allowDelegation: false, team: undefined, onHelper: undefined, mcp: undefined, browser: undefined, web: undefined, onEvent: watch?.event, canAsk: false,
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
                 try {
@@ -1088,17 +1108,7 @@ export class StandaloneAgent {
                 result = await this.askServer(tool, signal);
             } else {
                 before = tool.type === 'write_file' || tool.type === 'edit_file' ? this.readForDiff(tool.filepath) : undefined;
-                // A project hook may refuse the edit or command before it runs, and report on it after.
-                const refused = await this.config.hooks?.before(tool, signal);
-                if (refused) {
-                    result = refused;
-                    before = undefined;
-                } else {
-                    // A file change the host makes itself (its undo, its open editors), unless this agent may only read
-                    const hosted = (tool.type === 'write_file' || tool.type === 'edit_file') && (this.config.permissions ?? 'read') !== 'read' ? this.config.fileTools : undefined;
-                    result = hosted ? await hosted(tool, signal) : await this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text }));
-                    result += await this.config.hooks?.after(tool, result, signal) ?? '';
-                }
+                result = await guarded(() => this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text })));
             }
         } catch (error) { result = `Tool error: ${error instanceof Error ? error.message : String(error)}`; }
         const failed = /^(?:Not a file|File too large|Binary file:|Denied:|Tool error:|Edit rejected:|Tool '|\[MCP tool error\]|Memory error:|\[team \w+\] ERROR|Stopped(?:$|\s)|\[\w+\] Refused by the project's)/.test(result);

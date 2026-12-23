@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { LeanEngine, runLeanTurn } from './leanEngine';
+import { LeanEngine, hostedTools, runLeanTurn } from './leanEngine';
 import { interruptedTaskSummary, isSessionInterrupted } from './sessionResume';
 import * as path from 'path';
 import * as nodeCrypto from 'crypto';
@@ -950,7 +950,8 @@ export class AgentProvider implements vscode.WebviewViewProvider {
         }
 
         // What goes before Codico's own system prompt. Project memory is read once per turn: a note saved during the task does not change the prompt under it
-        let effectivePrefix = systemPrefix({ repoInstructions: this._repoInstructions, customPrefix, mcpSection: this._mcp.buildSystemPromptSection(), skillsSection: skillsPromptSection(userExtensions.skills),
+        const mcpSection = this._mcp.buildSystemPromptSection(), skillsSection = skillsPromptSection(userExtensions.skills);
+        let effectivePrefix = systemPrefix({ repoInstructions: this._repoInstructions, customPrefix, mcpSection, skillsSection,
             memorySection: await projectMemorySection(), editsMode: this._editsMode, summary: config.get<boolean>('responseSummaryEnabled', true), acceptance: !this._readOnly && config.get<boolean>('acceptanceChecks', true) });
         if (this._teamMode) { effectivePrefix = [effectivePrefix, teamPromptSection(Math.max(1, Math.min(6, config.get<number>('teamMaxWorkers', 3)))), await this.team!.repositoriesSection()].filter(Boolean).join('\n\n'); }
 
@@ -1029,14 +1030,15 @@ export class AgentProvider implements vscode.WebviewViewProvider {
         // The agent loop: requests, tools, recovery and stop rules, until the reply is complete
         // codico.agentEngine 'lean': an ordinary agent request runs on the CLI's agent loop with its review (leanEngine.ts)
         const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath; const lean = !!cwd && config.get<string>('agentEngine', 'classic') === 'lean' && !this._readOnly && !this._teamMode && !this._editsMode && !agent && !userAgent;
-        this._leanHistory = !lean ? null : await runLeanTurn(this._lean, AgentProvider._turnHost(this), { cwd: cwd!, thread: this._activeThreadId, userContent, contentParts, turnId, msgId, model, apiKey, directApiKey, ollamaBaseUrl, customPrefix, taskUsage, passport: this._passport, fileWritten: () => { this._filesWrittenThisTurn++; }, unsavedDocuments: () => vscode.workspace.textDocuments.filter(d => d.isDirty && d.uri.scheme === 'file').map(d => ({ file: d.uri.fsPath, text: d.getText() })), commandTimeoutSeconds: config.get<number>('terminalTimeoutSeconds', 300), signal });
+        this._leanHistory = !lean ? null : await runLeanTurn(this._lean, AgentProvider._turnHost(this), { cwd: cwd!, thread: this._activeThreadId, userContent, contentParts, turnId, msgId, model, apiKey, directApiKey, ollamaBaseUrl, customPrefix, sections: [mcpSection, skillsSection], hostedTools: hostedTools({ webSearch: config.get<string>('webSearch', 'duckduckgo') !== 'off', mcp: !!mcpSection }), taskUsage, passport: this._passport, fileWritten: () => { this._filesWrittenThisTurn++; }, unsavedDocuments: () => vscode.workspace.textDocuments.filter(d => d.isDirty && d.uri.scheme === 'file').map(d => ({ file: d.uri.fsPath, text: d.getText() })), commandTimeoutSeconds: config.get<number>('terminalTimeoutSeconds', 300), maxSteps: config.get<number>('maxIterations', 0), signal });
         if (!lean) {
             await new AgentTurn(AgentProvider._turnHost(this)).run({ accoOptimizer, apiKey, config, directApiKey, directParsed, displayRollbackLen, effectivePrefix, historyRollbackLen, isCli, isDirect, isOllama, maxIterations, model, msgId, mutationGraceIterations, nativeToolCalling, ollamaBaseUrl, ollamaModel, rawText, taskUsage, verificationGraceIterations, signal });
         }
 
         // The change report: what this turn changed, what was checked afterwards, and whether the request is met
         // The lean engine reviewed the change itself (its autoReview); the acceptance review is the extension's own loop's
-        if (!lean) { await this._verify.endTurn(this._subagentHost, config.get<boolean>('acceptanceReview', true), signal); }
+        // The apps the turn started are stopped; the acceptance review is the classic loop's (lean has its own review)
+        await this._verify.endTurn(lean ? undefined : this._subagentHost, !lean && config.get<boolean>('acceptanceReview', true), signal);
         const passport = config.get<boolean>('changeReport', true) ? this._passport.build() : undefined;
         if (passport) { const markdown = passportMarkdown(passport); this._post({ type: 'patchPassport', id: msgId, passport, markdown }); this._verify.finish(markdown); }
         const note = verdictNote(passport?.acceptance, !lean && this._verify.changedCode() && vscode.workspace.getConfiguration('codico').get<boolean>('acceptanceChecks', true)); const reply = [...this._history].reverse().find(m => m.role === 'assistant'); if (note) { this._post({ type: 'appendContent', id: msgId, text: note }); if (reply && typeof reply.content === 'string') { reply.content += note; } }

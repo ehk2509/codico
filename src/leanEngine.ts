@@ -20,9 +20,45 @@ import { TaskUsage } from './taskUsage';
  * with its review solved as many tasks as the extension with about two thirds of its tokens and time.
  *
  * The extension keeps what is its own: the model and its keys, the approval cards, the chat panel, the
- * change report and the evaluation counters. The agent keeps its conversation for the chat thread, so a
- * follow-up goes on from where it ended.
+ * change report and the evaluation counters, and the tools it runs itself (hostedTools). The agent keeps its
+ * conversation for the chat thread, so a follow-up goes on from where it ended.
  */
+
+/**
+ * The tools a request on the lean engine runs through the extension's own (its dispatcher), not the agent's
+ * workspace: file changes (their approval card, undo, open editors, hooks), commands (the terminal's live output,
+ * remembered approvals, the command sandbox, project hooks, and asking again after web or MCP content), memory notes,
+ * the app and the browser that checks it, the debugger, and web search and MCP servers when there are any. The
+ * agent's own tools keep what its loop was measured with: reading, searching, its task list and its helpers.
+ */
+export function hostedTools(options: { webSearch: boolean; mcp: boolean }): string[] {
+    return ['write_file', 'edit_file', 'run_terminal', 'remember', 'fetch_url', 'app',
+        'browser_navigate', 'browser_click', 'browser_type', 'browser_get_text', 'browser_screenshot', 'browser_expect', 'browser_close',
+        'debug', 'debug_get_variables', 'debug_get_callstack', 'debug_list_breakpoints',
+        ...(options.webSearch ? ['web_search'] : []), ...(options.mcp ? ['mcp_call'] : [])];
+}
+
+/**
+ * A command's result from the extension's terminal tool (workspaceTools.ts) in the agent's own wording: its first
+ * line is the exit code, or says the command timed out or was stopped, which is how the agent's checks tell a test
+ * that passed; a refusal starts with "Denied:". A project hook's refusal is the same in both.
+ */
+export function cliCommandResult(command: string, result: string): string {
+    const head = `[run_terminal: ${command}]`;
+    const after = (prefix: string) => result.slice(prefix.length);
+    if (result.startsWith(`${head}\nExit: `)) {
+        const rest = after(`${head}\nExit: `);
+        const end = rest.indexOf('\n');
+        return end === -1 ? `Exit code: ${rest}\n` : `Exit code: ${rest.slice(0, end)}\n${rest.slice(end + 1)}`;
+    }
+    if (result.startsWith(`${head}\n(timed out`)) { return `Exit code: null (timed out)\n${after(`${head}\n`)}`; }
+    if (result.startsWith(`${head} Stopped by user.`)) { return `Exit code: null (stopped)\n${after(`${head} Stopped by user.`).replace(/^\n/, '')}`; }
+    if (result.startsWith(`${head} ERROR: `)) { return `Tool error: ${after(`${head} ERROR: `)}`; }
+    if (result.startsWith('[run_terminal] Denied by user:')) { return 'Denied: user did not approve command'; }
+    // Not run: the sandbox the user requires is not available here
+    if (result.startsWith(`${head} `)) { return `Denied: ${after(`${head} `)}`; }
+    return result;
+}
 
 /** Words the agent shows while it works between replies; any other `thinking` event is the model's reasoning. */
 const STATUS_WORDS = new Set(['Thinking', 'Continuing', 'Verifying', 'Reviewing', 'Compacting']);
@@ -34,10 +70,10 @@ export interface LeanHost {
     passport(): PassportRecorder;
     usage: TaskUsage;
     /**
-     * File changes made by the extension's own file tools (their approval card, undo, open editors and change report):
-     * gives the result text. Not given: the agent writes the files itself, and this engine asks and reports for it.
+     * The tools the extension runs itself (hostedTools), and how: their approval cards, panel cards and change report
+     * are its own; `run` gives the result text. The others run in the agent's workspace, and this engine asks and reports for them.
      */
-    fileTool?(tool: ToolCall, signal: AbortSignal): Promise<string>;
+    tools?: { names: readonly string[]; run(tool: ToolCall, signal: AbortSignal): Promise<string> };
     /** The editor's documents with unsaved changes: the agent reads them as the editor has them. */
     unsavedDocuments?(): Array<{ file: string; text: string }>;
     /** The evaluation counters: a tool call (by its step), a request's tokens, a file written. */
@@ -69,6 +105,8 @@ export interface LeanRequest {
     reviewerModel?: string;
     /** Seconds a command may run (the extension's terminal timeout). */
     commandTimeoutSeconds: number;
+    /** The most model requests (codico.maxIterations); 0 or none: the CLI's own limit, 100. */
+    maxSteps?: number;
 }
 
 export interface LeanResult {
@@ -124,7 +162,8 @@ export class LeanEngine {
         // Each file's content when a change to it started, for the change report
         const before = new Map<string, string>();
         const started = new Map<string, StandaloneEvent>();
-        const hostedFile = (tool?: string): boolean => !!host.fileTool && (tool === 'write_file' || tool === 'edit_file');
+        // The extension's own tools show their cards and record their changes themselves
+        const hosted = (tool: string): boolean => !!host.tools?.names.includes(tool);
         const onEvent = (event: StandaloneEvent): void => {
             switch (event.type) {
                 case 'delta':
@@ -160,14 +199,16 @@ export class LeanEngine {
                     if (event.callId) { started.set(event.callId, event); }
                     host.counted?.tool({ step: Math.max(1, step), tool, target: (event.text ?? '').slice(0, 200) });
                     host.post({ type: 'activity', text: null });
-                    if (hostedFile(tool)) { return; }
+                    if (hosted(tool) || tool === 'update_todo') { return; }
                     if ((tool === 'write_file' || tool === 'edit_file') && event.text) { before.set(event.text, textOf(path.resolve(request.cwd, event.text))); }
                     host.post({ type: 'toolStart', id: msgId, tool, label: event.text || tool });
                     return;
                 }
                 case 'toolResult': {
                     const tool = event.tool ?? 'tool';
-                    if (hostedFile(tool)) { return; }
+                    if (hosted(tool)) { return; }
+                    // The agent's task list is the panel's
+                    if (tool === 'update_todo') { if (event.items) { host.post({ type: 'todoUpdate', id: msgId, items: event.items }); } return; }
                     const text = event.text ?? '';
                     const target = event.argument || (event.callId ? started.get(event.callId)?.text : '') || '';
                     if (tool === 'run_terminal') {
@@ -224,9 +265,9 @@ export class LeanEngine {
                 ? this.askCommand(host, request.msgId, description.replace(/^Run (?:command: )?/, ''))
                 : (await host.approvals.askWrite({ id: request.msgId, filepath: description.split('\n', 1)[0], diff: description, editableContent: '' })).granted,
             review: (kind, description, asked) => this.review(host, request, kind, description, asked),
-            fileTools: host.fileTool ? (tool, signal) => this.hostedFile(host, request, tool, signal) : undefined,
+            hostTools: host.tools ? { names: host.tools.names, run: (tool, signal) => this.hosted(host, request, tool, signal) } : undefined,
             unsaved: host.unsavedDocuments ? file => unsavedText(host.unsavedDocuments!(), file) : undefined,
-            maxSteps: 100,
+            maxSteps: request.maxSteps && request.maxSteps > 0 ? request.maxSteps : 100,
             commandTimeoutSeconds: request.commandTimeoutSeconds,
             project: new ProjectContext(request.cwd),
             canAsk: request.canAsk,
@@ -242,13 +283,15 @@ export class LeanEngine {
     }
 
     /**
-     * A file change made by the extension's own tools. They say whether it happened in words of their own (a refusal, a
-     * string not found…), so the file decides: one left as it was is a change that did not happen, for the agent.
+     * A tool the extension runs itself, its result as the agent reads its own. A file change is said in the tool's own
+     * words (a refusal, a string not found…), so the file decides: one left as it was is a change that did not happen.
      */
-    private async hostedFile(host: LeanHost, request: LeanRequest, tool: ToolCall, signal: AbortSignal): Promise<string> {
-        const file = path.resolve(request.cwd, (tool as { filepath: string }).filepath);
+    private async hosted(host: LeanHost, request: LeanRequest, tool: ToolCall, signal: AbortSignal): Promise<string> {
+        if (tool.type === 'run_terminal') { return cliCommandResult(tool.command, await host.tools!.run(tool, signal)); }
+        if (tool.type !== 'write_file' && tool.type !== 'edit_file') { return host.tools!.run(tool, signal); }
+        const file = path.resolve(request.cwd, tool.filepath);
         const before = textOf(file);
-        const result = await host.fileTool!(tool, signal);
+        const result = await host.tools!.run(tool, signal);
         const after = textOf(file);
         const unchangedOnPurpose = tool.type === 'write_file' && before === tool.content;
         return after === before && !unchangedOnPurpose ? `Tool error: the file was not changed. ${result}` : result;
@@ -293,6 +336,10 @@ export interface LeanTurnRun {
     directApiKey: string;
     ollamaBaseUrl: string;
     customPrefix?: string;
+    /** What the extension adds to the instructions: its MCP servers' tools, the project's skills. */
+    sections?: string[];
+    /** The tools the extension runs itself (hostedTools). */
+    hostedTools: readonly string[];
     taskUsage: TaskUsage;
     passport: PassportRecorder;
     fileWritten(): void;
@@ -300,6 +347,8 @@ export interface LeanTurnRun {
     unsavedDocuments?(): Array<{ file: string; text: string }>;
     /** Seconds a command may run (codico.terminalTimeoutSeconds). */
     commandTimeoutSeconds: number;
+    /** The most model requests (codico.maxIterations, 0 for no limit of its own). */
+    maxSteps: number;
     signal: AbortSignal;
 }
 
@@ -316,13 +365,13 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
     try {
         const result = await engine.run({
             post: message => turn.post(message), approvals: turn.approvals, passport: () => run.passport, usage: run.taskUsage, unsavedDocuments: run.unsavedDocuments,
-            // File changes through the extension's own tools: their card, undo, open editors, hooks and change report
-            fileTool: async (tool, signal) => {
+            // The extension's own tools: their cards, undo, open editors, terminal, hooks and change report
+            tools: { names: run.hostedTools, run: async (tool, signal) => {
                 await turn.dispatchTool(tool, run.msgId, signal);
                 const result = turn.lastInlineResult ?? '';
                 turn.lastInlineResult = undefined;
                 return result;
-            },
+            } },
             counted: {
                 tool: event => { turn.evalToolCalls++; turn.evalTrace.push(event); },
                 tokens: (prompt, completion) => { turn.evalPromptTokens += prompt; turn.evalCompletionTokens += completion; },
@@ -331,7 +380,7 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
         }, {
             conversation: run.thread, earlier, text, images, cwd: run.cwd, model: run.model, apiKey: run.apiKey, directApiKey: run.directApiKey,
             ollamaUrl: run.ollamaBaseUrl, effort: turn.thinkingEffort, msgId: run.msgId, signal: run.signal, canAsk: !turn.evaluationMode,
-            extraInstructions: run.customPrefix, commandTimeoutSeconds: run.commandTimeoutSeconds,
+            extraInstructions: [run.customPrefix, ...(run.sections ?? [])].filter(Boolean).join('\n\n') || undefined, commandTimeoutSeconds: run.commandTimeoutSeconds, maxSteps: run.maxSteps,
         });
         turn.evalSteps = result.steps;
         if (result.answer.trim()) { turn.history.push({ role: 'assistant', content: result.answer }); }
