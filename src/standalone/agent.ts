@@ -369,6 +369,11 @@ export interface StandaloneConfig {
     hostTools?: { names: readonly string[]; run(tool: ToolCall, signal: AbortSignal): Promise<string> };
     /** The text of a file left unsaved in the host's editor (by its absolute path): what read_file shows of it. */
     unsaved?: (absolutePath: string) => string | undefined;
+    /**
+     * Asked after each step's tool results, before the next model request: false ends the request there, with a note
+     * (an editor's token budget, as the user answers its card). Not used by helpers.
+     */
+    pause?: (signal: AbortSignal) => Promise<boolean>;
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
     stream?: (history: ChatMessage[], tools: NativeToolDefinition[], signal: AbortSignal) => AsyncIterable<StreamChunk>;
 }
@@ -879,6 +884,13 @@ export class StandaloneAgent {
                 requests.some(tool => typeof tool !== 'string' && ['remember', 'write_file', 'edit_file', 'mcp_call', 'run_terminal', 'team'].includes(tool.type))) {
                 system = this.systemPrompt();
             }
+            // The host may end the request here, before the next model request (its token budget, as the user answers)
+            if (this.config.pause && !await this.config.pause(signal)) {
+                const stopped = 'Stopped here, as you asked. The task may be incomplete.';
+                this.history.push({ role: 'assistant', content: stopped });
+                this.emit({ type: 'text', text: stopped });
+                return stopped;
+            }
         }
         const note = `Stopped after ${maxSteps} model requests. The task may be incomplete.`;
         this.emit({ type: 'text', text: note });
@@ -1095,7 +1107,7 @@ export class StandaloneAgent {
                     : await rememberInWorkspace(this.workspace.cwd, tool, this.config.approve ?? (async () => false));
             } else if (tool.type === 'delegate' && this.config.allowDelegation !== false) {
                 const watch = this.config.onHelper?.(tool.task);
-                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, hostTools: undefined,
+                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, hostTools: undefined, pause: undefined,
                     allowDelegation: false, team: undefined, onHelper: undefined, mcp: undefined, browser: undefined, web: undefined, onEvent: watch?.event, canAsk: false,
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
                 try {

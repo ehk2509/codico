@@ -12,6 +12,7 @@ import { KEY_FOR_PROVIDER, StandaloneAgent, StandaloneEvent } from './standalone
 import { ToolCall } from './toolParser';
 import { ReviewAnswer, ReviewRequest } from './standalone/nodeWorkspace';
 import { ProjectContext } from './standalone/projectContext';
+import { steerNote } from './steering';
 import { TaskUsage } from './taskUsage';
 
 /**
@@ -60,6 +61,45 @@ export function cliCommandResult(command: string, result: string): string {
     return result;
 }
 
+/** The text of a message's content, its images left out. */
+function contentText(content: string | MessageContentPart[]): string {
+    return typeof content === 'string' ? content : content.map(part => part.type === 'text' ? part.text : '').join('\n');
+}
+
+/**
+ * A thread's conversation as an agent starts from it: each request and the reply that ended it. What came between
+ * (the classic loop's tool calls and their results, its notes) is left out: a provider refuses a tool call sent
+ * without its result, and the agent reads the files again as they are now. A request carries the id of its turn;
+ * in a thread from before there were ids, it is a message from the user that is not one of the loop's notes.
+ */
+export function threadConversation(history: readonly ChatMessage[]): ChatMessage[] {
+    const conversation: ChatMessage[] = [];
+    let reply: ChatMessage | undefined;
+    const close = () => { if (reply) { conversation.push(reply); reply = undefined; } };
+    for (const message of history) {
+        if (message.role === 'user' && (message.turnId || !contentText(message.content).trimStart().startsWith('['))) {
+            close();
+            // A request that got no reply (it was stopped): the next one joins it, so that the turns still alternate
+            const last = conversation[conversation.length - 1];
+            if (last?.role === 'user') {
+                conversation[conversation.length - 1] = { role: 'user', content: typeof last.content === 'string' && typeof message.content === 'string'
+                    ? `${last.content}\n\n${message.content}`
+                    : [...(typeof last.content === 'string' ? [{ type: 'text' as const, text: last.content }] : last.content),
+                        ...(typeof message.content === 'string' ? [{ type: 'text' as const, text: message.content }] : message.content)] };
+            } else {
+                conversation.push({ role: 'user', content: message.content });
+            }
+        } else if (message.role === 'assistant' && !message.nativeToolCalls?.length && contentText(message.content).trim() && conversation.length) {
+            reply = { role: 'assistant', content: message.content };
+        }
+    }
+    close();
+    return conversation;
+}
+
+/** How many chat threads keep their agent (the most recently used). */
+const KEPT_THREADS = 20;
+
 /** Words the agent shows while it works between replies; any other `thinking` event is the model's reasoning. */
 const STATUS_WORDS = new Set(['Thinking', 'Continuing', 'Verifying', 'Reviewing', 'Compacting']);
 
@@ -76,8 +116,10 @@ export interface LeanHost {
     tools?: { names: readonly string[]; run(tool: ToolCall, signal: AbortSignal): Promise<string> };
     /** The editor's documents with unsaved changes: the agent reads them as the editor has them. */
     unsavedDocuments?(): Array<{ file: string; text: string }>;
-    /** The evaluation counters: a tool call (by its step), a request's tokens, a file written. */
-    counted?: { tool(event: EvaluationToolTraceEvent): void; tokens(prompt: number, completion: number): void; fileWritten(): void };
+    /** The evaluation counters: a tool call (by its step), a request's tokens, a file written, a review of the change. */
+    counted?: { tool(event: EvaluationToolTraceEvent): void; tokens(prompt: number, completion: number): void; fileWritten(): void; review?(step: number, problems: number): void };
+    /** A message the user sent while the agent works, taken once: the agent reads it at its next step. */
+    takeSteer?(): string;
 }
 
 /** One request: what was asked, with which model, and where it is shown. */
@@ -147,14 +189,25 @@ function textOf(file: string): string {
 export class LeanEngine {
     /** One agent per chat thread: it keeps the conversation between requests. */
     private readonly agents = new Map<string, StandaloneAgent>();
+    /** Each thread as its agent's last request left it (its threadConversation). */
+    private readonly left = new Map<string, string>();
 
     /** A thread was cleared or deleted: its agent goes with it. */
     forget(conversation?: string): void {
-        if (conversation === undefined) { this.agents.clear(); } else { this.agents.delete(conversation); }
+        if (conversation === undefined) { this.agents.clear(); this.left.clear(); } else { this.agents.delete(conversation); this.left.delete(conversation); }
+    }
+
+    /** The thread as a request left it (its history once the answer is in): its agent goes on from there, unless the thread changes meanwhile. */
+    leftAt(conversation: string, history: readonly ChatMessage[]): void {
+        this.left.set(conversation, JSON.stringify(threadConversation(history)));
     }
 
     async run(host: LeanHost, request: LeanRequest): Promise<LeanResult> {
         const { msgId } = request;
+        // The thread is not as its agent left it (cleared, rewound, a message edited, deleted or regenerated, a request
+        // stopped, a turn on the classic loop): the agent starts again from the thread as it is now
+        const left = this.left.get(request.conversation);
+        if (left !== undefined && left !== JSON.stringify(request.earlier)) { this.forget(request.conversation); }
         // What the reply shows so far, so the complete text of a reply adds only what was not streamed
         let streamed = '';
         let answer = '';
@@ -164,6 +217,9 @@ export class LeanEngine {
         const started = new Map<string, StandaloneEvent>();
         // The extension's own tools show their cards and record their changes themselves
         const hosted = (tool: string): boolean => !!host.tools?.names.includes(tool);
+        let agent: StandaloneAgent | undefined;
+        // A message the user sent meanwhile goes to the agent, which reads it at its next step
+        const steer = (): void => { const text = host.takeSteer?.(); if (text && agent) { agent.steer(text); } };
         const onEvent = (event: StandaloneEvent): void => {
             switch (event.type) {
                 case 'delta':
@@ -192,6 +248,7 @@ export class LeanEngine {
                     host.post({ type: 'tokenUsage', promptTokens: prompt, completionTokens: completion, totalTokens: prompt + completion,
                         taskTokens: host.usage.tokens, taskRequests: host.usage.requests, taskCostUsd: host.usage.costUsd });
                     host.post({ type: 'stepProgress', id: msgId, step });
+                    steer();
                     return;
                 }
                 case 'toolStart': {
@@ -206,6 +263,7 @@ export class LeanEngine {
                 }
                 case 'toolResult': {
                     const tool = event.tool ?? 'tool';
+                    steer();
                     if (hosted(tool)) { return; }
                     // The agent's task list is the panel's
                     if (tool === 'update_todo') { if (event.items) { host.post({ type: 'todoUpdate', id: msgId, items: event.items }); } return; }
@@ -230,8 +288,13 @@ export class LeanEngine {
                         : findings.length ? `Review: ${findings.length} problem${findings.length === 1 ? '' : 's'}${event.final ? '' : '; Codico fixes them'}\n${findings.map(f => `- ${f}`).join('\n')}`
                             : 'Review: no problems found.';
                     host.post({ type: 'appendContent', id: msgId, text: `\n\n> ${note.replace(/\n/g, '\n> ')}\n\n` });
+                    if (event.ok !== false) { host.counted?.review?.(Math.max(1, step), findings.length); }
                     return;
                 }
+                // The model reads the message now: the panel has nothing left to send when the reply ends
+                case 'steered':
+                    if (event.text) { host.post({ type: 'appendContent', id: msgId, text: steerNote(event.text) }); host.post({ type: 'queuedDelivered' }); }
+                    return;
                 case 'compacted':
                 case 'model':
                     if (event.text) { host.post({ type: 'appendContent', id: msgId, text: `\n\n> ${event.text}\n\n` }); }
@@ -241,9 +304,18 @@ export class LeanEngine {
             }
         };
 
-        const agent = this.agentFor(host, request, onEvent);
+        // Past the user's token budget, the agent stops between steps until the user says to go on (codico.taskTokenBudget)
+        const pause = async (signal: AbortSignal): Promise<boolean> => {
+            if (!host.usage.budgetExceeded) { return true; }
+            const keepGoing = await host.approvals.askCheckpoint(msgId, step, signal, host.usage.budgetPrompt());
+            if (keepGoing) { host.usage.extendBudget(); }
+            return keepGoing;
+        };
+        agent = this.agentFor(host, request, onEvent, pause);
         try {
             const reply = await agent.run(request.text, request.signal, request.images ?? []);
+            // A message that came too late for this request stays in the panel, which sends it next
+            agent.takePendingSteers();
             return { answer: answer || reply, steps: agent.lastSteps, history: agent.history };
         } finally {
             host.post({ type: 'activity', text: null });
@@ -251,7 +323,7 @@ export class LeanEngine {
     }
 
     /** The thread's agent, set up for this request (its model, effort and panel may have changed since the last). */
-    private agentFor(host: LeanHost, request: LeanRequest, onEvent: (event: StandaloneEvent) => void): StandaloneAgent {
+    private agentFor(host: LeanHost, request: LeanRequest, onEvent: (event: StandaloneEvent) => void, pause: (signal: AbortSignal) => Promise<boolean>): StandaloneAgent {
         const previous = this.agents.get(request.conversation);
         const agent = new StandaloneAgent({
             cwd: request.cwd,
@@ -273,12 +345,16 @@ export class LeanEngine {
             canAsk: request.canAsk,
             extraInstructions: request.extraInstructions,
             autoReview: { model: request.reviewerModel },
+            pause,
             onEvent,
         });
         agent.history.push(...(previous?.history ?? request.earlier));
         // The same conversation with a new setup: the rules its files brought still apply
         if (previous) { agent.carryOver(previous); }
+        // The most recently used threads keep their agent
+        this.agents.delete(request.conversation);
         this.agents.set(request.conversation, agent);
+        for (const oldest of [...this.agents.keys()].slice(0, Math.max(0, this.agents.size - KEPT_THREADS))) { this.forget(oldest); }
         return agent;
     }
 
@@ -360,8 +436,8 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
     const text = typeof run.userContent === 'string' ? run.userContent
         : run.userContent.filter(p => p.type === 'text').map(p => (p as { type: 'text'; text: string }).text).join('\n');
     const images = (run.contentParts ?? []).flatMap(p => p.type === 'image_url' ? [(p as { type: 'image_url'; image_url: { url: string } }).image_url.url] : []);
-    // The thread so far, for an agent that starts on it: what was said, without the request just added
-    const earlier = (run.turnId ? turn.history.slice(0, -1) : turn.history).filter(m => m.role === 'user' || m.role === 'assistant');
+    // The thread so far, for an agent that starts on it: what was asked and answered, without the request just added
+    const earlier = threadConversation(run.turnId ? turn.history.slice(0, -1) : turn.history);
     try {
         const result = await engine.run({
             post: message => turn.post(message), approvals: turn.approvals, passport: () => run.passport, usage: run.taskUsage, unsavedDocuments: run.unsavedDocuments,
@@ -376,7 +452,9 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
                 tool: event => { turn.evalToolCalls++; turn.evalTrace.push(event); },
                 tokens: (prompt, completion) => { turn.evalPromptTokens += prompt; turn.evalCompletionTokens += completion; },
                 fileWritten: () => run.fileWritten(),
+                review: (step, problems) => { turn.evalTrace.push({ step, tool: 'review', target: `${problems} problem${problems === 1 ? '' : 's'}` }); },
             },
+            takeSteer: () => { const text = turn.steer; turn.steer = ''; return text; },
         }, {
             conversation: run.thread, earlier, text, images, cwd: run.cwd, model: run.model, apiKey: run.apiKey, directApiKey: run.directApiKey,
             ollamaUrl: run.ollamaBaseUrl, effort: turn.thinkingEffort, msgId: run.msgId, signal: run.signal, canAsk: !turn.evaluationMode,
@@ -384,8 +462,11 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
         });
         turn.evalSteps = result.steps;
         if (result.answer.trim()) { turn.history.push({ role: 'assistant', content: result.answer }); }
+        engine.leftAt(run.thread, turn.history);
         return result.history;
     } catch (error) {
+        // Stopped or failed part way: the next request starts from the thread as it is then
+        engine.forget(run.thread);
         if (!run.signal.aborted) { turn.post({ type: 'error', message: error instanceof Error ? error.message : String(error) }); }
         return null;
     }

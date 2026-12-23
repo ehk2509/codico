@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const cp = require('node:child_process');
 const http = require('node:http');
 const { tempDir } = require('./helpers/terminalSession.js');
-const { LeanEngine, cliCommandResult, hostedTools, leanKeys, unsavedText } = require('../out/leanEngine.js');
+const { LeanEngine, cliCommandResult, hostedTools, leanKeys, runLeanTurn, threadConversation, unsavedText } = require('../out/leanEngine.js');
+const { buildEvaluationRunMetrics } = require('../out/evaluationMetrics.js');
 const { Approvals } = require('../out/approvals.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 const { TaskUsage } = require('../out/taskUsage.js');
@@ -175,6 +176,142 @@ test('the extension runs the tools it has and the agent lacks, web search and MC
   for (const name of ['read_file', 'search_files', 'search_code', 'update_todo', 'delegate', 'web_search', 'mcp_call']) { assert.ok(!tools.includes(name), name); }
   assert.ok(hostedTools({ webSearch: true, mcp: true }).includes('web_search'));
   assert.ok(hostedTools({ webSearch: true, mcp: true }).includes('mcp_call'));
+});
+
+/**
+ * The panel's provider as runLeanTurn sees it: its thread, its cards (everything allowed), its counters. `ask` adds a
+ * request to the thread, with its turn id, and runs it as the provider does.
+ */
+function panel(url, cwd) {
+  const posted = [];
+  const post = message => posted.push(message);
+  const approvals = new Approvals(post);
+  approvals.allowAllWrites = true; approvals.allowAllCommands = true;
+  const turn = { post, approvals, history: [], steer: '', thinkingEffort: 'medium', evaluationMode: true, lastInlineResult: undefined,
+    evalToolCalls: 0, evalTrace: [], evalPromptTokens: 0, evalCompletionTokens: 0, evalSteps: 0, dispatchTool: async () => {} };
+  let n = 0;
+  const ask = (engine, text, options = {}) => {
+    const turnId = `u${++n}`;
+    turn.history.push({ role: 'user', content: text, turnId });
+    return runLeanTurn(engine, turn, { cwd, thread: 'thread', userContent: text, turnId, msgId: `m${n}`, model: 'ollama/test-model', apiKey: '', directApiKey: '',
+      ollamaBaseUrl: url, taskUsage: new TaskUsage(0), passport: new PassportRecorder(), fileWritten: () => {}, hostedTools: [], commandTimeoutSeconds: 300,
+      maxSteps: 0, signal: new AbortController().signal, ...options });
+  };
+  return { turn, posted, ask };
+}
+
+test("a thread is taken up as its requests and the replies that ended them: the classic loop's steps, notes and tool calls are left out", () => {
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } };
+  assert.deepEqual(threadConversation([
+    { role: 'user', content: 'Fix the bug.', turnId: 't1' },
+    { role: 'assistant', content: 'Looking.', nativeToolCalls: [{ id: 'c1', name: 'read_file', arguments: { filepath: 'a.js' } }] },
+    { role: 'tool', content: '1\tx', toolCallId: 'c1', toolName: 'read_file' },
+    { role: 'user', content: '[System Verification] You changed code: run a check.' },
+    { role: 'assistant', content: 'Fixed: a.js returns 2.', reasoning: 'r' },
+    // Stopped before any reply: the next request joins it
+    { role: 'user', content: [{ type: 'text', text: 'And this?' }, image], turnId: 't2' },
+    { role: 'user', content: 'Go on.', turnId: 't3' },
+    { role: 'assistant', content: '```read_file\nfilepath: b.js\n```' },
+    { role: 'user', content: '[Tool Results]\n1\ty' },
+    { role: 'assistant', content: 'Done.' },
+  ]), [
+    { role: 'user', content: 'Fix the bug.' },
+    { role: 'assistant', content: 'Fixed: a.js returns 2.' },
+    { role: 'user', content: [{ type: 'text', text: 'And this?' }, image, { type: 'text', text: 'Go on.' }] },
+    { role: 'assistant', content: 'Done.' },
+  ]);
+  // A thread from before turns had ids: the user's own messages, not the loop's notes; nothing before the first request
+  assert.deepEqual(threadConversation([{ role: 'assistant', content: 'Welcome.' }, { role: 'user', content: 'Hi.' }, { role: 'user', content: '[Tool Results]\nx' }, { role: 'assistant', content: 'Hello.' }]),
+    [{ role: 'user', content: 'Hi.' }, { role: 'assistant', content: 'Hello.' }]);
+});
+
+test("a thread changed since its agent's last request (rewound, a turn on the classic loop) is taken up as it is now; otherwise the agent goes on", async t => {
+  process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
+  const { url, requests } = await fakeModel(t, ({ said, steps }) => {
+    if (said === 'Read a.txt.' && steps === 0) { return { tool: ['read_file', { filepath: 'a.txt' }] }; }
+    return { text: said === 'Read a.txt.' ? 'It says A.' : 'Ok.' };
+  });
+  const cwd = tempDir(t, 'codico-lean-thread-');
+  require('node:fs').writeFileSync(require('node:path').join(cwd, 'a.txt'), 'A\n');
+  const engine = new LeanEngine();
+  const { turn, ask } = panel(url, cwd);
+  const sent = () => requests.at(-1).messages;
+
+  await ask(engine, 'Read a.txt.');
+  assert.equal(turn.history.at(-1).content, 'It says A.');
+  await ask(engine, 'And then?');
+  assert.ok(sent().some(m => m.role === 'tool'), 'as its agent left it: the agent goes on, its tool calls included');
+
+  // Rewound to the first answer: the agent starts again from the thread as it is now
+  turn.history.splice(2);
+  await ask(engine, 'Once more?');
+  assert.ok(!sent().some(m => m.role === 'tool'), 'started again from the thread');
+  assert.ok(!JSON.stringify(sent()).includes('And then?'), 'the request rewound away is gone');
+  assert.ok(JSON.stringify(sent()).includes('It says A.'));
+
+  // A turn on the classic loop meanwhile (a plan), with its native tool calls: its request and reply, no tool call without its result
+  turn.history.push({ role: 'user', content: 'Plan it.', turnId: 'c1' }, { role: 'assistant', content: '', nativeToolCalls: [{ id: 'x1', name: 'read_file', arguments: { filepath: 'a.txt' } }] },
+    { role: 'tool', content: 'A', toolCallId: 'x1', toolName: 'read_file' }, { role: 'assistant', content: 'The plan: one step.' });
+  await ask(engine, 'Do it.');
+  assert.ok(JSON.stringify(sent()).includes('The plan: one step.'));
+  assert.ok(!sent().some(m => m.role === 'assistant' && (m.tool_calls || []).length), 'no tool call without its result');
+});
+
+test('a message the user sends while the agent works joins the request at its next step, and the panel is told it went', async t => {
+  process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
+  const { url, requests } = await fakeModel(t, ({ steps }) => steps === 0 ? { tool: ['read_file', { filepath: 'a.txt' }] } : { text: 'A means yes.' });
+  const cwd = tempDir(t, 'codico-lean-steer-');
+  require('node:fs').writeFileSync(require('node:path').join(cwd, 'a.txt'), 'A\n');
+  const { turn, posted, ask } = panel(url, cwd);
+  // Typed while the first step runs
+  turn.steer = 'Also say what it means.';
+  await ask(new LeanEngine(), 'Read a.txt.');
+  assert.equal(requests.length, 2);
+  assert.ok(!JSON.stringify(requests[0].messages).includes('Also say what it means.'));
+  assert.ok(JSON.stringify(requests[1].messages).includes('Also say what it means.'), 'the model read it at the next step');
+  assert.equal(turn.steer, '', 'taken once');
+  assert.equal(posted.filter(m => m.type === 'queuedDelivered').length, 1);
+  assert.ok(posted.some(m => m.type === 'appendContent' && m.text.includes('Also say what it means.')), 'the reply shows where it was taken in');
+});
+
+test('past the token budget the agent stops between steps until the user says to go on; Stop ends the request there', async t => {
+  process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
+  const { url, requests } = await fakeModel(t, ({ steps }) => steps < 5 ? { tool: ['read_file', { filepath: 'a.txt' }] } : { text: 'Done.' });
+  const cwd = tempDir(t, 'codico-lean-budget-');
+  require('node:fs').writeFileSync(require('node:path').join(cwd, 'a.txt'), 'A\n');
+  // The user goes on once, then stops
+  const posted = [];
+  let approvals;
+  const post = message => {
+    posted.push(message);
+    if (message.type === 'checkpoint') { setImmediate(() => approvals.answerCheckpoint(posted.filter(m => m.type === 'checkpoint').length < 2)); }
+  };
+  approvals = new Approvals(post);
+  const result = await new LeanEngine().run({ post, approvals, passport: () => new PassportRecorder(), usage: new TaskUsage(150) }, {
+    conversation: 't', earlier: [], text: 'Read a.txt five times.', cwd, model: 'ollama/test-model', ollamaUrl: url, effort: 'medium', msgId: 'm',
+    signal: new AbortController().signal, canAsk: false, commandTimeoutSeconds: 300 });
+  // 110 tokens a request: under the budget after one, asked after two (go on: the next pause is at 300), and after three (stop)
+  const asked = posted.filter(m => m.type === 'checkpoint');
+  assert.equal(asked.length, 2);
+  assert.match(asked[0].reason, /used 220 tokens, over your 150-token budget/);
+  assert.equal(requests.length, 3, 'nothing is sent after Stop');
+  assert.equal(result.answer, 'Stopped here, as you asked. The task may be incomplete.');
+});
+
+test("each review of the change is counted for the evaluation", async t => {
+  process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
+  const { url } = await fakeModel(t, ({ said, steps }) => {
+    if (said.startsWith("[The user's request]")) { return { text: 'VERDICT: ok' }; }
+    // A change of code (a change of documentation only is not reviewed)
+    return said === 'Write sum.js.' && steps === 0 ? { tool: ['write_file', { filepath: 'sum.js', content: 'module.exports = (a, b) => a + b;\n' }] } : { text: 'Written.' };
+  });
+  const { turn, ask } = panel(url, tempDir(t, 'codico-lean-review-'));
+  await ask(new LeanEngine(), 'Write sum.js.');
+  assert.deepEqual(turn.evalTrace.filter(e => e.tool === 'review').map(e => e.target), ['0 problems']);
+  const metrics = buildEvaluationRunMetrics({ startedAt: 0, steps: turn.evalSteps, toolCalls: turn.evalToolCalls, filesWritten: 1, promptTokens: 0, completionTokens: 0,
+    historyMessages: 0, budgetExceeded: false, projectedCharsOmitted: 0, trace: turn.evalTrace }, 0);
+  assert.equal(metrics.reviews, 1);
+  assert.equal(metrics.toolCalls, 1, 'a review is not a tool call');
 });
 
 test('an unsaved editor document is found by its real path, a folder reached through a link included', t => {
