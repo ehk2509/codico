@@ -357,6 +357,14 @@ export interface StandaloneConfig {
      * given by a host that keeps them elsewhere (VS Code's secret storage); the environment is read for the others.
      */
     keys?: Record<string, string | undefined>;
+    /**
+     * File changes (write_file, edit_file) made by the host instead of this agent's workspace: an editor with its own
+     * undo, open documents and approval cards (the VS Code extension). Gives the result as the model reads it; one
+     * that starts with "Tool error:" is a change that did not happen. Not used for a read-only agent or its helpers.
+     */
+    fileTools?: (tool: ToolCall, signal: AbortSignal) => Promise<string>;
+    /** The text of a file left unsaved in the host's editor (by its absolute path): what read_file shows of it. */
+    unsaved?: (absolutePath: string) => string | undefined;
     /** Dependency-injection seam for offline tests, not used by the published CLI. */
     stream?: (history: ChatMessage[], tools: NativeToolDefinition[], signal: AbortSignal) => AsyncIterable<StreamChunk>;
 }
@@ -419,6 +427,7 @@ export class StandaloneAgent {
     constructor(config: StandaloneConfig) {
         this.config = config;
         this.workspace = new NodeWorkspace(config.cwd, config.permissions ?? 'read', config.approve, config.review);
+        this.workspace.unsaved = config.unsaved;
         if (config.commandTimeoutSeconds) { this.workspace.commandTimeoutMs = config.commandTimeoutSeconds * 1000; }
         this.budget = config.budget;
         this.autoReview = config.autoReview;
@@ -1066,7 +1075,7 @@ export class StandaloneAgent {
                     : await rememberInWorkspace(this.workspace.cwd, tool, this.config.approve ?? (async () => false));
             } else if (tool.type === 'delegate' && this.config.allowDelegation !== false) {
                 const watch = this.config.onHelper?.(tool.task);
-                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined,
+                const helper = new StandaloneAgent({ ...this.config, ...(watch ? { model: watch.model } : {}), permissions: 'read', approve: async () => false, review: undefined, fileTools: undefined,
                     allowDelegation: false, team: undefined, onHelper: undefined, mcp: undefined, browser: undefined, web: undefined, onEvent: watch?.event, canAsk: false,
                     maxSteps: Math.min(8, this.config.maxSteps ?? 8) });
                 try {
@@ -1085,7 +1094,9 @@ export class StandaloneAgent {
                     result = refused;
                     before = undefined;
                 } else {
-                    result = await this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text }));
+                    // A file change the host makes itself (its undo, its open editors), unless this agent may only read
+                    const hosted = (tool.type === 'write_file' || tool.type === 'edit_file') && (this.config.permissions ?? 'read') !== 'read' ? this.config.fileTools : undefined;
+                    result = hosted ? await hosted(tool, signal) : await this.workspace.execute(tool, signal, text => this.emit({ type: 'toolOutput', callId, tool: tool.type, text }));
                     result += await this.config.hooks?.after(tool, result, signal) ?? '';
                 }
             }

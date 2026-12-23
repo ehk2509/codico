@@ -445,3 +445,44 @@ test('a tool call whose arguments are not valid JSON is sent back to the model t
   const { agent: again } = scripted(cwd, [[malformed], [malformed], [malformed]]);
   await assert.rejects(again.run('What does notes.md say?'), /malformed native tool arguments/);
 });
+
+test('file changes can be made by the host (an editor with its own undo): the agent still sees them; a read-only agent never asks it', async t => {
+  const cwd = fixture(t);
+  const hosted = [];
+  // The host writes the file its own way (here in capitals, to tell it from the workspace's write)
+  const fileTools = async tool => {
+    hosted.push(tool.type);
+    fs.writeFileSync(path.join(cwd, tool.filepath), tool.content.toUpperCase());
+    return `[write_file: ${tool.filepath}] Written by the editor`;
+  };
+  const { agent, events } = scripted(cwd, [
+    [call('write_file', { filepath: 'notes.md', content: 'hello\n' }, 'w1')],
+    [say('Written.')],
+  ], { fileTools });
+  assert.equal(await agent.run('Write notes.md.'), 'Written.');
+  assert.deepEqual(hosted, ['write_file']);
+  assert.equal(fs.readFileSync(path.join(cwd, 'notes.md'), 'utf8'), 'HELLO\n');
+  const result = events.find(e => e.type === 'toolResult' && e.tool === 'write_file');
+  assert.equal(result.ok, true);
+  assert.match(result.text, /Written by the editor/);
+  assert.equal(result.diff.added, 1, 'the agent sees the change the host made (so its review of the change runs)');
+
+  // A read-only agent: its workspace refuses, the host is not asked
+  const reader = scripted(cwd, [[call('write_file', { filepath: 'other.md', content: 'x\n' }, 'w2')], [say('Refused.')]], { fileTools, permissions: 'read' });
+  await reader.agent.run('Write other.md.');
+  assert.deepEqual(hosted, ['write_file']);
+  assert.equal(fs.existsSync(path.join(cwd, 'other.md')), false);
+});
+
+test('a file left unsaved in an editor is read as the editor has it, not the stale disk copy', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'dirty.txt', 'one\ntwo\n');
+  const workspace = new NodeWorkspace(cwd, 'read');
+  const signal = new AbortController().signal;
+  workspace.unsaved = file => file === fs.realpathSync(path.join(cwd, 'dirty.txt')) ? 'one\nTWO-UNSAVED\n' : undefined;
+  assert.match(await workspace.execute({ type: 'read_file', filepath: 'dirty.txt' }, signal), /TWO-UNSAVED/);
+  workspace.unsaved = undefined;
+  const disk = await workspace.execute({ type: 'read_file', filepath: 'dirty.txt' }, signal);
+  assert.match(disk, /two/);
+  assert.doesNotMatch(disk, /UNSAVED/);
+});

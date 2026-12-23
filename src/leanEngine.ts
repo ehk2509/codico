@@ -9,6 +9,7 @@ import { computeLineDiff } from './lineDiff';
 import { ChatMessage, MessageContentPart } from './openRouterClient';
 import { PassportRecorder } from './patchPassport';
 import { KEY_FOR_PROVIDER, StandaloneAgent, StandaloneEvent } from './standalone/agent';
+import { ToolCall } from './toolParser';
 import { ReviewAnswer, ReviewRequest } from './standalone/nodeWorkspace';
 import { ProjectContext } from './standalone/projectContext';
 import { TaskUsage } from './taskUsage';
@@ -32,6 +33,13 @@ export interface LeanHost {
     approvals: Approvals;
     passport(): PassportRecorder;
     usage: TaskUsage;
+    /**
+     * File changes made by the extension's own file tools (their approval card, undo, open editors and change report):
+     * gives the result text. Not given: the agent writes the files itself, and this engine asks and reports for it.
+     */
+    fileTool?(tool: ToolCall, signal: AbortSignal): Promise<string>;
+    /** The editor's documents with unsaved changes: the agent reads them as the editor has them. */
+    unsavedDocuments?(): Array<{ file: string; text: string }>;
     /** The evaluation counters: a tool call (by its step), a request's tokens, a file written. */
     counted?: { tool(event: EvaluationToolTraceEvent): void; tokens(prompt: number, completion: number): void; fileWritten(): void };
 }
@@ -81,6 +89,18 @@ export function leanKeys(request: Pick<LeanRequest, 'model' | 'apiKey' | 'direct
     return keys;
 }
 
+/** A path as the file system knows it (a folder reached through a symbolic link has another path for the same file). */
+function realPath(file: string): string {
+    try { return fs.realpathSync(file); } catch { return path.resolve(file); }
+}
+
+/** The unsaved text of `file`, if an editor holds one. */
+export function unsavedText(documents: Array<{ file: string; text: string }>, file: string): string | undefined {
+    const wanted = realPath(file);
+    const same = (a: string, b: string) => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+    return documents.find(document => same(realPath(document.file), wanted))?.text;
+}
+
 /** The text of a file now, or '' when it does not exist (yet). */
 function textOf(file: string): string {
     try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
@@ -104,6 +124,7 @@ export class LeanEngine {
         // Each file's content when a change to it started, for the change report
         const before = new Map<string, string>();
         const started = new Map<string, StandaloneEvent>();
+        const hostedFile = (tool?: string): boolean => !!host.fileTool && (tool === 'write_file' || tool === 'edit_file');
         const onEvent = (event: StandaloneEvent): void => {
             switch (event.type) {
                 case 'delta':
@@ -137,14 +158,16 @@ export class LeanEngine {
                 case 'toolStart': {
                     const tool = event.tool ?? 'tool';
                     if (event.callId) { started.set(event.callId, event); }
-                    if ((tool === 'write_file' || tool === 'edit_file') && event.text) { before.set(event.text, textOf(path.resolve(request.cwd, event.text))); }
                     host.counted?.tool({ step: Math.max(1, step), tool, target: (event.text ?? '').slice(0, 200) });
                     host.post({ type: 'activity', text: null });
+                    if (hostedFile(tool)) { return; }
+                    if ((tool === 'write_file' || tool === 'edit_file') && event.text) { before.set(event.text, textOf(path.resolve(request.cwd, event.text))); }
                     host.post({ type: 'toolStart', id: msgId, tool, label: event.text || tool });
                     return;
                 }
                 case 'toolResult': {
                     const tool = event.tool ?? 'tool';
+                    if (hostedFile(tool)) { return; }
                     const text = event.text ?? '';
                     const target = event.argument || (event.callId ? started.get(event.callId)?.text : '') || '';
                     if (tool === 'run_terminal') {
@@ -201,6 +224,8 @@ export class LeanEngine {
                 ? this.askCommand(host, request.msgId, description.replace(/^Run (?:command: )?/, ''))
                 : (await host.approvals.askWrite({ id: request.msgId, filepath: description.split('\n', 1)[0], diff: description, editableContent: '' })).granted,
             review: (kind, description, asked) => this.review(host, request, kind, description, asked),
+            fileTools: host.fileTool ? (tool, signal) => this.hostedFile(host, request, tool, signal) : undefined,
+            unsaved: host.unsavedDocuments ? file => unsavedText(host.unsavedDocuments!(), file) : undefined,
             maxSteps: 100,
             commandTimeoutSeconds: request.commandTimeoutSeconds,
             project: new ProjectContext(request.cwd),
@@ -214,6 +239,19 @@ export class LeanEngine {
         if (previous) { agent.carryOver(previous); }
         this.agents.set(request.conversation, agent);
         return agent;
+    }
+
+    /**
+     * A file change made by the extension's own tools. They say whether it happened in words of their own (a refusal, a
+     * string not found…), so the file decides: one left as it was is a change that did not happen, for the agent.
+     */
+    private async hostedFile(host: LeanHost, request: LeanRequest, tool: ToolCall, signal: AbortSignal): Promise<string> {
+        const file = path.resolve(request.cwd, (tool as { filepath: string }).filepath);
+        const before = textOf(file);
+        const result = await host.fileTool!(tool, signal);
+        const after = textOf(file);
+        const unchangedOnPurpose = tool.type === 'write_file' && before === tool.content;
+        return after === before && !unchangedOnPurpose ? `Tool error: the file was not changed. ${result}` : result;
     }
 
     private async askCommand(host: LeanHost, msgId: string, command: string): Promise<boolean> {
@@ -258,6 +296,8 @@ export interface LeanTurnRun {
     taskUsage: TaskUsage;
     passport: PassportRecorder;
     fileWritten(): void;
+    /** The editor's documents with unsaved changes. */
+    unsavedDocuments?(): Array<{ file: string; text: string }>;
     /** Seconds a command may run (codico.terminalTimeoutSeconds). */
     commandTimeoutSeconds: number;
     signal: AbortSignal;
@@ -275,7 +315,14 @@ export async function runLeanTurn(engine: LeanEngine, turn: TurnHost, run: LeanT
     const earlier = (run.turnId ? turn.history.slice(0, -1) : turn.history).filter(m => m.role === 'user' || m.role === 'assistant');
     try {
         const result = await engine.run({
-            post: message => turn.post(message), approvals: turn.approvals, passport: () => run.passport, usage: run.taskUsage,
+            post: message => turn.post(message), approvals: turn.approvals, passport: () => run.passport, usage: run.taskUsage, unsavedDocuments: run.unsavedDocuments,
+            // File changes through the extension's own tools: their card, undo, open editors, hooks and change report
+            fileTool: async (tool, signal) => {
+                await turn.dispatchTool(tool, run.msgId, signal);
+                const result = turn.lastInlineResult ?? '';
+                turn.lastInlineResult = undefined;
+                return result;
+            },
             counted: {
                 tool: event => { turn.evalToolCalls++; turn.evalTrace.push(event); },
                 tokens: (prompt, completion) => { turn.evalPromptTokens += prompt; turn.evalCompletionTokens += completion; },

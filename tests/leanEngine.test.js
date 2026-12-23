@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const cp = require('node:child_process');
 const http = require('node:http');
 const { tempDir } = require('./helpers/terminalSession.js');
-const { LeanEngine, leanKeys } = require('../out/leanEngine.js');
+const { LeanEngine, leanKeys, unsavedText } = require('../out/leanEngine.js');
 const { Approvals } = require('../out/approvals.js');
 const { PassportRecorder } = require('../out/patchPassport.js');
 const { TaskUsage } = require('../out/taskUsage.js');
@@ -109,4 +109,49 @@ test('the lean engine gives the agent the keys of the extension: OpenRouter, and
   assert.deepEqual(leanKeys({ model: 'anthropic/claude-haiku-5.5', apiKey: 'or-key', directApiKey: '' }), { OPENROUTER_API_KEY: 'or-key' });
   assert.deepEqual(leanKeys({ model: 'direct:anthropic/claude-haiku-5-5', apiKey: '', directApiKey: 'direct-key' }), { ANTHROPIC_API_KEY: 'direct-key' });
   assert.deepEqual(leanKeys({ model: 'ollama/qwen3:14b', apiKey: '', directApiKey: '' }), {});
+});
+
+test("the lean engine's file changes go through the extension's own file tools: their card, undo and report; one that did not happen is a failure", async t => {
+  process.env.HOME = process.env.USERPROFILE = tempDir(t, 'codico-lean-home-');
+  const { url } = await fakeModel(t, ({ said, steps }) => {
+    if (said.startsWith("[The user's request]")) { return { text: 'VERDICT: ok' }; }
+    return [
+      { tool: ['write_file', { filepath: 'notes.md', content: 'hello\n' }] },
+      { tool: ['edit_file', { filepath: 'notes.md', old_str: 'missing', new_str: 'x' }] },
+    ][steps] ?? { text: 'Done.' };
+  });
+  const cwd = tempDir(t, 'codico-lean-files-');
+  const posted = [];
+  const post = message => posted.push(message);
+  const passport = new PassportRecorder();
+  // The extension's tools: they write, and report in words of their own; this edit finds nothing to change
+  const hosted = [];
+  const fileTool = async tool => {
+    hosted.push(tool.type);
+    if (tool.type === 'write_file') { require('node:fs').writeFileSync(require('node:path').join(cwd, tool.filepath), tool.content); return `[write_file: ${tool.filepath}] Written`; }
+    return `[edit_file: ${tool.filepath}] old_str not found`;
+  };
+  const engine = new LeanEngine();
+  const result = await engine.run({ post, approvals: new Approvals(post), passport: () => passport, usage: new TaskUsage(0), fileTool }, {
+    conversation: 't', earlier: [], text: 'Write notes.md.', cwd, model: 'ollama/test-model', ollamaUrl: url, effort: 'medium', msgId: 'm',
+    signal: new AbortController().signal, canAsk: false, commandTimeoutSeconds: 300 });
+  assert.equal(result.answer, 'Done.');
+  assert.deepEqual(hosted, ['write_file', 'edit_file']);
+  // Their own card, tool cards and change report: none from the engine for these
+  assert.deepEqual(posted.filter(m => ['writePermissionRequest', 'toolStart', 'toolResult'].includes(m.type)), []);
+  assert.equal(passport.build(), undefined);
+  // The edit changed nothing: the agent was told it failed, with the tool's own words
+  const told = JSON.stringify(result.history);
+  assert.match(told, /Tool error: the file was not changed\. \[edit_file: notes\.md\] old_str not found/);
+});
+
+test('an unsaved editor document is found by its real path, a folder reached through a link included', t => {
+  const fs = require('node:fs'); const path = require('node:path');
+  const real = tempDir(t, 'codico-lean-real-');
+  fs.writeFileSync(path.join(real, 'a.txt'), 'disk\n');
+  const link = path.join(tempDir(t, 'codico-lean-link-'), 'project');
+  fs.symlinkSync(real, link, 'dir');
+  const documents = [{ file: path.join(link, 'a.txt'), text: 'unsaved\n' }];
+  assert.equal(unsavedText(documents, path.join(real, 'a.txt')), 'unsaved\n');
+  assert.equal(unsavedText(documents, path.join(real, 'b.txt')), undefined);
 });
