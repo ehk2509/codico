@@ -335,7 +335,8 @@ test('memory updates are permission-gated and do not accept secrets', async t =>
 test('standalone npm binary and Node.js SDK export are packaged independently of VS Code', () => {
   const entry=path.join(__dirname,'..','packages','cli','bin','codico.js');
   const manifest=require('../packages/cli/package.json');
-  assert.equal(manifest.bin.codico,'./bin/codico.js');
+  // The packaged script, however the path is written (npm writes it without ./)
+  assert.equal(path.posix.normalize(manifest.bin.codico),'bin/codico.js');
   assert.ok(manifest.exports['.']);
   const run=cp.spawnSync(process.execPath,[entry,'--help'],{encoding:'utf8',timeout:15000});
   assert.equal(run.status,0,run.stderr);
