@@ -45,6 +45,12 @@ test('workspace tools cannot escape root or traverse symlinks', async t => {
   assert.equal(w.resolve('hello.txt'), path.join(w.cwd, 'hello.txt'));
   assert.throws(() => w.resolve('../secret.txt'), /escapes the workspace/);
   assert.throws(() => w.resolve('C:\\windows\\system.ini'), /Absolute paths/);
+  // The project's own absolute path, or a file in it, as models often write them: taken, and confined as any other
+  assert.equal(w.resolve(w.cwd), w.cwd);
+  assert.equal(w.resolve(path.join(w.cwd, 'hello.txt')), path.join(w.cwd, 'hello.txt'));
+  assert.throws(() => w.resolve(path.join(w.cwd, '..', 'secret.txt')), /Absolute paths outside the workspace/);
+  assert.throws(() => w.resolve(path.join(os.tmpdir(), 'elsewhere.txt')), /Absolute paths outside the workspace/);
+  assert.throws(() => w.resolve(path.join(w.cwd, '.git', 'config')), /Protected path/);
   assert.throws(() => w.resolve('.git/config'), /Protected path/);
   assert.throws(() => w.resolve('.env.local'), /Protected path/);
   const link = path.join(cwd, 'link');
