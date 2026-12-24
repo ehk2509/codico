@@ -2,6 +2,13 @@
 
 All notable changes to Codico will be documented in this file.
 
+## Unreleased
+
+### Fixed
+
+- **A reply that writes the same tool call over and over is read no further.** A model without native tools does not stop after its calls, and one waiting for a result may write the same call again and again: Claude Opus, through Codico's Claude Code provider, wrote `list_directory .` 299 times in one reply. Codico read all of it, ran the listing once and sent its result back 299 times. Codico now stops reading such a reply at the third time it writes the same call with nothing in between that may change what the call returns, or at its 26th call, and stops the model (a `claude` process ends there). It runs what it read and tells the model why. The extension's classic loop, used by Plan, Ask and team modes, stops at the fourth time, as its loop guard did, and now also reads no further and says no line back for each call after it. A subagent runs each call of a reply once, and 25 calls at most.
+- **Standalone CLI: an absolute path inside the workspace is accepted**, as the extension already did. Models often write the project's own absolute path; it was refused ("Absolute paths are not allowed"), and the model could go on as if the file were missing. A path outside the workspace is still refused.
+
 ## 0.19.1 - 2026-12-23
 
 ### Fixed

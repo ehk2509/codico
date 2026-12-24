@@ -132,7 +132,15 @@ export async function runSubagent(task: string, deps: SubagentDeps, role?: { nam
             // Tool calls written in the text (Codico's fences, or the form a model was trained on: XML, JSON, tokens,
             // Python), in the order written; one that does not fit is said back as its error. The results go back together
             // in one user message; what the model wrote after its last call, before any result, is dropped.
-            const written = writtenToolCalls(content, 0, true);
+            // Each call runs once, and no more than 25 of them: a model without native tools may write the same call
+            // over and over while it waits for a result
+            const seen = new Set<string>();
+            const written = writtenToolCalls(content, 0, true).filter(call => {
+                const key = typeof call.tool === 'string' ? call.tool : JSON.stringify(call.tool);
+                if (seen.has(key)) { return false; }
+                seen.add(key);
+                return true;
+            }).slice(0, 25);
             const fenced = written.map(call => call.tool);
             if (written.length) { content = content.slice(0, written[written.length - 1].end); }
             if (fenced.length === 0) {

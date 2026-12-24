@@ -541,6 +541,43 @@ test("calls written in other models' forms run as well, and none of their text i
   }
 });
 
+test('a reply that writes the same call over and over is read no further: its stream is stopped, the call runs once, and the model is told', async t => {
+  const cwd = fixture(t);
+  put(cwd, 'README.md', '# Demo\n');
+  // As Claude Opus wrote it through the Claude Code provider (2026-12-24): the same call 299 times in one reply
+  const call = (name, param, value) => say(`<invoke name="${name}">\n<parameter name="${param}">${value}</parameter>\n</invoke>\n`);
+  let yielded = 0;
+  const reply = [say('Looking at the project.\n'), call('list_directory', 'dirpath', '.'), call('find_files', 'pattern', '*.md'),
+    ...Array.from({ length: 300 }, () => call('list_directory', 'dirpath', '.'))];
+  const seen = [];
+  const events = [];
+  const agent = new StandaloneAgent({ cwd, model: 'offline', permissions: 'all', approve: async () => true, onEvent: e => events.push(e),
+    stream: async function* (history) {
+      seen.push([...history]);
+      if (seen.length === 1) { for (const chunk of reply) { yielded++; yield chunk; } return; }
+      yield say('The project has a README.');
+    } });
+  assert.equal(await agent.run('Plan new features.'), 'The project has a README.');
+  // The calls ran once each; the stream was stopped at the first call written again
+  assert.deepEqual(events.filter(e => e.type === 'toolStart').map(e => `${e.tool} ${e.text}`), ['list_directory .', 'find_files *.md']);
+  assert.ok(yielded < 10, `the reply was read no further (${yielded} pieces read)`);
+  const results = JSON.stringify(seen[1].at(-1));
+  assert.match(results, /README\.md/);
+  assert.match(results, /wrote the same tool call again and again before its result came back/);
+  // The reply up to the third time the call was written: the listing ran once, its second writing shares its result
+  assert.equal((JSON.stringify(seen[1]).match(/<invoke/g) || []).length, 3);
+});
+
+test('a reply may write at most 25 calls in its text: the rest are not run, and the model is told', async t => {
+  const cwd = fixture(t);
+  for (let i = 1; i <= 30; i++) { put(cwd, `n${i}.md`, `note ${i}\n`); }
+  const calls = Array.from({ length: 30 }, (_, i) => say(`<invoke name="read_file">\n<parameter name="filepath">n${i + 1}.md</parameter>\n</invoke>\n`));
+  const { agent, events, seen } = scripted(cwd, [calls, [say('Read them.')]]);
+  assert.equal(await agent.run('Read the notes.'), 'Read them.');
+  assert.equal(events.filter(e => e.type === 'toolStart').length, 25);
+  assert.match(JSON.stringify(seen[1].at(-1)), /more than 25 tool calls/);
+});
+
 test('a file left unsaved in an editor is read as the editor has it, not the stale disk copy', async t => {
   const cwd = fixture(t);
   put(cwd, 'dirty.txt', 'one\ntwo\n');
