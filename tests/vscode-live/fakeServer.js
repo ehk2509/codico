@@ -21,6 +21,8 @@ const SCRIPTS = (port) => ({
   // A call in an XML syntax Codico does not run (<invoke>): sent back once, then the fenced call runs
   // Claude's own syntax, as it writes calls without native tools (through the Claude Code provider): read and run
   claude_xml_call: ['<invoke name="read_file">\n<parameter name="filepath">fixtures/config.txt</parameter>\n</invoke>', 'The config sets the port.'],
+  // Claude without native tools, waiting for a result it cannot have: the same call written 300 times in one reply
+  written_loop: ['Looking at the config.\n\n' + '<invoke name="read_file">\n<parameter name="filepath">fixtures/config.txt</parameter>\n</invoke>\n'.repeat(300), 'The config sets the port.'],
   // A syntax Codico does not read (an older one): the model is told nothing ran, and writes the call again
   pseudo_call: ['<tool_use>\n<tool_name>read_file</tool_name>\n<parameters>{"filepath": "fixtures/config.txt"}</parameters>\n</tool_use>', tool('read_file', 'filepath: fixtures/config.txt'), 'The config sets the port.'],
   // Qwen's own XML call: run as the call it stands for, with no correction
@@ -393,13 +395,18 @@ function start(port0) {
       }
       const chunks = (reply.text || '').match(/[\s\S]{1,12}/g) || [''];
       let i = reply.delay ? -1 : 0;
+      // A reply the extension stopped reading: how far it got
+      let finished = false, closed = false;
+      res.on('close', () => { closed = true; if (!finished) { rec.cut = { at: Math.max(i, 0), of: chunks.length }; } });
       const tick = () => {
+        if (closed) { return; }
         if (i < 0) { i = 0; return setTimeout(tick, reply.delay); }
         if (i < chunks.length) { res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: chunks[i++] }, finish_reason: null }] }) + '\n\n'); return setTimeout(tick, 3); }
         if (reply.drop) { return res.socket.destroy(); }
         // Large reported prompt sizes push the compaction scenario over the auto-compact threshold
         const usage = scenario === 'compaction' || scenario === 'bad_summary' ? { usage: { prompt_tokens: 20000, completion_tokens: 50, total_tokens: 20050 } }
           : /^rrn_/.test(scenario) ? { usage: { prompt_tokens: 1500, completion_tokens: 20, total_tokens: 1520 } } : {};
+        finished = true;
         res.write('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: reply.finish || 'stop' }], ...usage }) + '\n\n');
         res.write('data: [DONE]\n\n'); res.end();
       };

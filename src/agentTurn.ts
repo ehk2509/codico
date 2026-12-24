@@ -5,8 +5,8 @@ import { streamOpenRouter, testOpenRouterEndpoint, ChatMessage, StreamChunk } fr
 import { isContextOverflow, overflowAsChunk } from './localServer';
 import { prepareLocalTurn } from './localTurn';
 import { streamDirect, parseDirectModelId } from './directProviderClient';
-import { parseToolBody, scanToolFences, ToolCall } from './toolParser';
-import { scanXmlToolCalls, writtenToolCalls, xmlDisplayLimit } from './xmlToolCalls';
+import { parseToolBody, scanToolFences, ToolCall, toolFingerprint } from './toolParser';
+import { scanXmlToolCalls, streamedDisplayLimit, writtenToolCalls } from './xmlToolCalls';
 import { Approvals } from './approvals';
 import { Compaction } from './compaction';
 import { STOPPED_NOTE, addSteer, steerNote } from './steering';
@@ -142,15 +142,16 @@ export class AgentTurn {
                 this._host.post({ type: 'appendContent', id: msgId, text: `\n\n> ⤴️ Handing the rest of this task to ${target}: ${why}\n\n` });
                 return true;
             };
-            const requestModel = (history: ChatMessage[], prefix: string | undefined, override: string | undefined, tools: NativeToolDefinition[]): AsyncIterable<StreamChunk> => escalatedTo
-                ? streamOpenRouter(apiKey, history, escalatedTo, prefix, signal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_OPENROUTER_URL) : undefined, accoOptimizer)
+            // A reply may have a signal of its own, the turn's stopping it too: one that writes the same call again and again is stopped
+            const requestModel = (history: ChatMessage[], prefix: string | undefined, override: string | undefined, tools: NativeToolDefinition[], replySignal: AbortSignal = signal): AsyncIterable<StreamChunk> => escalatedTo
+                ? streamOpenRouter(apiKey, history, escalatedTo, prefix, replySignal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_OPENROUTER_URL) : undefined, accoOptimizer)
                 : isCli
-                ? streamCliModel(model, history, prefix, signal, this._host.thinkingEffort, override)
+                ? streamCliModel(model, history, prefix, replySignal, this._host.thinkingEffort, override)
                 : isOllama && local
-                ? local.stream(history, prefix, override, tools, this._host.thinkingEffort, signal)
+                ? local.stream(history, prefix, override, tools, this._host.thinkingEffort, replySignal)
                 : isDirect && directParsed
-                    ? streamDirect(directApiKey, history, directParsed.providerId, directParsed.modelId, prefix, signal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_DIRECT_URL) : undefined, accoOptimizer)
-                    : streamOpenRouter(apiKey, history, model, prefix, signal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_OPENROUTER_URL) : undefined, accoOptimizer);
+                    ? streamDirect(directApiKey, history, directParsed.providerId, directParsed.modelId, prefix, replySignal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_DIRECT_URL) : undefined, accoOptimizer)
+                    : streamOpenRouter(apiKey, history, model, prefix, replySignal, this._host.thinkingEffort, override, tools, this._host.evaluationMode ? testOpenRouterEndpoint(process.env.CODICO_TEST_OPENROUTER_URL) : undefined, accoOptimizer);
             // A subagent has its own conversation and system prompt; its usage counts toward this task
             this._host.subagentHost = {
                 request: (history, systemPrompt, tools) => requestModel(history, undefined, systemPrompt, tools),
@@ -218,10 +219,14 @@ export class AgentTurn {
 
                 // Once a loop is detected, the rest of this response is not executed either
                 let loopDetected = false;
+                // The calls this reply wrote in its text: a model without native tools does not stop after its calls, and one
+                // waiting for a result writes the same call again and again (299 times in one reply): it is read no further
+                const writtenHere = new Set<string>();
+                let readNoFurther = false;
                 let ranTool = false;
                 let ranCheck = false;
                 const stepTools: StepTool[] = [];
-                const dispatchToolCall = async (tool: ToolCall): Promise<{ keepGoing: boolean; result: string }> => {
+                const dispatchToolCall = async (tool: ToolCall, writtenAgain = false): Promise<{ keepGoing: boolean; result: string }> => {
                     if (loopDetected) {
                         const skipped = `[System] Not executed: \`${tool.type}\` came after a repeated tool call in the same response. Change your approach first.`;
                         inlineToolResults.push(skipped);
@@ -230,7 +235,9 @@ export class AgentTurn {
                     const { count: callCount, loop } = loopGuard.check(tool);
                     if (loop) {
                         loopDetected = true; loopStrikes++;
-                        const nudge = `[System] The tool call \`${tool.type}\` with the same arguments has been issued ${callCount} times. You are in a loop. Stop repeating this call. Either the information you need does not exist, or you should try a completely different approach.`;
+                        const nudge = writtenAgain
+                            ? `[System] Your reply wrote the tool call \`${tool.type}\` with the same arguments again and again before its result came back. Codico ran it and read your reply no further. The results are above: read them before you call a tool again, and do not repeat a call in one reply.`
+                            : `[System] The tool call \`${tool.type}\` with the same arguments has been issued ${callCount} times. You are in a loop. Stop repeating this call. Either the information you need does not exist, or you should try a completely different approach.`;
                         inlineToolResults.push(nudge);
                         this._host.post({ type: 'appendContent', id: msgId, text: `\n⚠️ Loop detected — same tool call issued ${callCount} times. Stopping repetition.\n` });
                         return { keepGoing: false, result: nudge };
@@ -323,7 +330,9 @@ export class AgentTurn {
                         // finalize the current text segment and create a new one after the pill
                         const tool = fence.tool;
                         if (typeof tool === 'string') { inlineToolResults.push(tool); fencedToolResults.push(tool); continue; } // unreadable: said back, so it can be fixed
-                        const dispatched = await dispatchToolCall(tool);
+                        const key = toolFingerprint(tool);
+                        const dispatched = await dispatchToolCall(tool, writtenHere.has(key));
+                        writtenHere.add(key);
                         fencedToolResults.push(dispatched.result);
                         if (!dispatched.keepGoing) { return; }
                     }
@@ -334,35 +343,12 @@ export class AgentTurn {
 
                     // Dispatch any newly complete tool fences, sending pre-fence text first
                     await dispatchFences(false);
+                    // A call written again and again: nothing after it is shown, nor read
+                    if (loopDetected && !nativeToolExecutions.length) { return; }
 
-                    // Determine safe send boundary: hold back only the last ``` if it could
-                    // still become a tool fence (nothing after it, or a tool-name first letter
-                    // with no newline yet). Once a newline is received after ```, the name is
-                    // confirmed and we know whether it's a tool fence or not — no more holdback.
-                    // This avoids freezing content during common language fences like ```bash,
-                    // ```rust, ```shell, etc. for the entire duration of the code block.
-                    const tail = fullContent.slice(dispatchedUpTo);
-                    const lastTripleIdx = tail.lastIndexOf('```');
-                    let safeEnd: number;
-                    if (lastTripleIdx === -1) {
-                        // No ``` at all — hold back 1-2 trailing backticks that could start one
-                        const trailingTicks = tail.match(/`+$/)?.[0].length ?? 0;
-                        safeEnd = trailingTicks > 0 && trailingTicks < 3
-                            ? fullContent.length - trailingTicks
-                            : fullContent.length;
-                    } else {
-                        const afterTriple = tail.slice(lastTripleIdx + 3);
-                        // Unresolved if nothing follows, or a tool-name letter without a newline yet
-                        const unresolved = afterTriple.length === 0 ||
-                            (/^[wrslfesgbmdu]/.test(afterTriple) && !afterTriple.includes('\n'));
-                        safeEnd = unresolved ? dispatchedUpTo + lastTripleIdx : fullContent.length;
-                    }
-                    // Never display the body of a tool fence that is still open: it is either
-                    // dispatched once complete or dropped if the stream is cut off.
-                    safeEnd = Math.min(safeEnd, xmlDisplayLimit(fullContent, dispatchedUpTo)); // nor an open XML call, or a line that may become one
-                    const openFence = scanToolFences(fullContent, dispatchedUpTo, false).unclosedStart;
+                    // Shown: what can no longer become a call, nor is the body of one being written
+                    const { limit: safeEnd, openFence } = streamedDisplayLimit(fullContent, dispatchedUpTo);
                     if (openFence !== -1) {
-                        safeEnd = Math.min(safeEnd, openFence);
                         reportDraftProgress(fullContent.slice(openFence));
                     } else if (draftReported) {
                         draftReported = false;
@@ -383,7 +369,10 @@ export class AgentTurn {
                 if (this._host.evaluationMode) {
                     this._host.evalProjectedCharsOmitted += projectedHistory.omittedChars;
                 }
-                for await (const chunk of overflowAsChunk(requestModel(requestHistory, effectivePrefix, systemPromptOverride, nativeTools))) {
+                const replyStop = new AbortController();
+                const stopReply = (): void => replyStop.abort();
+                signal.addEventListener('abort', stopReply, { once: true });
+                for await (const chunk of overflowAsChunk(requestModel(requestHistory, effectivePrefix, systemPromptOverride, nativeTools, replyStop.signal))) {
                     if (signal.aborted) { break; }
                     if (recoveryStatusShown) {
                         recoveryStatusShown = false;
@@ -403,6 +392,8 @@ export class AgentTurn {
                             resumeBuffer = '';
                         }
                         if (text) { await processContent(text); }
+                        // A call written again and again: what came after it is not read (the model is stopped below)
+                        if (loopDetected && !nativeToolExecutions.length) { readNoFurther = true; break; }
                     } else if (chunk.type === 'native_tool') {
                         const call: NativeToolCall & { id: string } = {
                             ...chunk.call,
@@ -449,6 +440,13 @@ export class AgentTurn {
                             this._host.post({ type: 'streamError', id: msgId, message: chunk.message });
                         }
                     }
+                }
+                signal.removeEventListener('abort', stopReply);
+                if (readNoFurther) {
+                    // The model stops writing (a CLI model's process ends), and the reply ends with the call it repeated
+                    replyStop.abort();
+                    fullContent = fullContent.slice(0, dispatchedUpTo);
+                    lastSentPos = Math.min(lastSentPos, fullContent.length);
                 }
                 if (contextOverflow !== null) { // did not fit the context window: compact and send again (once until the history grows), or say why it stops
                     const before = this._host.history.length;

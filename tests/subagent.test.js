@@ -187,6 +187,15 @@ test("a tool call in Claude's own syntax runs, without the results the model mad
   assert.equal(gaveUp.outcome, 'done');
 });
 
+test('a subagent runs each call of a reply once, however often the model wrote it', async () => {
+  const again = '<invoke name="search_files">\n<parameter name="pattern">compact</parameter>\n</invoke>\n';
+  const m = model([[{ type: 'content', text: again.repeat(40) }], [{ type: 'content', text: 'Report: found it.' }]]);
+  const ran = [];
+  const result = await runSubagent('Find compaction.', { request: m.request, nativeTools: false, signal: noAbort, runTool: async t => { ran.push(t.type); return 'real result'; } });
+  assert.deepEqual(ran, ['search_files']);
+  assert.equal(result.report, 'Report: found it.');
+});
+
 test('both prompts spell out the tool call format', () => {
   for (const prompt of [SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT]) {
     assert.match(prompt, /Invoke tools using these exact fenced-code-block formats\./);

@@ -257,10 +257,15 @@ export class NodeWorkspace {
     /** Reject escapes and symlink traversal, including a symlink inside an otherwise allowed path. */
     resolve(filepath: string): string {
         if (!filepath || typeof filepath !== 'string' || filepath.includes('\0')) { throw new Error('Invalid workspace path'); }
-        if (path.isAbsolute(filepath) || path.win32.isAbsolute(filepath)) { throw new Error('Absolute paths are not allowed'); }
+        // Models often write the project's own absolute path: one inside the workspace is taken, and confined below as
+        // any other path; one outside it is not. A Windows path on another system is no path here at all.
+        const absolute = path.isAbsolute(filepath) || path.win32.isAbsolute(filepath);
+        if (absolute && !path.isAbsolute(filepath)) { throw new Error('Absolute paths are not allowed'); }
         const resolved = path.resolve(this.cwd, filepath);
         const rel = path.relative(this.cwd, resolved);
-        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) { throw new Error('Path escapes the workspace'); }
+        if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+            throw new Error(absolute ? 'Absolute paths outside the workspace are not allowed' : 'Path escapes the workspace');
+        }
         const segments = rel.split(path.sep).filter(Boolean);
         if (segments.some(segment => PROTECTED.has(segment.toLowerCase()) || /^\.env\./i.test(segment))) { throw new Error('Protected path'); }
         if (this.ignored(rel)) { throw new Error('Ignored workspace path'); }

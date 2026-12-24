@@ -259,3 +259,25 @@ export function xmlDisplayLimit(text: string, from: number): number {
     const open = openWrittenCallStart(text, from);
     return Math.min(open === -1 ? text.length : open, text.length - partialCallOpenerLength(text.slice(from)));
 }
+
+/**
+ * How much of a reply being streamed may be shown, its calls dispatched up to `from`: not a last ``` that may still
+ * become a tool fence (nothing after it yet, or a tool name's first letter with no newline), so a language fence such
+ * as ```bash shows as it comes; nor one or two trailing backticks that may start one; nor the body of a tool fence still
+ * open (dispatched once complete, or dropped if the stream is cut off), whose start is `openFence` (-1 for none); nor a
+ * written call still open, or a line that may become one.
+ */
+export function streamedDisplayLimit(text: string, from: number): { limit: number; openFence: number } {
+    const tail = text.slice(from);
+    const lastTriple = tail.lastIndexOf('```');
+    let limit = text.length;
+    if (lastTriple === -1) {
+        const ticks = tail.match(/`+$/)?.[0].length ?? 0;
+        if (ticks > 0 && ticks < 3) { limit -= ticks; }
+    } else {
+        const after = tail.slice(lastTriple + 3);
+        if (after.length === 0 || (/^[wrslfesgbmdu]/.test(after) && !after.includes('\n'))) { limit = from + lastTriple; }
+    }
+    const openFence = scanToolFences(text, from, false).unclosedStart;
+    return { limit: Math.min(limit, xmlDisplayLimit(text, from), openFence === -1 ? text.length : openFence), openFence };
+}

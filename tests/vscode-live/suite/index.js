@@ -41,6 +41,15 @@ async function run() {
   await scenario('announce', ({ text }) => ({ ok: has(text, /announced an action/) && has(text, /port=80/), why: `nudge: ${has(text, /announced an action/)}; file content reached model: ${has(text, /port=80/)}` }));
   await scenario('pseudo_call', ({ reqs, text }) => ({ ok: has(text, /not a tool call Codico can run/) && has(text, /port=80/) && reqs.length === 3, why: `correction: ${has(text, /not a tool call Codico can run/)}; file content reached model: ${has(text, /port=80/)}; ${reqs.length} req` }));
   await scenario('claude_xml_call', ({ reqs, text }) => ({ ok: !has(text, /not a tool call Codico can run/) && has(text, /port=80/) && reqs.length === 2, why: `correction: ${has(text, /not a tool call Codico can run/)}; file content reached model: ${has(text, /port=80/)}; ${reqs.length} req` }));
+  // One reply that writes the same call 300 times: read no further than the call written again (the model's stream is
+  // closed), the model told why, and no line said back for each call after it; on the classic loop, then on the lean engine
+  const writtenLoop = ({ reqs, text }) => {
+    const cut = reqs[0] && reqs[0].cut, told = has(text, /again and again before its result came back/), skipped = (text.match(/Not executed/g) || []).length;
+    return { ok: reqs.length === 2 && !!cut && told && has(text, /port=80/) && skipped === 0, why: `${reqs.length} req; first reply read up to piece ${cut ? `${cut.at} of ${cut.of}` : '(its end)'}; told why: ${told}; file content reached model: ${has(text, /port=80/)}; calls said not run: ${skipped}` };
+  };
+  await scenario('written_loop', writtenLoop);
+  await set('agentEngine', 'lean');
+  try { await scenario('written_loop', writtenLoop, 60000, 'codico.__evalRunTask', 'written_loop (lean)'); } finally { await set('agentEngine', 'classic'); }
   await scenario('qwen_xml_call', ({ reqs, text }) => ({ ok: !has(text, /not a tool call Codico can run/) && has(text, /port=80/) && reqs.length === 2, why: `correction: ${has(text, /not a tool call Codico can run/)}; file content reached model: ${has(text, /port=80/)}; ${reqs.length} req` }));
   await scenario('wrap_up', ({ reqs, text }) => ({ ok: has(text, /ends before the answer/) && reqs.length === 3, why: `asked for the answer: ${has(text, /ends before the answer/)}; ${reqs.length} req` }));
   await scenario('cutoff', ({ reqs, text }) => ({ ok: has(text, /\[System Recovery\]/) && reqs.length === 2, why: `recovery: ${has(text, /\[System Recovery\]/)}; ${reqs.length} req` }));

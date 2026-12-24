@@ -96,3 +96,25 @@ test('the start of a line that may become an opening tag is held back from displ
   assert.equal(partialXmlOpenerLength('a < b'), 0);
   assert.equal(partialXmlOpenerLength('text\n<div'), 0);
 });
+
+test('a reply being streamed is shown up to what may still become a call, and language fences show as they come', () => {
+  const { streamedDisplayLimit } = require('../out/xmlToolCalls.js');
+  const shown = (text, from = 0) => text.slice(0, streamedDisplayLimit(text, from).limit);
+  assert.equal(shown('Plain prose.'), 'Plain prose.');
+  // One or two trailing backticks may start a fence; a code span closed on the same line does not hold anything back
+  assert.equal(shown('Next ``'), 'Next ');
+  assert.equal(shown('Run `npm test` now'), 'Run `npm test` now');
+  // A fence whose name may still be a tool's is held back; a language fence is shown at once
+  assert.equal(shown('Reading.\n```'), 'Reading.\n');
+  assert.equal(shown('Reading.\n```rea'), 'Reading.\n');
+  assert.equal(shown('Example:\n```bash\nnpm test'), 'Example:\n```bash\nnpm test');
+  // The body of a tool fence still being written is never shown, and its start is reported
+  const writing = 'Writing it.\n```write_file\nfilepath: a.txt\ncontent:\nhel';
+  assert.deepEqual(streamedDisplayLimit(writing, 0), { limit: 'Writing it.\n'.length, openFence: 'Writing it.\n'.length });
+  // Nor a written call still open (Claude's form), counted from where the calls were dispatched up to
+  const open = 'Done one.\n<invoke name="read_file">\n<parameter name="filepath">a.ts';
+  assert.equal(shown(open), 'Done one.\n');
+  const call = '<invoke name="read_file">\n<parameter name="filepath">a.ts</parameter>\n</invoke>\n';
+  assert.equal(shown(call + 'Then the answer', call.length), call + 'Then the answer');
+  assert.equal(shown(call + 'Then\n<invoke name="read_file">', call.length), call + 'Then\n');
+});
